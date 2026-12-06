@@ -1,6 +1,8 @@
 [
   { "until": { "node": { "role": "label", "label": "Built in render" }, "timeout": 3000 } },
   { "tree": "start" },
+  { "focus": "message" },
+  { "type": "Typed by node" },
   { "press": "clicker" },
   { "press": { "role": "button", "label": "Clicked 1 times" } },
   { "until": { "label": "Clicked 2 times" } },
