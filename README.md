@@ -41,7 +41,7 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | --- | --- |
 | `{"key": "cmd-k"}` | Presses keys, GPUI style (`cmd-shift-p`, `escape`, `j`). Several keys separated by spaces are pressed in turn: `"j j k"`. Runs the keymap in the focused element's key contexts, then types into the focused text field. |
 | `{"type": "text"}` | Types the text one character at a time. |
-| `{"click": {"x": 10, "y": 20}}` | Clicks at a point in the window, in points from its top left. Optional: `"button"` (`left`, `right`, `middle`), `"count"` (1 to 3, for double and triple clicks), `"modifiers"` (`"cmd-shift"`). The pointer stays there, so whatever is under it shows its hover. |
+| `{"click": {"x": 10, "y": 20}}` | Clicks at a point in the window, in points from its top left, or with `"node"` in place of `x` and `y`, in the middle of a node ([below](#drive-it-by-its-accessibility-tree)). Optional: `"button"` (`left`, `right`, `middle`), `"count"` (1 to 3, for double and triple clicks), `"modifiers"` (`"cmd-shift"`). The pointer stays there, so whatever is under it shows its hover. |
 | `{"move": {"x": 10, "y": 20}}` | Moves the pointer, for hover. |
 | `{"scroll": {"x": 10, "y": 20, "dy": 200}}` | Scrolls whatever is under the point. Positive `dy` scrolls down the page, positive `dx` right. |
 | `{"drag": {"from": {"x": 10, "y": 20}, "to": {"x": 200, "y": 20}}}` | Presses the left button at `from`, moves the pointer to `to` with it held and releases it there. Optional: `"moves"` (1 to 100, default 10), how many pointer moves it takes, each drawn before the next so drag handlers follow it; `"modifiers"` held throughout. |
@@ -50,8 +50,54 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | `{"wait": 500}` | Waits, in milliseconds, for animations or loading. |
 | `{"resize": "1024x700"}` | Resizes the window, in points. It stops at the app's own minimum size, as a person dragging its corner would. |
 | `{"shot": "name"}` | Saves the window as `<out>/<name>.png`. Names are unique, with letters, digits, `-`, `_`, `.` and spaces. |
+| `{"tree": "name"}` | Saves the window's accessibility tree as `<out>/<name>.json`. Shot, menus and tree names are unique among them all. |
+| `{"press": "send"}` | Presses a node the way VoiceOver does, so its click handler runs. Fails when the node can't be pressed or is out of the window's view. |
+| `{"focus": "search"}` | Moves the keyboard focus to a node. Fails when it can't take focus. |
+| `{"until": "results"}` | Waits until a node is in the tree, drawing a frame before each look, up to 5 s or `{"until": {"node": "results", "timeout": 2000}}`. |
 
 After each step Slate waits 50 ms and draws a frame, so the next click lands on what the window shows now.
+
+### Drive it by its accessibility tree
+
+GPUI builds an accessibility tree with AccessKit from the elements that have both an `.id(...)` and a `.role(...)`, the tree VoiceOver reads. Slate reads it the same way, inside the app's own process, so a drive can find a control by name rather than by where it is on screen, and wait for it to show up rather than for a fixed time:
+
+```json
+[
+  { "until": { "role": "label", "label": "Loaded" } },
+  { "press": "send" },
+  { "focus": { "role": "list", "label": "Inbox" } },
+  { "click": { "node": "row-3" } },
+  { "tree": "after-send" }
+]
+```
+
+A node is picked by its accessibility id (`"send"`), or by any of `id`, `role` and `label` together. A role matches the app's name for it (`Role::ListItem` is `listitem`) or macOS's (`Group`), without case or spaces. Ids and labels match exactly. A step fails when no node matches, and when more than one does, listing them, so it never acts on one by chance.
+
+A `tree` step's file holds the window's nodes, each with:
+
+| Field | What it is |
+| --- | --- |
+| `role`, `mac_role` | What it is, as the app named it (`Label`) and as macOS does (`StaticText`). |
+| `id` | Its `.accessibility_id(...)`. |
+| `label`, `value`, `checked` | Its text, what it holds, whether a toggle or tab is on. |
+| `frame` | Where it is, in window points from the top left. |
+| `enabled`, `focused` | Its state. |
+| `actions` | `press`, `focus`: what a step can do to it. |
+| `view`, `source` | The GPUI view that rendered it and where it was built (`src/inbox.rs:42:9`, debug builds only), where Slate can pair macOS's nodes with GPUI's. |
+| `children` | The nodes inside it. |
+
+For an app to show up, give each control an id, a role, a label and an accessibility id:
+
+```rust
+div()
+    .id("send")
+    .role(Role::Button)
+    .aria_label("Send")
+    .accessibility_id("send")
+    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+```
+
+Text in a plain string child isn't a node of its own, so a control needs `.aria_label(...)` to have a label. `gpui_kit::base::input::Input` adds no node yet, so a text field can't be found this way: click it by its point. A node scrolled out of view is in the tree but can't be pressed or clicked until a step scrolls to it.
 
 ### Menus
 
@@ -117,9 +163,9 @@ Under Slate:
 | `SLATE_WAIT=<ms>` | command | Time from opening the window to the shot. |
 | `SLATE_DIR=<folder>` | command | Where the app writes `shot.json` (and `shot.png` when it renders). Without it the app runs hidden and takes no shot. |
 | `SLATE_STEPS=<file>` | command | The steps file to play. Needs `SLATE_OUT`; takes the place of `SLATE_DIR`. |
-| `SLATE_OUT=<folder>` | command | Where the app writes `<name>.png` for each shot step (in device pixels), `<name>.json` for each menus step and `drive.json`. |
+| `SLATE_OUT=<folder>` | command | Where the app writes `<name>.png` for each shot step (in device pixels), `<name>.json` for each menus and tree step and `drive.json`. |
 
-`shot.json` holds the window number (the CGWindowID), the scale factor, the size in points, and the rendered image's path or why there isn't one. `drive.json` holds how many steps played, each shot (the same fields plus its name), the names of the menu bar records saved and the error that stopped the steps, if any. The types are in `slate::protocol` and `slate::steps`.
+`shot.json` holds the window number (the CGWindowID), the scale factor, the size in points, and the rendered image's path or why there isn't one. `drive.json` holds how many steps played, each shot (the same fields plus its name), the names of the menu bar records and trees saved and the error that stopped the steps, if any. The types are in `slate::protocol`, `slate::steps` and `slate::tree`.
 
 ## Prove it
 
@@ -132,4 +178,4 @@ cargo test -p slate-cli --test web -- --ignored     # the web view example; one 
 
 `crates/slate/examples/web.rs` hosts a transparent `wry` web view over a yellow GPUI box, with a purple block over the page's top half that turns teal when clicked. The `web` tests shoot and drive it with `render` and check the block's colour and GPUI's yellow through the rest of the page, then compare the app's render of the web view's box with `screencapture -l` of the same window, converted to sRGB.
 
-`scripts/prove.sh` shoots the example app in `crates/slate/examples/hello.rs` both ways, then drives it both ways with `crates/slate/examples/hello.steps.json`: it types into a text field, clicks a button twice, focuses a list and moves its selection with `j` and `k` (bound only in the list's key context), opens a palette with `cmd-k`, scrolls and resizes. While each run goes it asks System Events for the frontmost app every 100 ms, and fails if the example ever becomes frontmost or its window isn't below the desktop. It also fails if a shot in the drive looks just like the one before it, and runs the ignored `shoot` test on the rendering build, which fails unless the card built during render shows loaded. The example changes what it draws after it opens (a counter, a "Loaded" card, and a card whose view it builds while rendering once that card has loaded, which then loads 60 ms later), so the PNGs show the hidden window kept drawing, and its status line shows whether GPUI sees the window as active and how many focus events the list heard. Last it runs the ignored `web` tests on a rendering build of the web view example.
+`scripts/prove.sh` shoots the example app in `crates/slate/examples/hello.rs` both ways, then drives it both ways with `crates/slate/examples/hello.steps.json`: it types into a text field, clicks a button twice, focuses a list and moves its selection with `j` and `k` (bound only in the list's key context), opens a palette with `cmd-k`, scrolls and resizes. Then it drives the rendering build by its accessibility tree alone with `crates/slate/examples/hello.nodes.json` (waits for the card built in render, presses the button twice, focuses the list, presses and clicks rows) and checks the tree it saved shows the button pressed twice and the list focused. While each run goes it asks System Events for the frontmost app every 100 ms, and fails if the example ever becomes frontmost or its window isn't below the desktop. It also fails if a shot in the drive looks just like the one before it, and runs the ignored `shoot` test on the rendering build, which fails unless the card built during render shows loaded. The example changes what it draws after it opens (a counter, a "Loaded" card, and a card whose view it builds while rendering once that card has loaded, which then loads 60 ms later), so the PNGs show the hidden window kept drawing, and its status line shows whether GPUI sees the window as active and how many focus events the list heard. Last it runs the ignored `web` tests on a rendering build of the web view example.

@@ -6,7 +6,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use objc::declare::ClassDecl;
 use objc::runtime::{BOOL, Class, NO, Object, Sel, YES};
@@ -15,6 +15,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::keys::AppKitKey;
 use crate::menus::{self, MenuItem};
+use crate::tree::{Frame, Node, Tree};
 
 type Id = *mut Object;
 
@@ -282,7 +283,8 @@ pub fn choose_menu(path: &[&str]) -> Result<(), String> {
         update(menu);
         let items = visible_items(menu);
         let Some(item) = items.iter().copied().find(|item| item_title(*item) == *wanted) else {
-            let titles: Vec<String> = items.iter().map(|item| item_title(*item)).filter(|title| !title.is_empty()).collect();
+            let titles: Vec<String> =
+                items.iter().map(|item| item_title(*item)).filter(|title| !title.is_empty()).collect();
             return Err(format!("{place} has no {wanted:?}; it has {}", titles.join(", ")));
         };
         // SAFETY: `item` is a live item of `menu`, on the main thread.
@@ -584,6 +586,191 @@ pub fn min_size(window: &impl HasWindowHandle) -> Result<crate::Size, String> {
     Ok(crate::Size { width: min.width as f32, height: min.height as f32 })
 }
 
+/// Asks the window for its accessibility children, as a screen reader does.
+/// GPUI builds its accessibility tree only once something has, so until then
+/// it has none. Says whether this was the first time, when the app needs a
+/// frame to build the tree.
+pub fn wake_accessibility(window: &impl HasWindowHandle) -> Result<bool, String> {
+    static WOKE: AtomicBool = AtomicBool::new(false);
+    if WOKE.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    // AccessKit sits on the window's content view, which hosts GPUI's own.
+    let view = accessibility_root(window)?;
+    // SAFETY: `view` is the live content view; the answer is an autoreleased
+    // array we don't keep.
+    let _: Id = unsafe { msg_send![view, accessibilityChildren] };
+    WOKE.store(true, Ordering::SeqCst);
+    Ok(true)
+}
+
+/// The window's accessibility tree as macOS reads it, and the elements it
+/// read, which a node's `handle` indexes. The elements are autoreleased: act
+/// on them before control goes back to the run loop.
+pub struct Accessibility {
+    pub tree: Tree,
+    elements: Vec<Id>,
+}
+
+/// How deep the walk goes before it stops, against a tree that loops.
+const MAX_DEPTH: usize = 64;
+
+/// Reads the accessibility tree under the window's content view, with each
+/// frame turned into window points.
+pub fn accessibility(window: &impl HasWindowHandle) -> Result<Accessibility, String> {
+    let ns_window = ns_window(window)?;
+    let root = accessibility_root(window)?;
+    // SAFETY: `ns_window` is the live window; `frame` returns an NSRect.
+    let content: NSRect = unsafe {
+        let frame: NSRect = msg_send![ns_window, frame];
+        msg_send![ns_window, contentRectForFrameRect: frame]
+    };
+    let mut elements = Vec::new();
+    let nodes = read_children(root, content, 0, &mut elements);
+    Ok(Accessibility { tree: Tree { nodes }, elements })
+}
+
+impl Accessibility {
+    /// Presses the node, as VoiceOver does. False when it can't be pressed.
+    pub fn press(&self, node: &Node) -> bool {
+        let element = self.elements[node.handle];
+        // SAFETY: `element` was read in this turn of the run loop.
+        let pressed: BOOL = unsafe { msg_send![element, accessibilityPerformPress] };
+        pressed == YES
+    }
+
+    /// Asks for the keyboard focus to move to the node.
+    pub fn focus(&self, node: &Node) {
+        let element = self.elements[node.handle];
+        // SAFETY: `element` was read in this turn of the run loop.
+        let _: () = unsafe { msg_send![element, setAccessibilityFocused: YES] };
+    }
+}
+
+fn read_children(element: Id, content: NSRect, depth: usize, elements: &mut Vec<Id>) -> Vec<Node> {
+    if depth > MAX_DEPTH {
+        return Vec::new();
+    }
+    // SAFETY: `element` is a live accessibility element; `accessibilityChildren`
+    // answers an NSArray or nil.
+    let children: Id = unsafe { msg_send![element, accessibilityChildren] };
+    if children.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `children` is an NSArray.
+    let count: usize = unsafe { msg_send![children, count] };
+    (0..count)
+        .map(|index| {
+            // SAFETY: `index` is below the array's count.
+            let child: Id = unsafe { msg_send![children, objectAtIndex: index] };
+            read_node(child, content, depth, elements)
+        })
+        .collect()
+}
+
+fn read_node(element: Id, content: NSRect, depth: usize, elements: &mut Vec<Id>) -> Node {
+    let handle = elements.len();
+    elements.push(element);
+    // SAFETY: `element` is a live accessibility element (an AccessKit node);
+    // every getter here is part of NSAccessibility and answers nil, an
+    // NSString, an NSNumber, a BOOL or an NSRect.
+    let (role, id, label, raw_value, frame, enabled, focused, can_press, can_focus) = unsafe {
+        let allowed = |selector: Sel| -> bool {
+            let allowed: BOOL = msg_send![element, isAccessibilitySelectorAllowed: selector];
+            allowed == YES
+        };
+        let role: Id = msg_send![element, accessibilityRole];
+        let id: Id = msg_send![element, accessibilityIdentifier];
+        let title: Id = msg_send![element, accessibilityTitle];
+        let value: Id = msg_send![element, accessibilityValue];
+        let frame: NSRect = msg_send![element, accessibilityFrame];
+        let enabled: BOOL = msg_send![element, isAccessibilityEnabled];
+        let focused: BOOL = msg_send![element, isAccessibilityFocused];
+        (
+            string(role),
+            string(id),
+            string(title),
+            value,
+            frame,
+            enabled == YES,
+            focused == YES,
+            allowed(sel!(accessibilityPerformPress)),
+            allowed(sel!(setAccessibilityFocused:)),
+        )
+    };
+    let (value, checked) = read_value(raw_value);
+    let mut actions = Vec::new();
+    if can_press {
+        actions.push("press".to_owned());
+    }
+    if can_focus {
+        actions.push("focus".to_owned());
+    }
+    let role = role.strip_prefix("AX").unwrap_or(&role).to_owned();
+    Node {
+        mac_role: role.clone(),
+        role,
+        id: Some(id).filter(|id| !id.is_empty()),
+        label: Some(label).filter(|label| !label.is_empty()),
+        value,
+        checked,
+        frame: window_frame(frame, content),
+        enabled,
+        focused,
+        actions,
+        view: None,
+        source: None,
+        children: read_children(element, content, depth + 1, elements),
+        handle,
+    }
+}
+
+/// An element's value: text, a number, or (from AccessKit, for a toggle or a
+/// tab) a boolean, which is whether it's checked.
+fn read_value(value: Id) -> (Option<String>, Option<bool>) {
+    if value.is_null() {
+        return (None, None);
+    }
+    // SAFETY: `value` is a live NSString or NSNumber.
+    unsafe {
+        let is_string: BOOL = msg_send![value, isKindOfClass: class!(NSString)];
+        if is_string == YES {
+            return (Some(string(value)), None);
+        }
+        let is_number: BOOL = msg_send![value, isKindOfClass: class!(NSNumber)];
+        if is_number != YES {
+            return (None, None);
+        }
+        let kind: *const c_char = msg_send![value, objCType];
+        if !kind.is_null() && CStr::from_ptr(kind).to_bytes() == b"c" {
+            let on: BOOL = msg_send![value, boolValue];
+            return (None, Some(on == YES));
+        }
+        let text: Id = msg_send![value, stringValue];
+        (Some(string(text)), None)
+    }
+}
+
+/// A frame in screen coordinates (from the bottom left of the main screen) as
+/// window points from the content's top left.
+fn window_frame(frame: NSRect, content: NSRect) -> Frame {
+    let top = content.origin.y + content.size.height;
+    Frame {
+        x: (frame.origin.x - content.origin.x) as f32,
+        y: (top - (frame.origin.y + frame.size.height)) as f32,
+        width: frame.size.width as f32,
+        height: frame.size.height as f32,
+    }
+}
+
+/// The content view, where AccessKit answers for the window.
+fn accessibility_root(window: &impl HasWindowHandle) -> Result<Id, String> {
+    let ns_window = ns_window(window)?;
+    // SAFETY: `ns_window` is the live window.
+    let view: Id = unsafe { msg_send![ns_window, contentView] };
+    if view.is_null() { Err("the window has no content view".into()) } else { Ok(view) }
+}
+
 fn content_view(window: &impl HasWindowHandle) -> Result<Id, String> {
     let handle = window.window_handle().map_err(|error| format!("no window handle: {error}"))?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
@@ -601,6 +788,15 @@ fn ns_window(window: &impl HasWindowHandle) -> Result<Id, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_turn_into_window_points_from_the_top_left() {
+        let content = NSRect { origin: NSPoint { x: 100., y: 200. }, size: NSSize { width: 800., height: 500. } };
+        let button = NSRect { origin: NSPoint { x: 124., y: 408.5 }, size: NSSize { width: 368., height: 46. } };
+        assert_eq!(window_frame(button, content), Frame { x: 24., y: 245.5, width: 368., height: 46. });
+    }
+
     #[test]
     fn below_desktop_is_the_level_proven_on_kaepora() {
         assert_eq!(super::below_desktop_level(), -2147483624);

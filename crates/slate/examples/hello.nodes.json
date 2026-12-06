@@ -1,0 +1,13 @@
+[
+  { "until": { "node": { "role": "label", "label": "Built in render" }, "timeout": 3000 } },
+  { "tree": "start" },
+  { "press": "clicker" },
+  { "press": { "role": "button", "label": "Clicked 1 times" } },
+  { "until": { "label": "Clicked 2 times" } },
+  { "focus": "rows" },
+  { "key": "j j" },
+  { "press": "row-6" },
+  { "click": { "node": "row-8" } },
+  { "tree": "after" },
+  { "shot": "after-nodes" }
+]
