@@ -37,6 +37,10 @@
 //! hover behave, GPUI is told the window is key, though macOS never makes it
 //! key.
 //!
+//! Steps can also find controls in the window's accessibility tree, the one
+//! GPUI builds with AccessKit for VoiceOver, and press, focus, click or wait
+//! for them by accessibility id or role and label ([`tree`]).
+//!
 //! All the unsafe code (the AppKit calls) lives in this crate, so apps can
 //! keep `unsafe_code = "forbid"`.
 
@@ -44,6 +48,7 @@ pub mod keys;
 pub mod menus;
 pub mod protocol;
 pub mod steps;
+pub mod tree;
 
 pub use protocol::{Config, Shot, Size};
 

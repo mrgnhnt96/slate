@@ -16,6 +16,10 @@
 //! with `j` and `k`, bound only in the list's key context. `cmd-k` opens a
 //! palette from anywhere. The status line says whether GPUI sees the window
 //! as active and how many times the list heard it gained focus.
+//!
+//! The cards, the button, the list and its rows are in the accessibility tree
+//! (each has an id, a role, a label and an accessibility id), so a drive can
+//! wait for, press and focus them by name. Clicking a row selects it.
 
 use std::time::Duration;
 
@@ -90,6 +94,9 @@ impl Hello {
         let focused = self.list_focus.is_focused(window);
         div()
             .id("list")
+            .role(Role::List)
+            .aria_label("Rows")
+            .accessibility_id("rows")
             .key_context("List")
             .track_focus(&self.list_focus)
             .on_action(cx.listener(|this, _: &Next, _, cx| {
@@ -111,6 +118,14 @@ impl Hello {
             .children((0..ROWS).map(|row| {
                 let selected = row == self.selected;
                 div()
+                    .id(("row", row))
+                    .role(Role::ListItem)
+                    .aria_label(format!("Row {}", row + 1))
+                    .accessibility_id(format!("row-{}", row + 1))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected = row;
+                        cx.notify();
+                    }))
                     .px(px(12.))
                     .py(px(4.))
                     .when(selected, |row| row.bg(rgb(0x1565c0)).text_color(rgb(0xffffff)))
@@ -119,8 +134,14 @@ impl Hello {
     }
 }
 
-fn card(color: u32, label: impl Into<SharedString>) -> Div {
+/// A card in the accessibility tree as a label, found by `id`.
+fn card(id: &'static str, color: u32, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
     div()
+        .id(id)
+        .role(Role::Label)
+        .aria_label(label.clone())
+        .accessibility_id(id)
         .flex_1()
         .h(px(56.))
         .rounded(px(12.))
@@ -128,7 +149,7 @@ fn card(color: u32, label: impl Into<SharedString>) -> Div {
         .p(px(12.))
         .text_color(rgb(0xffffff))
         .text_size(px(16.))
-        .child(label.into())
+        .child(label)
 }
 
 /// A view built during `Hello::render` once the app has loaded, which then
@@ -158,7 +179,7 @@ const LAZY_LOADED: u32 = 0x00838f;
 
 impl Render for Lazy {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        if self.loaded { card(LAZY_LOADED, "Built in render") } else { card(0x9e9e9e, "Building…") }
+        if self.loaded { card("lazy", LAZY_LOADED, "Built in render") } else { card("lazy", 0x9e9e9e, "Building…") }
     }
 }
 
@@ -169,9 +190,13 @@ impl Render for Hello {
         let lazy = if self.loaded {
             self.lazy.get_or_insert_with(|| cx.new(Lazy::new)).clone().into_any_element()
         } else {
-            card(0x9e9e9e, "Not built yet").into_any_element()
+            card("lazy", 0x9e9e9e, "Not built yet").into_any_element()
         };
-        let status = if self.loaded { card(0x2e7d32, "Loaded after open") } else { card(0x9e9e9e, "Loading…") };
+        let status = if self.loaded {
+            card("status", 0x2e7d32, "Loaded after open")
+        } else {
+            card("status", 0x9e9e9e, "Loading…")
+        };
         let active = if window.is_window_active() { "yes" } else { "no" };
         let title = if self.palette { "Palette open (cmd-k)" } else { "Slate hello" };
         div()
@@ -197,8 +222,8 @@ impl Render for Hello {
                 div()
                     .flex()
                     .gap(px(12.))
-                    .child(card(0x1565c0, "Blue"))
-                    .child(card(0xc62828, "Red"))
+                    .child(card("blue", 0x1565c0, "Blue"))
+                    .child(card("red", 0xc62828, "Red"))
                     .child(status)
                     .child(lazy),
             )
@@ -227,6 +252,9 @@ impl Render for Hello {
                             .child(
                                 div()
                                     .id("button")
+                                    .role(Role::Button)
+                                    .aria_label(format!("Clicked {} times", self.clicks))
+                                    .accessibility_id("clicker")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.clicks += 1;
                                         cx.notify();

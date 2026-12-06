@@ -4,7 +4,10 @@
 #   2. `screencapture -l` (the app built without it)
 # and then drives it with crates/slate/examples/hello.steps.json (typing,
 # clicks, keys bound in a key context, cmd-k, scroll, resize), checking each
-# step changed what the window shows. While each run goes, it asks System Events for the frontmost app every
+# step changed what the window shows. Then it drives it again by its
+# accessibility tree alone with crates/slate/examples/hello.nodes.json (wait
+# for a node, press, focus, click a node; no points, no fixed waits) and
+# checks the tree it saved shows what the steps did. While each run goes, it asks System Events for the frontmost app every
 # 100 ms and fails if the example ever becomes frontmost (it reports any other
 # change, which comes from some other app), and it checks with CGWindowList
 # that the window sits below the desktop.
@@ -125,4 +128,17 @@ echo "drive, rendered by the app (typing, clicks, keys and focus in the hidden w
 drive drive "$out/render/hello"
 echo "drive, with screencapture:"
 drive drive-screencapture "$out/screencapture/hello"
-echo "ok: $out/render.png, $out/screencapture.png and the shots in $out/drive and $out/drive-screencapture"
+
+echo "drive by the accessibility tree (nodes only, no points or fixed waits):"
+watched drive-nodes target/release/slate drive --steps crates/slate/examples/hello.nodes.json \
+  --out "$out/drive-nodes" --size 800x500 --wait 0 -- "$out/render/hello"
+# Two presses on the button, then focus moved to the list.
+if ! grep -q '"label": "Clicked 2 times"' "$out/drive-nodes/after.json"; then
+  echo "FAIL: drive-nodes/after.json doesn't show the button pressed twice" >&2
+  exit 1
+fi
+if ! grep -A12 '"id": "rows"' "$out/drive-nodes/after.json" | grep -q '"focused": true'; then
+  echo "FAIL: drive-nodes/after.json doesn't show the list focused" >&2
+  exit 1
+fi
+echo "ok: $out/render.png, $out/screencapture.png and the shots in $out/drive, $out/drive-screencapture and $out/drive-nodes"

@@ -15,7 +15,10 @@ use gpui_kit::{
     MouseUpEvent, PlatformInput, ScrollDelta, ScrollWheelEvent, TouchPhase, Window, point, px, size,
 };
 
-use crate::steps::{self, Button, DRAG_FRAME, Drag, Drive, DriveShot, SETTLE, Step};
+use std::time::{Duration, Instant};
+
+use crate::steps::{self, Button, Click, DRAG_FRAME, Drag, Drive, DriveShot, SETTLE, Step, Until};
+use crate::tree::{Target, Tree};
 
 /// Plays the steps once the app has had `wait` to load, then quits the app.
 pub(crate) fn start(handle: AnyWindowHandle, steps_file: PathBuf, out: PathBuf, cx: &mut App) {
@@ -60,6 +63,14 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
             Step::Shot(name) => shoot(handle, out, name, cx).await.map(|shot| drive.shots.push(shot)),
             Step::Menus(name) => save_menus(out, name).map(|()| drive.menus.push(name.clone())),
             Step::Menu(path) => choose_menu(path),
+            Step::Tree(name) => save_tree(handle, out, name, cx).await.map(|()| drive.trees.push(name.clone())),
+            Step::Press(target) => press(handle, target, cx).await,
+            Step::Focus(target) => focus(handle, target, cx).await,
+            Step::Until(until) => wait_for_node(handle, until, cx).await,
+            Step::Click(click) if click.node.is_some() => match click_point(handle, click, cx).await {
+                Ok(click) => play_input(handle, &Step::Click(click), cx),
+                Err(problem) => Err(problem),
+            },
             Step::Drag(drag) => self::drag(handle, drag, cx).await,
             step => play_input(handle, step, cx),
         };
@@ -113,7 +124,11 @@ async fn drag(handle: AnyWindowHandle, drag: &Drag, cx: &mut AsyncApp) -> Result
         frame(handle, cx).await;
         let at = drag.at(index);
         let position = point(px(at.x), px(at.y));
-        dispatch(handle, PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(button), modifiers }), cx)?;
+        dispatch(
+            handle,
+            PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(button), modifiers }),
+            cx,
+        )?;
     }
     frame(handle, cx).await;
     let to = point(px(drag.to.x), px(drag.to.y));
@@ -130,6 +145,126 @@ fn dispatch(handle: AnyWindowHandle, event: PlatformInput, cx: &mut AsyncApp) ->
         window.dispatch_event(event, cx);
     })
     .map_err(|error| format!("the window is gone: {error}"))
+}
+
+/// Saves the window's accessibility tree as `<name>.json`.
+async fn save_tree(handle: AnyWindowHandle, out: &Path, name: &str, cx: &mut AsyncApp) -> Result<(), String> {
+    let tree = read_tree(handle, cx, |tree| Ok(tree.clone())).await?;
+    let path = out.join(format!("{name}.json"));
+    tree.write(&path).map_err(|error| format!("writing {}: {error}", path.display()))
+}
+
+/// Presses a node, as VoiceOver does: GPUI runs its click handler.
+async fn press(handle: AnyWindowHandle, target: &Target, cx: &mut AsyncApp) -> Result<(), String> {
+    act(handle, target, "press", cx).await
+}
+
+/// Moves the keyboard focus to a node.
+async fn focus(handle: AnyWindowHandle, target: &Target, cx: &mut AsyncApp) -> Result<(), String> {
+    act(handle, target, "focus", cx).await
+}
+
+#[cfg(target_os = "macos")]
+async fn act(handle: AnyWindowHandle, target: &Target, action: &str, cx: &mut AsyncApp) -> Result<(), String> {
+    wake(handle, cx).await?;
+    cx.update_window(handle, |_, window, _| {
+        let accessibility = accessibility(window)?;
+        let node =
+            if action == "press" { accessibility.tree.find_shown(target)? } else { accessibility.tree.find(target)? };
+        if !node.can(action) {
+            let instead = if action == "press" { "; a click on it may work" } else { "" };
+            return Err(format!("{} can't take {action}{instead}", node.describe()));
+        }
+        match action {
+            "press" if !accessibility.press(node) => Err(format!("{} didn't take the press", node.describe())),
+            "press" => Ok(()),
+            _ => {
+                accessibility.focus(node);
+                Ok(())
+            }
+        }
+    })
+    .map_err(|error| format!("the window is gone: {error}"))?
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn act(_: AnyWindowHandle, _: &Target, _: &str, _: &mut AsyncApp) -> Result<(), String> {
+    Err(NO_TREE.into())
+}
+
+/// A click on a node, as a click at the middle of its frame.
+async fn click_point(handle: AnyWindowHandle, click: &Click, cx: &mut AsyncApp) -> Result<Click, String> {
+    let Some(target) = &click.node else {
+        return Ok(click.clone());
+    };
+    let (x, y) = read_tree(handle, cx, |tree| Ok(tree.find_shown(target)?.frame.center())).await?;
+    Ok(Click { x: Some(x), y: Some(y), node: None, ..click.clone() })
+}
+
+/// Waits until a node is in the tree, drawing a frame before each look.
+async fn wait_for_node(handle: AnyWindowHandle, until: &Until, cx: &mut AsyncApp) -> Result<(), String> {
+    let start = Instant::now();
+    let timeout = Duration::from_millis(until.timeout);
+    loop {
+        crate::app::present(handle, cx);
+        if read_tree(handle, cx, |tree| Ok(tree.count(&until.node) > 0)).await? {
+            return Ok(());
+        }
+        if start.elapsed() >= timeout {
+            return Err(format!("no node is {} after {} ms", until.node.describe(), until.timeout));
+        }
+        cx.background_executor().timer(SETTLE).await;
+    }
+}
+
+/// Reads the window's accessibility tree, with GPUI's views and source lines
+/// added, and answers from it.
+#[cfg(target_os = "macos")]
+async fn read_tree<T>(
+    handle: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    answer: impl FnOnce(&Tree) -> Result<T, String>,
+) -> Result<T, String> {
+    wake(handle, cx).await?;
+    cx.update_window(handle, |_, window, _| answer(&accessibility(window)?.tree))
+        .map_err(|error| format!("the window is gone: {error}"))?
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn read_tree<T>(
+    _: AnyWindowHandle,
+    _: &mut AsyncApp,
+    _: impl FnOnce(&Tree) -> Result<T, String>,
+) -> Result<T, String> {
+    Err(NO_TREE.into())
+}
+
+#[cfg(not(target_os = "macos"))]
+const NO_TREE: &str = "Slate reads the accessibility tree on macOS only";
+
+/// The tree as macOS reads it, with GPUI's record of it added.
+#[cfg(target_os = "macos")]
+fn accessibility(window: &Window) -> Result<crate::mac::Accessibility, String> {
+    let mut accessibility = crate::mac::accessibility(window)?;
+    if let Some(record) = window.debug_a11y_tree_json() {
+        accessibility.tree.add_gpui_record(&record);
+    }
+    Ok(accessibility)
+}
+
+/// GPUI builds the tree only once something asks for it, so the first time,
+/// ask, then give the app a frame to build it in.
+#[cfg(target_os = "macos")]
+async fn wake(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
+    let woke = cx
+        .update_window(handle, |_, window, _| crate::mac::wake_accessibility(window))
+        .map_err(|error| format!("the window is gone: {error}"))??;
+    if woke {
+        crate::app::present(handle, cx);
+        cx.background_executor().timer(SETTLE).await;
+        crate::app::present(handle, cx);
+    }
+    Ok(())
 }
 
 /// Saves the menu bar as `<name>.json`.
@@ -218,7 +353,8 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
             }
         }
         Step::Click(click) => {
-            let position = point(px(click.x), px(click.y));
+            let at = click.point()?;
+            let position = point(px(at.x), px(at.y));
             let modifiers = modifiers(click.modifiers.as_deref())?;
             let button = match click.button {
                 Button::Left => MouseButton::Left,
@@ -276,7 +412,15 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
             let to = to.at_least(min_size(window)?);
             window.resize(size(px(to.width), px(to.height)));
         }
-        Step::Wait(_) | Step::Shot(_) | Step::Drag(_) | Step::Menu(_) | Step::Menus(_) => {
+        Step::Wait(_)
+        | Step::Shot(_)
+        | Step::Drag(_)
+        | Step::Menu(_)
+        | Step::Menus(_)
+        | Step::Tree(_)
+        | Step::Press(_)
+        | Step::Focus(_)
+        | Step::Until(_) => {
             unreachable!("played by `play`")
         }
     }

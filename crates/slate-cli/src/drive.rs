@@ -1,5 +1,6 @@
 //! `slate drive`: launch the app hidden with a steps file, wait while it plays
-//! them, then save each shot in points and each menu bar record.
+//! them, then save each shot in points, each menu bar record and each
+//! accessibility tree.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -36,7 +37,7 @@ pub fn run(args: &DriveArgs) -> Result<(), String> {
             .map_err(|error| format!("writing {}: {error}", path.display()))?;
         println!("{} ({}x{} points)", path.display(), image.width(), image.height());
     }
-    for path in copy_menus(&drive, dir.path(), &args.out)? {
+    for path in copy_records(&drive, dir.path(), &args.out)? {
         println!("{}", path.display());
     }
     match drive.error {
@@ -48,10 +49,11 @@ pub fn run(args: &DriveArgs) -> Result<(), String> {
     }
 }
 
-/// Copies each menu bar record the app saved into `out`.
-fn copy_menus(drive: &Drive, from: &Path, out: &Path) -> Result<Vec<PathBuf>, String> {
+/// Copies each menu bar record and accessibility tree the app saved into
+/// `out`.
+fn copy_records(drive: &Drive, from: &Path, out: &Path) -> Result<Vec<PathBuf>, String> {
     let mut copied = Vec::new();
-    for name in &drive.menus {
+    for name in drive.menus.iter().chain(&drive.trees) {
         let file = format!("{name}.json");
         let path = out.join(&file);
         std::fs::copy(from.join(&file), &path).map_err(|error| format!("copying {file}: {error}"))?;
@@ -100,23 +102,26 @@ mod tests {
     #[test]
     fn the_drive_is_read_once_the_app_writes_it() {
         let dir = tempfile::tempdir().unwrap();
-        Drive { played: 3, shots: vec![], menus: vec![], error: None }.write(dir.path()).unwrap();
+        Drive { played: 3, ..Default::default() }.write(dir.path()).unwrap();
         let mut app = App { child: Command::new("sleep").arg("30").spawn().unwrap(), name: "sleep".into() };
         let drive = wait_for_drive(&mut app, dir.path(), Duration::from_secs(10)).unwrap();
         assert_eq!(drive.played, 3);
     }
 
     #[test]
-    fn menu_bar_records_are_copied_out_by_name() {
+    fn menu_bar_records_and_trees_are_copied_out_by_name() {
         let from = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
         std::fs::write(from.path().join("menu-bar.json"), "[]").unwrap();
-        let drive = Drive { played: 1, shots: vec![], menus: vec!["menu-bar".into()], error: None };
-        let copied = copy_menus(&drive, from.path(), out.path()).unwrap();
-        assert_eq!(copied, vec![out.path().join("menu-bar.json")]);
+        std::fs::write(from.path().join("start.json"), r#"{"nodes": []}"#).unwrap();
+        let drive =
+            Drive { played: 2, menus: vec!["menu-bar".into()], trees: vec!["start".into()], ..Default::default() };
+        let copied = copy_records(&drive, from.path(), out.path()).unwrap();
+        assert_eq!(copied, vec![out.path().join("menu-bar.json"), out.path().join("start.json")]);
         assert_eq!(std::fs::read_to_string(&copied[0]).unwrap(), "[]");
-        let missing = Drive { menus: vec!["gone".into()], ..drive };
-        assert!(copy_menus(&missing, from.path(), out.path()).unwrap_err().contains("gone.json"));
+        assert_eq!(std::fs::read_to_string(&copied[1]).unwrap(), r#"{"nodes": []}"#);
+        let missing = Drive { trees: vec!["gone".into()], ..drive };
+        assert!(copy_records(&missing, from.path(), out.path()).unwrap_err().contains("gone.json"));
     }
 
     #[test]

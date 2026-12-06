@@ -19,9 +19,18 @@
 //!   { "menu": "View > Hide Sidebar" },
 //!   { "menus": "menu-bar" },
 //!   { "resize": "1280x820" },
-//!   { "shot": "after-search" }
+//!   { "shot": "after-search" },
+//!   { "until": "search-results" },
+//!   { "press": { "role": "button", "label": "Send" } },
+//!   { "focus": "search" },
+//!   { "click": { "node": "inbox-row-1" } },
+//!   { "tree": "after-send" }
 //! ]
 //! ```
+//!
+//! `press`, `focus`, `until` and a `click` with a `node` pick a node from the
+//! window's accessibility tree ([`crate::tree`]) by its accessibility id, or
+//! by its role and label, so they keep working when the layout moves.
 //!
 //! Clicks, drags and scrolls over a native view the app laid over its GPUI
 //! view (a `wry` WKWebView) go to that view as AppKit events, and keys and
@@ -34,6 +43,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{Shot, Size};
+use crate::tree::Target;
 
 /// The record of a drive the app writes into `SLATE_OUT` once it has played
 /// the steps (or stopped at one that failed), just before it quits.
@@ -75,6 +85,58 @@ pub enum Step {
     Resize(Size),
     /// A PNG of the window as it is now, saved as `<name>.png`.
     Shot(String),
+    /// The window's accessibility tree as it is now, saved as `<name>.json`.
+    Tree(String),
+    /// Presses a node the way VoiceOver does (its click handler runs). Fails
+    /// when the node can't be pressed.
+    Press(Target),
+    /// Moves the keyboard focus to a node. Fails when it can't take focus.
+    Focus(Target),
+    /// Waits until a node is in the tree, drawing a frame each time it looks.
+    Until(Until),
+}
+
+/// An `until` step: the node to wait for, and for how long at most.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "UntilForm", into = "UntilForm")]
+pub struct Until {
+    pub node: Target,
+    /// Milliseconds to wait at most.
+    pub timeout: u64,
+}
+
+/// How long an `until` step waits when it doesn't say.
+pub const UNTIL_TIMEOUT: u64 = 5000;
+
+/// `{"until": "send"}` or `{"until": {"node": "send", "timeout": 2000}}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum UntilForm {
+    Full {
+        node: Target,
+        #[serde(default = "until_timeout")]
+        timeout: u64,
+    },
+    Node(Target),
+}
+
+fn until_timeout() -> u64 {
+    UNTIL_TIMEOUT
+}
+
+impl From<UntilForm> for Until {
+    fn from(form: UntilForm) -> Self {
+        match form {
+            UntilForm::Full { node, timeout } => Until { node, timeout },
+            UntilForm::Node(node) => Until { node, timeout: UNTIL_TIMEOUT },
+        }
+    }
+}
+
+impl From<Until> for UntilForm {
+    fn from(until: Until) -> Self {
+        UntilForm::Full { node: until.node, timeout: until.timeout }
+    }
 }
 
 /// A point in the window, in points from its top left corner.
@@ -85,11 +147,17 @@ pub struct Point {
     pub y: f32,
 }
 
+/// A click at `x`, `y`, or at the middle of a `node`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Click {
-    pub x: f32,
-    pub y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    /// The node to click in the middle of, instead of `x` and `y`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<Target>,
     /// `left` (the default), `right` or `middle`.
     #[serde(default)]
     pub button: Button,
@@ -103,6 +171,22 @@ pub struct Click {
 
 fn one() -> u32 {
     1
+}
+
+impl Click {
+    /// A left click at a point.
+    pub fn at(x: f32, y: f32) -> Self {
+        Self { x: Some(x), y: Some(y), node: None, button: Button::Left, count: 1, modifiers: None }
+    }
+
+    /// Where it clicks, once a click on a node has been given the node's
+    /// middle.
+    pub fn point(&self) -> Result<Point, String> {
+        match (self.x, self.y) {
+            (Some(x), Some(y)) => Ok(Point { x, y }),
+            _ => Err("the click has no point".into()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,7 +289,10 @@ impl Step {
         match self {
             Step::Key(keys) => format!("key {keys:?}"),
             Step::Type(text) => format!("type {text:?}"),
-            Step::Click(click) => format!("click at {},{}", click.x, click.y),
+            Step::Click(Click { node: Some(node), .. }) => format!("click {}", node.describe()),
+            Step::Click(click) => {
+                format!("click at {},{}", click.x.unwrap_or_default(), click.y.unwrap_or_default())
+            }
             Step::Move(point) => format!("move to {},{}", point.x, point.y),
             Step::Scroll(scroll) => format!("scroll {},{} at {},{}", scroll.dx, scroll.dy, scroll.x, scroll.y),
             Step::Drag(drag) => format!("drag {},{} to {},{}", drag.from.x, drag.from.y, drag.to.x, drag.to.y),
@@ -214,6 +301,10 @@ impl Step {
             Step::Wait(ms) => format!("wait {ms}ms"),
             Step::Resize(size) => format!("resize to {size}"),
             Step::Shot(name) => format!("shot {name:?}"),
+            Step::Tree(name) => format!("tree {name:?}"),
+            Step::Press(node) => format!("press {}", node.describe()),
+            Step::Focus(node) => format!("focus {}", node.describe()),
+            Step::Until(until) => format!("until {}", until.node.describe()),
         }
     }
 
@@ -222,6 +313,7 @@ impl Step {
         match self {
             Step::Wait(ms) => Duration::from_millis(*ms),
             Step::Drag(drag) => DRAG_FRAME * (drag.moves + 1),
+            Step::Until(until) => Duration::from_millis(until.timeout),
             _ => Duration::ZERO,
         }
     }
@@ -232,8 +324,12 @@ impl Step {
             Step::Key(keys) if keys.split_whitespace().next().is_none() => Err("no keys to press".into()),
             Step::Type(text) if text.is_empty() => Err("no text to type".into()),
             Step::Click(click) => {
-                if !finite(&[click.x, click.y]) {
-                    return Err("the point isn't a number".into());
+                match (click.x, click.y, &click.node) {
+                    (Some(x), Some(y), None) if !finite(&[x, y]) => return Err("the point isn't a number".into()),
+                    (Some(_), Some(_), None) => {}
+                    (None, None, Some(node)) => node.check()?,
+                    (_, _, Some(_)) => return Err("click a node or a point (x and y), not both".into()),
+                    _ => return Err("a click needs x and y, or a node".into()),
                 }
                 if !(1..=3).contains(&click.count) {
                     return Err(format!("count {} should be 1, 2 or 3", click.count));
@@ -251,7 +347,9 @@ impl Step {
                 drag.modifiers.as_deref().map(Modifiers::parse).transpose().map(drop)
             }
             Step::Menu(path) => menu_path(path).map(drop),
-            Step::Shot(name) | Step::Menus(name) => check_shot_name(name),
+            Step::Press(node) | Step::Focus(node) => node.check(),
+            Step::Until(until) => until.node.check(),
+            Step::Shot(name) | Step::Menus(name) | Step::Tree(name) => check_shot_name(name),
             _ => Ok(()),
         }
     }
@@ -275,10 +373,10 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
     let mut names = HashSet::new();
     for (index, step) in steps.iter().enumerate() {
         step.check().map_err(|problem| format!("step {} ({}): {problem}", index + 1, step.describe()))?;
-        if let Step::Shot(name) | Step::Menus(name) = step
+        if let Step::Shot(name) | Step::Menus(name) | Step::Tree(name) = step
             && !names.insert(name.as_str())
         {
-            return Err(format!("step {}: there's already a shot or menus called {name:?}", index + 1));
+            return Err(format!("step {}: there's already a shot, menus or tree called {name:?}", index + 1));
         }
     }
     Ok(steps)
@@ -314,6 +412,9 @@ pub struct Drive {
     /// The names of the menu bar records saved (`<name>.json`), in order.
     #[serde(default)]
     pub menus: Vec<String>,
+    /// The names of the accessibility trees saved (`<name>.json`), in order.
+    #[serde(default)]
+    pub trees: Vec<String>,
     /// Why the drive stopped early, if it did.
     pub error: Option<String>,
 }
@@ -340,6 +441,7 @@ impl Drive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree::Query;
 
     #[test]
     fn reads_every_kind_of_step() {
@@ -357,7 +459,13 @@ mod tests {
                 {"drag": {"from": {"x": 300, "y": 400}, "to": {"x": 420, "y": 400}}},
                 {"drag": {"from": {"x": 1, "y": 2}, "to": {"x": 3, "y": 4}, "moves": 4, "modifiers": "alt"}},
                 {"menu": "View > Hide Sidebar"},
-                {"menus": "menu bar"}
+                {"menus": "menu bar"},
+                {"tree": "start"},
+                {"press": "send"},
+                {"focus": {"role": "text field", "label": "To"}},
+                {"until": "sent"},
+                {"until": {"node": {"label": "Sent"}, "timeout": 900}},
+                {"click": {"node": "inbox", "count": 2}}
             ]"#,
         )
         .unwrap();
@@ -366,10 +474,11 @@ mod tests {
             [
                 Step::Key("cmd-k".into()),
                 Step::Type("hello".into()),
-                Step::Click(Click { x: 10., y: 20.5, button: Button::Left, count: 1, modifiers: None }),
+                Step::Click(Click::at(10., 20.5)),
                 Step::Click(Click {
-                    x: 1.,
-                    y: 2.,
+                    x: Some(1.),
+                    y: Some(2.),
+                    node: None,
                     button: Button::Right,
                     count: 2,
                     modifiers: Some("cmd-shift".into())
@@ -393,6 +502,25 @@ mod tests {
                 }),
                 Step::Menu("View > Hide Sidebar".into()),
                 Step::Menus("menu bar".into()),
+                Step::Tree("start".into()),
+                Step::Press(Target::Id("send".into())),
+                Step::Focus(Target::Match(Query {
+                    id: None,
+                    role: Some("text field".into()),
+                    label: Some("To".into())
+                })),
+                Step::Until(Until { node: Target::Id("sent".into()), timeout: UNTIL_TIMEOUT }),
+                Step::Until(Until {
+                    node: Target::Match(Query { label: Some("Sent".into()), ..Default::default() }),
+                    timeout: 900
+                }),
+                Step::Click(Click {
+                    node: Some(Target::Id("inbox".into())),
+                    x: None,
+                    y: None,
+                    count: 2,
+                    ..Click::at(0., 0.)
+                }),
             ]
         );
     }
@@ -417,8 +545,15 @@ mod tests {
     fn refuses_steps_it_cannot_play() {
         for (text, wanted) in [
             (r#"{"key": "j"}"#, "not a list"),
-            (r#"[{"press": "j"}]"#, "unknown variant"),
-            (r#"[{"click": {"x": 1}}]"#, "missing field"),
+            (r#"[{"push": "j"}]"#, "unknown variant"),
+            (r#"[{"click": {"x": 1}}]"#, "needs x and y"),
+            (r#"[{"click": {"x": 1, "y": 2, "node": "send"}}]"#, "not both"),
+            (r#"[{"click": {"node": {}}}]"#, "say which node"),
+            (r#"[{"press": ""}]"#, "id is empty"),
+            (r#"[{"focus": {}}]"#, "say which node"),
+            (r#"[{"until": {"node": {}}}]"#, "say which node"),
+            (r#"[{"tree": "a"}, {"shot": "a"}]"#, "step 2: there's already"),
+            (r#"[{"tree": "../a"}]"#, "shot name"),
             (r#"[{"click": {"x": 1, "y": 2, "z": 3}}]"#, "unknown field"),
             (r#"[{"resize": "big"}]"#, "1280x820"),
             (r#"[{"key": "  "}]"#, "step 1 (key"),
@@ -433,7 +568,10 @@ mod tests {
             (r#"[{"menu": "Quit"}]"#, "should name a menu and an item"),
             (r#"[{"drag": {"from": {"x": 1, "y": 2}}}]"#, "missing field"),
             (r#"[{"drag": {"from": {"x": 1, "y": 2}, "to": {"x": 3, "y": 4}, "moves": 0}}]"#, "moves 0"),
-            (r#"[{"drag": {"from": {"x": 1, "y": 2}, "to": {"x": 3, "y": 4}, "modifiers": "meta"}}]"#, "isn't a modifier"),
+            (
+                r#"[{"drag": {"from": {"x": 1, "y": 2}, "to": {"x": 3, "y": 4}, "modifiers": "meta"}}]"#,
+                "isn't a modifier",
+            ),
         ] {
             let problem = parse(text).unwrap_err();
             assert!(problem.contains(wanted), "{text}: {problem}");
@@ -457,6 +595,8 @@ mod tests {
     fn duration_counts_waits_and_a_settle_per_step() {
         let steps = [Step::Wait(200), Step::Key("j".into()), Step::Wait(100)];
         assert_eq!(duration(&steps), Duration::from_millis(300) + SETTLE * 3);
+        let until = Step::Until(Until { node: Target::Id("sent".into()), timeout: 900 });
+        assert_eq!(until.duration(), Duration::from_millis(900));
     }
 
     #[test]
@@ -478,6 +618,7 @@ mod tests {
                 },
             }],
             menus: vec!["menu-bar".into()],
+            trees: vec!["start".into()],
             error: Some("step 4 (key \"cmd-?\"): bad".into()),
         };
         drive.write(&dir).unwrap();

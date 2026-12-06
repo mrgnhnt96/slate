@@ -29,7 +29,8 @@ pub(crate) fn play(handle: AnyWindowHandle, step: &Step, cx: &mut AsyncApp) -> R
     let view = view(handle, cx)?;
     match step {
         Step::Click(click) => {
-            let Some(native) = view.native_at(click.x, click.y) else {
+            let at = click.point()?;
+            let Some(native) = view.native_at(at.x, at.y) else {
                 view.take_keys();
                 return Ok(false);
             };
@@ -38,12 +39,14 @@ pub(crate) fn play(handle: AnyWindowHandle, step: &Step, cx: &mut AsyncApp) -> R
             }
             let flags = flags(click.modifiers.as_deref())?;
             for clicks in 1..=click.count as isize {
-                native.mouse(Mouse::Down, click.x, click.y, flags, clicks);
-                native.mouse(Mouse::Up, click.x, click.y, flags, clicks);
+                native.mouse(Mouse::Down, at.x, at.y, flags, clicks);
+                native.mouse(Mouse::Up, at.x, at.y, flags, clicks);
             }
             Ok(true)
         }
-        Step::Move(to) => Ok(view.native_at(to.x, to.y).map(|native| native.mouse(Mouse::Moved, to.x, to.y, 0, 0)).is_some()),
+        Step::Move(to) => {
+            Ok(view.native_at(to.x, to.y).map(|native| native.mouse(Mouse::Moved, to.x, to.y, 0, 0)).is_some())
+        }
         Step::Key(text) => {
             for key in text.split_whitespace() {
                 let keystroke = Keystroke::parse(key).map_err(|error| format!("{key:?}: {error}"))?;
