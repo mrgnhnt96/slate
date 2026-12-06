@@ -17,13 +17,14 @@
 //! palette from anywhere. The status line says whether GPUI sees the window
 //! as active and how many times the list heard it gained focus.
 //!
-//! The cards, the button, the list and its rows are in the accessibility tree
-//! (each has an id, a role, a label and an accessibility id), so a drive can
-//! wait for, press and focus them by name. Clicking a row selects it.
+//! The cards, the text field, the button, the list and its rows are in the
+//! accessibility tree (each has an id, a role, a label and an accessibility
+//! id), so a drive can wait for, press, focus and type into them by name.
+//! Clicking a row selects it.
 
 use std::time::Duration;
 
-use gpui_kit::base::input::{Input, InputState};
+use gpui_kit::base::input::{Input, InputBase, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -240,7 +241,15 @@ impl Render for Hello {
                             .flex_col()
                             .gap(px(12.))
                             .child(
-                                div()
+                                // The frame is the text field in the
+                                // accessibility tree: InputBase gives it the
+                                // TextInput role, and the label, id, focus and
+                                // value make it one a step can find and type in.
+                                InputBase::new("message")
+                                    .accessibility_label("Message")
+                                    .accessibility_id("message")
+                                    .aria_value(self.input.read(cx).value())
+                                    .track_focus(&self.input.read(cx).focus_handle(cx))
                                     .h(px(36.))
                                     .px(px(10.))
                                     .rounded(px(8.))

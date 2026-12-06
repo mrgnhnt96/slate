@@ -97,7 +97,18 @@ div()
     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
 ```
 
-Text in a plain string child isn't a node of its own, so a control needs `.aria_label(...)` to have a label. `gpui_kit::base::input::Input` adds no node yet, so a text field can't be found this way: click it by its point. A node scrolled out of view is in the tree but can't be pressed or clicked until a step scrolls to it.
+Text in a plain string child isn't a node of its own, so a control needs `.aria_label(...)` to have a label. A text field is a node through the `InputBase` frame around its `Input`, which gives it the `TextInput` role; give the frame a label, an accessibility id, the field's focus handle and its value, and a `focus` step then types into it:
+
+```rust
+InputBase::new("message")
+    .accessibility_label("Message")
+    .accessibility_id("message")
+    .aria_value(state.read(cx).value())
+    .track_focus(&state.read(cx).focus_handle(cx))
+    .child(Input::new(&state))
+```
+
+An `Input` in a plain `div` has no node. A node scrolled out of view is in the tree but can't be pressed or clicked until a step scrolls to it.
 
 ### Menus
 
@@ -178,4 +189,4 @@ cargo test -p slate-cli --test web -- --ignored     # the web view example; one 
 
 `crates/slate/examples/web.rs` hosts a transparent `wry` web view over a yellow GPUI box, with a purple block over the page's top half that turns teal when clicked. The `web` tests shoot and drive it with `render` and check the block's colour and GPUI's yellow through the rest of the page, then compare the app's render of the web view's box with `screencapture -l` of the same window, converted to sRGB.
 
-`scripts/prove.sh` shoots the example app in `crates/slate/examples/hello.rs` both ways, then drives it both ways with `crates/slate/examples/hello.steps.json`: it types into a text field, clicks a button twice, focuses a list and moves its selection with `j` and `k` (bound only in the list's key context), opens a palette with `cmd-k`, scrolls and resizes. Then it drives the rendering build by its accessibility tree alone with `crates/slate/examples/hello.nodes.json` (waits for the card built in render, presses the button twice, focuses the list, presses and clicks rows) and checks the tree it saved shows the button pressed twice and the list focused. While each run goes it asks System Events for the frontmost app every 100 ms, and fails if the example ever becomes frontmost or its window isn't below the desktop. It also fails if a shot in the drive looks just like the one before it, and runs the ignored `shoot` test on the rendering build, which fails unless the card built during render shows loaded. The example changes what it draws after it opens (a counter, a "Loaded" card, and a card whose view it builds while rendering once that card has loaded, which then loads 60 ms later), so the PNGs show the hidden window kept drawing, and its status line shows whether GPUI sees the window as active and how many focus events the list heard. Last it runs the ignored `web` tests on a rendering build of the web view example.
+`scripts/prove.sh` shoots the example app in `crates/slate/examples/hello.rs` both ways, then drives it both ways with `crates/slate/examples/hello.steps.json`: it types into a text field, clicks a button twice, focuses a list and moves its selection with `j` and `k` (bound only in the list's key context), opens a palette with `cmd-k`, scrolls and resizes. Then it drives the rendering build by its accessibility tree alone with `crates/slate/examples/hello.nodes.json` (waits for the card built in render, focuses the text field and types into it, presses the button twice, focuses the list, presses and clicks rows) and checks the tree it saved shows the typed text, the button pressed twice and the list focused. While each run goes it asks System Events for the frontmost app every 100 ms, and fails if the example ever becomes frontmost or its window isn't below the desktop. It also fails if a shot in the drive looks just like the one before it, and runs the ignored `shoot` test on the rendering build, which fails unless the card built during render shows loaded. The example changes what it draws after it opens (a counter, a "Loaded" card, and a card whose view it builds while rendering once that card has loaded, which then loads 60 ms later), so the PNGs show the hidden window kept drawing, and its status line shows whether GPUI sees the window as active and how many focus events the list heard. Last it runs the ignored `web` tests on a rendering build of the web view example.

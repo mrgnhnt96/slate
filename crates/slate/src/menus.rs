@@ -48,7 +48,8 @@ pub fn shortcut(key: &str, mask: usize) -> Option<String> {
     let single = chars.next().is_none();
     let shift = mask & SHIFT != 0 || (single && first.is_uppercase());
     let mut text = String::new();
-    for (on, glyph) in [(mask & CONTROL != 0, '⌃'), (mask & OPTION != 0, '⌥'), (shift, '⇧'), (mask & COMMAND != 0, '⌘')] {
+    for (on, glyph) in [(mask & CONTROL != 0, '⌃'), (mask & OPTION != 0, '⌥'), (shift, '⇧'), (mask & COMMAND != 0, '⌘')]
+    {
         if on {
             text.push(glyph);
         }
@@ -111,7 +112,12 @@ mod tests {
             title: "View".into(),
             enabled: true,
             items: vec![
-                MenuItem { title: "Hide Sidebar".into(), shortcut: Some("⌃⌘S".into()), enabled: true, ..MenuItem::default() },
+                MenuItem {
+                    title: "Hide Sidebar".into(),
+                    shortcut: Some("⌃⌘S".into()),
+                    enabled: true,
+                    ..MenuItem::default()
+                },
                 MenuItem { separator: true, ..MenuItem::default() },
                 MenuItem { title: "Aurora Theme".into(), enabled: true, checked: true, ..MenuItem::default() },
             ],

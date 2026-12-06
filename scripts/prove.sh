@@ -6,7 +6,8 @@
 # clicks, keys bound in a key context, cmd-k, scroll, resize), checking each
 # step changed what the window shows. Then it drives it again by its
 # accessibility tree alone with crates/slate/examples/hello.nodes.json (wait
-# for a node, press, focus, click a node; no points, no fixed waits) and
+# for a node, focus and type into a text field, press, focus, click a node;
+# no points, no fixed waits) and
 # checks the tree it saved shows what the steps did. While each run goes, it asks System Events for the frontmost app every
 # 100 ms and fails if the example ever becomes frontmost (it reports any other
 # change, which comes from some other app), and it checks with CGWindowList
@@ -132,7 +133,12 @@ drive drive-screencapture "$out/screencapture/hello"
 echo "drive by the accessibility tree (nodes only, no points or fixed waits):"
 watched drive-nodes target/release/slate drive --steps crates/slate/examples/hello.nodes.json \
   --out "$out/drive-nodes" --size 800x500 --wait 0 -- "$out/render/hello"
-# Two presses on the button, then focus moved to the list.
+# Typing into the field focused by node, two presses on the button, then
+# focus moved to the list.
+if ! grep -A3 '"id": "message"' "$out/drive-nodes/after.json" | grep -q '"value": "Typed by node"'; then
+  echo "FAIL: drive-nodes/after.json doesn't show the text typed into the field" >&2
+  exit 1
+fi
 if ! grep -q '"label": "Clicked 2 times"' "$out/drive-nodes/after.json"; then
   echo "FAIL: drive-nodes/after.json doesn't show the button pressed twice" >&2
   exit 1
