@@ -39,7 +39,8 @@
 //!
 //! Steps can also find controls in the window's accessibility tree, the one
 //! GPUI builds with AccessKit for VoiceOver, and press, focus, click or wait
-//! for them by accessibility id or role and label ([`tree`]).
+//! for them by accessibility id or role and label ([`tree`]), or by a
+//! selector like `row in #inbox :has(#unread-dot) first` ([`select`]).
 //!
 //! All the unsafe code (the AppKit calls) lives in this crate, so apps can
 //! keep `unsafe_code = "forbid"`.
@@ -47,6 +48,7 @@
 pub mod keys;
 pub mod menus;
 pub mod protocol;
+pub mod select;
 pub mod steps;
 pub mod tree;
 

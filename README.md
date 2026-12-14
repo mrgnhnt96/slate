@@ -67,11 +67,42 @@ GPUI builds an accessibility tree with AccessKit from the elements that have bot
   { "press": "send" },
   { "focus": { "role": "list", "label": "Inbox" } },
   { "click": { "node": "row-3" } },
+  { "press": { "select": "row in #inbox :has(#unread-dot) first" } },
   { "tree": "after-send" }
 ]
 ```
 
-A node is picked by its accessibility id (`"send"`), or by any of `id`, `role` and `label` together. A role matches the app's name for it (`Role::ListItem` is `listitem`) or macOS's (`Group`), without case or spaces. Ids and labels match exactly. A step fails when no node matches, and when more than one does, listing them, so it never acts on one by chance.
+A node is picked by its accessibility id (`"send"`), by any of `id`, `role` and `label` together, or by a selector (`{"select": "..."}`). A role matches the app's name for it (`Role::ListItem` is `listitem`) or macOS's (`Group`), without case, spaces or dashes. Ids and labels match exactly. A step fails when no node matches, and when more than one does, listing them, so it never acts on one by chance.
+
+#### Selectors
+
+A selector says which nodes, the way a person would describe them. It's checked when the steps file is read: one that doesn't read, or that names a property a node doesn't have, stops the drive with the column it went wrong at, never picking more than was meant.
+
+| Selector | Picks |
+| --- | --- |
+| `#send` | The node whose id is `send`. Quote an id with other characters: `#"row 3"`. |
+| `button`, `*` | Nodes with that role; any node. |
+| `button "Send"` | A button labelled exactly `Send`. A label on its own, `"Send"`, is any node with it. |
+| `row ~"lunch"` | Whose label holds `lunch`, in any case. |
+| `row ^"Re:"` | Whose label starts with `Re:`. |
+| `row /^Invoice \d+$/i` | Whose label the regex matches. Flags: `i`, `m`, `s`, `x`. |
+| `[value="3"]`, `[id~="row"]`, `[label^="Re"]`, `[label=/x/]` | Any text property: `role`, `mac_role`, `id`, `label`, `value`, `view`, `source`, or `actions` (one of them). |
+| `[value]`, `[!value]` | Has the property, or not. |
+| `[x=10]`, `[width=8]` | Its frame, in window points. |
+| `[enabled]`, `[!focused]`, `[checked=false]` | A state: `enabled`, `focused`, `selected`, `checked`, `expanded`, `hidden`, `clipped`. |
+| `row in #inbox` | A row anywhere inside `#inbox`. |
+| `#list > row` | A row directly inside `#list`. |
+| `label "To" + textinput` | The text field right after the label, among its siblings. |
+| `parent of #unread-dot` | The node holding it. |
+| `row:has(#unread-dot)`, `row:has(> image)` | A row with an unread dot anywhere inside it, or directly. |
+| `button:not([enabled])`, `*:is(#ok, #cancel)` | Not, or any of, other selectors. |
+| `row:parent-is(#inbox)` | A row whose parent is `#inbox`. |
+| `row in #inbox first` | Then picks: `first`, `last`, `nth 2`, `nth-last 2`, `2..4`, `odd`, `even`, counting from 1 in the order the tree shows them. |
+| `button "OK", button "Done"` | Either. |
+
+Filters written after a space at the end of an `in` apply to what it finds, so `row in #inbox :has(#unread-dot) first` is the first row with an unread dot, while `row in #inbox:has(#unread-dot)` looks in an inbox that has one.
+
+Hidden nodes, and everything inside them, are skipped unless the selector asks for `[hidden]`. A node whose middle is outside the window, or scrolled out of a scroll area it's in, is `clipped`: it's found, but can't be pressed or clicked until a step scrolls to it.
 
 A `tree` step's file holds the window's nodes, each with:
 
@@ -81,7 +112,7 @@ A `tree` step's file holds the window's nodes, each with:
 | `id` | Its `.accessibility_id(...)`. |
 | `label`, `value`, `checked` | Its text, what it holds, whether a toggle or tab is on. |
 | `frame` | Where it is, in window points from the top left. |
-| `enabled`, `focused` | Its state. |
+| `enabled`, `focused`, `selected`, `expanded`, `hidden`, `clipped` | Its state. The last four are written only when set. Slate doesn't read `selected`, `expanded` and `hidden` from macOS yet, so on a Mac app only `clipped` is set. |
 | `actions` | `press`, `focus`: what a step can do to it. |
 | `view`, `source` | The GPUI view that rendered it and where it was built (`src/inbox.rs:42:9`, debug builds only), where Slate can pair macOS's nodes with GPUI's. |
 | `children` | The nodes inside it. |

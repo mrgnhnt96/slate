@@ -12,6 +12,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::select::Selector;
+
 /// A `tree` step's record, saved as `<name>.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Tree {
@@ -20,7 +22,7 @@ pub struct Tree {
 }
 
 /// One element in the accessibility tree.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     /// What the element is, as the app named it (`Role::Label` is `Label`),
     /// or as macOS does when Slate can't tell.
@@ -40,10 +42,25 @@ pub struct Node {
     /// Whether a checkbox, switch or tab is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<bool>,
+    /// Whether a row, tab or item is the selected one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    /// Whether a disclosure, menu or tree row is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
     /// Where it is, in window points from the window's top left.
     pub frame: Frame,
     pub enabled: bool,
     pub focused: bool,
+    /// In the tree but not drawn (offstage, or excluded from what a screen
+    /// reader reads). Selectors skip it, and everything inside it, unless
+    /// they ask for `[hidden]`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    /// Its middle is out of view: outside the window, or scrolled out of a
+    /// scroll area it's in. See [`Tree::mark_clipped`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clipped: bool,
     /// What a step can do to it: `press`, `focus`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
@@ -70,6 +87,10 @@ pub struct Frame {
     pub height: f32,
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 impl Frame {
     pub fn center(&self) -> (f32, f32) {
         (self.x + self.width / 2., self.y + self.height / 2.)
@@ -78,15 +99,92 @@ impl Frame {
     pub fn contains(&self, (x, y): (f32, f32)) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.width && y < self.y + self.height
     }
+
+    fn is_empty(&self) -> bool {
+        self.width <= 0. || self.height <= 0.
+    }
+
+    /// Where it overlaps `other`, empty where they don't.
+    fn intersect(&self, other: &Frame) -> Frame {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = (self.x + self.width).min(other.x + other.width);
+        let bottom = (self.y + self.height).min(other.y + other.height);
+        Frame { x, y, width: (right - x).max(0.), height: (bottom - y).max(0.) }
+    }
 }
 
-/// The node a step acts on: its accessibility id (`"send"`), or what it is
-/// and says (`{"role": "button", "label": "Send"}`).
+/// The node a step acts on: its accessibility id (`"send"`), what it is and
+/// says (`{"role": "button", "label": "Send"}`), or a selector
+/// (`{"select": "row in #inbox first"}`, see [`crate::select`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(try_from = "TargetForm", into = "TargetForm")]
 pub enum Target {
     Id(String),
     Match(Query),
+    Select(Selector),
+}
+
+/// How a target is written in a steps file. A selector is read and checked
+/// as the file is, so one that doesn't read stops the run before the app
+/// starts, with its column.
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum TargetForm {
+    Id(String),
+    Select(SelectForm),
+    Match(Query),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectForm {
+    select: String,
+}
+
+/// Read by its shape rather than untagged, so a form that doesn't read
+/// says what's wrong with it instead of matching none.
+impl<'de> Deserialize<'de> for TargetForm {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match &value {
+            serde_json::Value::String(id) => Ok(TargetForm::Id(id.clone())),
+            serde_json::Value::Object(form) if form.contains_key("select") => {
+                serde_json::from_value(value).map(TargetForm::Select).map_err(D::Error::custom)
+            }
+            serde_json::Value::Object(_) => {
+                serde_json::from_value(value).map(TargetForm::Match).map_err(D::Error::custom)
+            }
+            _ => Err(D::Error::custom(
+                "a node is an id (\"send\"), a role and label ({\"role\": \"button\", \"label\": \"Send\"}) or a selector ({\"select\": \"#send\"})",
+            )),
+        }
+    }
+}
+
+impl TryFrom<TargetForm> for Target {
+    type Error = String;
+
+    fn try_from(form: TargetForm) -> Result<Self, String> {
+        Ok(match form {
+            TargetForm::Id(id) => Target::Id(id),
+            TargetForm::Match(query) => Target::Match(query),
+            TargetForm::Select(SelectForm { select }) => {
+                Target::Select(Selector::parse(&select).map_err(|error| format!("selector {select:?}: {error}"))?)
+            }
+        })
+    }
+}
+
+impl From<Target> for TargetForm {
+    fn from(target: Target) -> Self {
+        match target {
+            Target::Id(id) => TargetForm::Id(id),
+            Target::Match(query) => TargetForm::Match(query),
+            Target::Select(selector) => TargetForm::Select(SelectForm { select: selector.to_string() }),
+        }
+    }
 }
 
 /// The fields a node must all have. A role matches the app's name for it or
@@ -119,6 +217,7 @@ impl Target {
     pub fn describe(&self) -> String {
         match self {
             Target::Id(id) => format!("{id:?}"),
+            Target::Select(selector) => selector.to_string(),
             Target::Match(query) => {
                 let mut parts = Vec::new();
                 if let Some(role) = &query.role {
@@ -135,22 +234,22 @@ impl Target {
         }
     }
 
-    fn matches(&self, node: &Node) -> bool {
+    /// The target as a selector: an id is `#id`, a query its role with an
+    /// exact label and id.
+    pub fn selector(&self) -> Selector {
         match self {
-            Target::Id(id) => node.id.as_deref() == Some(id),
+            Target::Id(id) => Selector::exact(self.describe(), None, None, Some(id)),
             Target::Match(query) => {
-                query.id.as_ref().is_none_or(|id| node.id.as_ref() == Some(id))
-                    && query
-                        .role
-                        .as_deref()
-                        .is_none_or(|role| same_role(role, &node.role) || same_role(role, &node.mac_role))
-                    && query.label.as_ref().is_none_or(|label| node.label.as_ref() == Some(label))
+                Selector::exact(self.describe(), query.role.as_deref(), query.label.as_deref(), query.id.as_deref())
             }
+            Target::Select(selector) => selector.clone(),
         }
     }
 }
 
-fn same_role(wanted: &str, role: &str) -> bool {
+/// Whether two roles are the same once `AX`, case, spaces and dashes are
+/// set aside.
+pub(crate) fn same_role(wanted: &str, role: &str) -> bool {
     let bare = |role: &str| {
         let role = role.strip_prefix("AX").unwrap_or(role);
         role.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase()
@@ -172,33 +271,32 @@ impl Tree {
         all
     }
 
-    /// The one node `target` picks, which must show in the window: a press
-    /// or a click lands in the middle of it, so one scrolled out of view
-    /// would miss.
+    /// The one node `target` picks, which must show: a press or a click
+    /// lands in the middle of it, so one out of the window's view or
+    /// scrolled out of its scroll area would miss.
     pub fn find_shown(&self, target: &Target) -> Result<&Node, String> {
         let node = self.find(target)?;
-        match self.nodes.first() {
-            Some(window) if !window.frame.contains(node.frame.center()) => {
-                Err(format!("{} is out of the window's view; scroll to it first", node.describe()))
-            }
-            _ => Ok(node),
+        let outside = self.nodes.first().is_some_and(|window| !window.frame.contains(node.frame.center()));
+        if node.clipped || outside {
+            return Err(format!("{} is out of the window's view; scroll to it first", node.describe()));
         }
+        Ok(node)
     }
 
     /// How many nodes `target` matches.
     pub fn count(&self, target: &Target) -> usize {
-        self.all().into_iter().filter(|node| target.matches(node)).count()
+        self.select(&target.selector()).len()
     }
 
     /// The one node `target` picks. More than one is an error that lists
     /// them, so a step never acts on a node by chance.
     pub fn find(&self, target: &Target) -> Result<&Node, String> {
-        let found: Vec<&Node> = self.all().into_iter().filter(|node| target.matches(node)).collect();
+        let found = self.select(&target.selector());
         match found.as_slice() {
             [node] => Ok(node),
             [] => Err(format!("no node is {}", target.describe())),
             many => Err(format!(
-                "{} nodes are {}: {}; add a role, label or id to pick one",
+                "{} nodes are {}: {}; add a role, label or id, or pick one with first or nth 2",
                 many.len(),
                 target.describe(),
                 many.iter().map(|node| node.describe()).collect::<Vec<_>>().join(", ")
@@ -222,10 +320,36 @@ impl Tree {
         pair(&mut self.nodes, &[root], nodes);
     }
 
+    /// Marks each node whose middle is out of view: outside the top nodes
+    /// (the window), or outside a scroll area it's in, scrolled out of it.
+    /// Other nodes don't clip what's in them, since a popover can draw
+    /// outside the node that holds it.
+    pub fn mark_clipped(&mut self) {
+        fn walk(nodes: &mut [Node], view: Option<Frame>) {
+            for node in nodes {
+                node.clipped = view.is_some_and(|view| !view.contains(node.frame.center()));
+                let inner = match view {
+                    None if !node.frame.is_empty() => Some(node.frame),
+                    Some(view) if scrolls(node) && !node.frame.is_empty() => Some(view.intersect(&node.frame)),
+                    view => view,
+                };
+                walk(&mut node.children, inner);
+            }
+        }
+        walk(&mut self.nodes, None);
+    }
+
     pub fn write(&self, path: &Path) -> std::io::Result<()> {
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(path, text + "\n")
     }
+}
+
+/// Whether the node scrolls what's in it: a scroll area, or one that takes
+/// a scroll action.
+fn scrolls(node: &Node) -> bool {
+    ["ScrollArea", "ScrollView"].iter().any(|role| same_role(role, &node.role) || same_role(role, &node.mac_role))
+        || node.actions.iter().any(|action| action.starts_with("scroll"))
 }
 
 fn pair(nodes: &mut [Node], keys: &[&str], record: &serde_json::Value) {
@@ -276,16 +400,10 @@ mod tests {
             mac_role: role.into(),
             id: id.map(Into::into),
             label: label.map(Into::into),
-            value: None,
-            checked: None,
             frame: Frame { x: 10., y: 20., width: 100., height: 40. },
             enabled: true,
-            focused: false,
-            actions: vec![],
-            view: None,
-            source: None,
             children,
-            handle: 0,
+            ..Node::default()
         }
     }
 
