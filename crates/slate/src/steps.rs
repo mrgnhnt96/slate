@@ -10,12 +10,27 @@
 //! [
 //!   { "wait": 300 },
 //!   { "click": { "x": 120, "y": 160 } },
+//!   { "click": "send" },
+//!   { "click": { "select": "row in #inbox first", "button": "right" } },
+//!   { "click": { "node": "volume", "at": 30 } },
 //!   { "type": "hello" },
+//!   { "clear": "search" },
+//!   { "set_value": { "node": "volume", "value": 40 } },
 //!   { "key": "cmd-k" },
 //!   { "key": "down down enter" },
 //!   { "move": { "x": 400, "y": 200 } },
+//!   { "hover": "send" },
+//!   { "unhover": "send" },
+//!   { "long_press": { "node": "send", "duration": 1000 } },
 //!   { "scroll": { "x": 400, "y": 300, "dy": 240 } },
+//!   { "scroll": { "node": "inbox", "ticks": 3 } },
+//!   { "scroll": { "node": "inbox", "to": "bottom" } },
+//!   { "scroll": { "until": "row-40" } },
 //!   { "drag": { "from": { "x": 320, "y": 400 }, "to": { "x": 480, "y": 400 } } },
+//!   { "drag": { "from": "card-1", "to": { "node": "done", "at": { "y": 10 } }, "duration": 300 } },
+//!   { "drag": { "from": "volume-thumb", "by": { "x": 40, "y": 0 } } },
+//!   { "choose": { "node": "fruit", "option": { "role": "menu item", "label": "Pear" } } },
+//!   { "drop": { "paths": ["notes.md"], "node": "attachments" } },
 //!   { "menu": "View > Hide Sidebar" },
 //!   { "menus": "menu-bar" },
 //!   { "resize": "1280x820" },
@@ -24,29 +39,38 @@
 //!   { "press": { "role": "button", "label": "Send" } },
 //!   { "press": { "select": "row in #inbox :has(#unread-dot) first" } },
 //!   { "focus": "search" },
-//!   { "click": { "node": "inbox-row-1" } },
 //!   { "tree": "after-send" }
 //! ]
 //! ```
 //!
-//! `press`, `focus`, `until` and a `click` with a `node` pick a node from the
-//! window's accessibility tree ([`crate::tree`]) by its accessibility id, by
-//! its role and label, or by a selector ([`crate::select`]), so they keep
-//! working when the layout moves. A selector that doesn't read stops the
-//! file before the app starts, with the column it went wrong at.
+//! Every step that acts on a node picks it from the window's accessibility
+//! tree ([`crate::tree`]) by its accessibility id, by its role and label, or
+//! by a selector ([`crate::select`]), so it keeps working when the layout
+//! moves. A selector that doesn't read stops the file before the app starts,
+//! with the column it went wrong at. One that picks more than one node fails
+//! the step and lists them, unless it says which with `first`, `last` or
+//! `nth`.
 //!
-//! Clicks, drags and scrolls over a native view the app laid over its GPUI
+//! A pointer step (`click`, `hover`, `long_press`, `scroll`, `drag`, `drop`)
+//! lands on a [`Place`]: a point (`{"x": 10, "y": 20}`), the middle of a node
+//! (`"send"`, `{"select": "…"}`), or a point in a node (`{"node": "volume",
+//! "at": 30}`, see [`At`]).
+//!
+//! Clicks, drags and hovers over a native view the app laid over its GPUI
 //! view (a `wry` WKWebView) go to that view as AppKit events, and keys and
 //! typing go to it while it has the keyboard, the way they would for a person.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
 
 use crate::protocol::{Shot, Size};
-use crate::tree::Target;
+use crate::tree::{Frame, Target};
 
 /// The record of a drive the app writes into `SLATE_OUT` once it has played
 /// the steps (or stopped at one that failed), just before it quits.
@@ -57,7 +81,7 @@ pub const SETTLE: Duration = Duration::from_millis(50);
 
 /// One thing to do to the window.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase", deny_unknown_fields)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
     /// Keystrokes in GPUI's keybinding syntax, separated by spaces:
     /// `"cmd-k"`, `"j"`, `"shift-tab enter"`. Each goes through the app's
@@ -67,15 +91,32 @@ pub enum Step {
     /// Text typed into the focused element one character at a time, as if from
     /// the keyboard. Characters bound to actions (a `j` in a list) run them.
     Type(String),
-    /// A mouse click (press and release) at a point in the window.
+    /// A mouse click (press and release) on a place: a double or triple
+    /// click with `count`, a right click with `button`.
     Click(Click),
     /// The mouse moving to a point in the window, for hover states.
     Move(Point),
-    /// A scroll wheel turn over a point in the window.
+    /// The mouse moving onto a place, for hover states.
+    Hover(Place),
+    /// The mouse leaving a node, out of the window, so nothing is hovered.
+    Unhover(Target),
+    /// The left button held down on a place for a while, then released.
+    LongPress(LongPress),
+    /// A scroll wheel turn over a place, by points or wheel ticks, to an
+    /// edge, or until a node is in view.
     Scroll(Scroll),
-    /// The left button pressed at one point, the pointer moved to another
-    /// with it held, then released there.
+    /// The left button pressed at one place, the pointer moved to another
+    /// (or by an offset) with it held, then released there.
     Drag(Drag),
+    /// Empties a text field: its text selected and deleted.
+    Clear(Target),
+    /// Sets a node's value, through accessibility when the node takes one
+    /// (a slider), else by replacing a text field's text.
+    SetValue(SetValue),
+    /// Opens a popup or dropdown and chooses an option in it, both by node.
+    Choose(Choose),
+    /// Files dropped onto the window from outside, as from the Finder.
+    Drop(FileDrop),
     /// Chooses an item in the app's menu bar, by its menus' titles and its
     /// own: `"View > Hide Sidebar"`. Fails when it's disabled.
     Menu(String),
@@ -108,7 +149,7 @@ pub struct Until {
     pub timeout: u64,
 }
 
-/// How long an `until` step waits when it doesn't say.
+/// How long an `until` or `choose` step waits when it doesn't say.
 pub const UNTIL_TIMEOUT: u64 = 5000;
 
 /// `{"until": "send"}` or `{"until": {"node": "send", "timeout": 2000}}`.
@@ -130,7 +171,7 @@ fn until_timeout() -> u64 {
 }
 
 impl<'de> Deserialize<'de> for UntilForm {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Full {
             node: Target,
@@ -138,8 +179,7 @@ impl<'de> Deserialize<'de> for UntilForm {
             timeout: u64,
         }
 
-        use serde::de::Error;
-        let value = serde_json::Value::deserialize(deserializer)?;
+        let value = Value::deserialize(deserializer)?;
         let full = value.as_object().is_some_and(|form| form.contains_key("node") || form.contains_key("timeout"));
         if full {
             let Full { node, timeout } = serde_json::from_value(value).map_err(D::Error::custom)?;
@@ -173,26 +213,269 @@ pub struct Point {
     pub y: f32,
 }
 
-/// A click at `x`, `y`, or at the middle of a `node`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Where a pointer step lands: a point in the window (`{"x": 10, "y": 20}`),
+/// the middle of a node (`"send"`, `{"select": "…"}`, `{"role": …}`), or a
+/// point in a node (`{"node": "volume", "at": 30}`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    Point(Point),
+    Node { node: Target, at: Option<At> },
+}
+
+const PLACE_NEEDS: &str = "needs x and y, or a node";
+
+impl Place {
+    /// The middle of a node.
+    pub fn node(node: Target) -> Self {
+        Place::Node { node, at: None }
+    }
+
+    /// The node it lands on, if it's one.
+    pub fn target(&self) -> Option<&Target> {
+        match self {
+            Place::Point(_) => None,
+            Place::Node { node, .. } => Some(node),
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Place::Point(point) if !(point.x.is_finite() && point.y.is_finite()) => {
+                Err("the point isn't a number".into())
+            }
+            Place::Point(_) => Ok(()),
+            Place::Node { node, at } => {
+                node.check()?;
+                at.map(At::check).transpose().map(drop)
+            }
+        }
+    }
+
+    /// How it reads in messages: `120,160`, `"send"`, `"volume" at 30%`.
+    pub fn describe(&self) -> String {
+        match self {
+            Place::Point(point) => format!("{},{}", point.x, point.y),
+            Place::Node { node, at: None } => node.describe(),
+            Place::Node { node, at: Some(at) } => format!("{} at {}", node.describe(), at.describe()),
+        }
+    }
+
+    /// Reads a place by its shape, so a form that doesn't read says what's
+    /// wrong with it instead of matching none.
+    fn read(value: Value) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct NodeForm {
+            node: Target,
+            #[serde(default)]
+            at: Option<At>,
+        }
+
+        let has = |key: &str| value.as_object().is_some_and(|form| form.contains_key(key));
+        let point = has("x") || has("y");
+        if has("node") && point {
+            return Err("a node or a point (x and y), not both".into());
+        }
+        if has("node") {
+            let NodeForm { node, at } = serde_json::from_value(value).map_err(|error| error.to_string())?;
+            return Ok(Place::Node { node, at });
+        }
+        if point {
+            if !(has("x") && has("y")) {
+                return Err(PLACE_NEEDS.into());
+            }
+            return serde_json::from_value(value).map(Place::Point).map_err(|error| error.to_string());
+        }
+        if has("at") {
+            return Err("a point in a node is {\"node\": …, \"at\": …}".into());
+        }
+        match value {
+            Value::String(_) | Value::Object(_) => {
+                serde_json::from_value(value).map(Place::node).map_err(|error| error.to_string())
+            }
+            _ => Err(format!("{PLACE_NEEDS}: {{\"x\": 10, \"y\": 20}}, \"send\" or {{\"node\": \"send\"}}")),
+        }
+    }
+
+    fn write(&self, form: &mut Map<String, Value>) {
+        match self {
+            Place::Point(point) => {
+                form.insert("x".into(), point.x.into());
+                form.insert("y".into(), point.y.into());
+            }
+            Place::Node { node, at } => {
+                form.insert("node".into(), serde_json::to_value(node).unwrap_or_default());
+                if let Some(at) = at {
+                    form.insert("at".into(), serde_json::to_value(at).unwrap_or_default());
+                }
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Place {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Place::read(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
+impl Serialize for Place {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut form = Map::new();
+        self.write(&mut form);
+        form.serialize(serializer)
+    }
+}
+
+/// A point in a node, in percent of its frame: `{"x": 25, "y": 50}` from its
+/// top left (either one left out is 50, the middle), or one number, how far
+/// along its longer side, which is how far along a slider is: from the left
+/// of a wide node, from the bottom of a tall one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum At {
+    Along(f32),
+    Point { x: f32, y: f32 },
+}
+
+impl At {
+    fn check(self) -> Result<(), String> {
+        let (x, y) = match self {
+            At::Along(along) => (along, 50.),
+            At::Point { x, y } => (x, y),
+        };
+        if [x, y].iter().all(|percent| (0.0..=100.).contains(percent)) {
+            Ok(())
+        } else {
+            Err(format!("at {} should be percents, 0 to 100", self.describe()))
+        }
+    }
+
+    fn describe(self) -> String {
+        match self {
+            At::Along(along) => format!("{along}%"),
+            At::Point { x, y } => format!("{x}%,{y}%"),
+        }
+    }
+
+    /// The point in `frame` it means, kept inside the frame so the far edge
+    /// (100%) still lands on the node.
+    pub fn point(self, frame: &Frame) -> Point {
+        let (x, y) = match self {
+            At::Along(along) if frame.width >= frame.height => (along, 50.),
+            At::Along(along) => (50., 100. - along),
+            At::Point { x, y } => (x, y),
+        };
+        let inside =
+            |start: f32, length: f32, percent: f32| start + (length * percent / 100.).min(length - 0.5).max(0.);
+        Point { x: inside(frame.x, frame.width, x), y: inside(frame.y, frame.height, y) }
+    }
+}
+
+impl<'de> Deserialize<'de> for At {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Form {
+            #[serde(default = "half")]
+            x: f32,
+            #[serde(default = "half")]
+            y: f32,
+        }
+
+        match Value::deserialize(deserializer)? {
+            Value::Number(along) => Ok(At::Along(along.as_f64().unwrap_or(f64::NAN) as f32)),
+            value @ Value::Object(_) => {
+                let Form { x, y } = serde_json::from_value(value).map_err(D::Error::custom)?;
+                Ok(At::Point { x, y })
+            }
+            _ => Err(D::Error::custom("at is a percent along the node (30) or a point in it ({\"x\": 25, \"y\": 50})")),
+        }
+    }
+}
+
+impl Serialize for At {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            At::Along(along) => along.serialize(serializer),
+            At::Point { x, y } => Point { x, y }.serialize(serializer),
+        }
+    }
+}
+
+fn half() -> f32 {
+    50.
+}
+
+/// Reads a pointer step: where it lands (`None` when it doesn't say) and the
+/// step's own `options` beside it. `{"click": "send"}` is a place alone.
+fn read_pointer<'de, D: Deserializer<'de>, O: DeserializeOwned>(
+    deserializer: D,
+    options: &[&str],
+) -> Result<(Option<Place>, O), D::Error> {
+    let (place, own) = match Value::deserialize(deserializer)? {
+        Value::Object(mut form) => {
+            let own: Map<String, Value> = options.iter().filter_map(|key| form.remove_entry(*key)).collect();
+            ((!form.is_empty()).then_some(Value::Object(form)), own)
+        }
+        value => (Some(value), Map::new()),
+    };
+    let options = serde_json::from_value(Value::Object(own)).map_err(D::Error::custom)?;
+    Ok((place.map(Place::read).transpose().map_err(D::Error::custom)?, options))
+}
+
+/// A pointer step as it's written: its place's fields and its own.
+fn write_pointer<S: Serializer>(
+    serializer: S,
+    place: Option<&Place>,
+    options: impl Serialize,
+) -> Result<S::Ok, S::Error> {
+    let mut form = match serde_json::to_value(options) {
+        Ok(Value::Object(form)) => form,
+        _ => Map::new(),
+    };
+    if let Some(place) = place {
+        place.write(&mut form);
+    }
+    form.serialize(serializer)
+}
+
+/// A click on a place.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Click {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub x: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub y: Option<f32>,
-    /// The node to click in the middle of, instead of `x` and `y`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node: Option<Target>,
+    pub place: Place,
     /// `left` (the default), `right` or `middle`.
-    #[serde(default)]
     pub button: Button,
     /// 2 for a double click, 3 for a triple click.
-    #[serde(default = "one")]
     pub count: u32,
     /// Modifier keys held during the click, like `"cmd"` or `"cmd-shift"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modifiers: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClickOptions {
+    #[serde(default)]
+    button: Button,
+    #[serde(default = "one")]
+    count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modifiers: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for Click {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (place, ClickOptions { button, count, modifiers }) =
+            read_pointer(deserializer, &["button", "count", "modifiers"])?;
+        let place = place.ok_or_else(|| D::Error::custom(format!("a click {PLACE_NEEDS}")))?;
+        Ok(Click { place, button, count, modifiers })
+    }
+}
+
+impl Serialize for Click {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let options = ClickOptions { button: self.button, count: self.count, modifiers: self.modifiers.clone() };
+        write_pointer(serializer, Some(&self.place), options)
+    }
 }
 
 fn one() -> u32 {
@@ -202,15 +485,14 @@ fn one() -> u32 {
 impl Click {
     /// A left click at a point.
     pub fn at(x: f32, y: f32) -> Self {
-        Self { x: Some(x), y: Some(y), node: None, button: Button::Left, count: 1, modifiers: None }
+        Self { place: Place::Point(Point { x, y }), button: Button::Left, count: 1, modifiers: None }
     }
 
-    /// Where it clicks, once a click on a node has been given the node's
-    /// middle.
+    /// Where it clicks, once a click on a node has been given its point.
     pub fn point(&self) -> Result<Point, String> {
-        match (self.x, self.y) {
-            (Some(x), Some(y)) => Ok(Point { x, y }),
-            _ => Err("the click has no point".into()),
+        match &self.place {
+            Place::Point(point) => Ok(*point),
+            Place::Node { .. } => Err("the click has no point".into()),
         }
     }
 }
@@ -224,29 +506,196 @@ pub enum Button {
     Middle,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Scroll {
-    /// Where the mouse is while it scrolls.
-    pub x: f32,
-    pub y: f32,
-    /// Points to scroll right (negative: left).
-    #[serde(default)]
-    pub dx: f32,
-    /// Points to scroll down the content (negative: up).
-    #[serde(default)]
-    pub dy: f32,
+/// The left button held on a place for `duration` milliseconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LongPress {
+    pub place: Place,
+    pub duration: u64,
 }
 
+/// How long a long press holds when it doesn't say.
+pub const LONG_PRESS: u64 = 800;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LongPressOptions {
+    #[serde(default = "long_press")]
+    duration: u64,
+}
+
+fn long_press() -> u64 {
+    LONG_PRESS
+}
+
+impl<'de> Deserialize<'de> for LongPress {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (place, LongPressOptions { duration }) = read_pointer(deserializer, &["duration"])?;
+        let place = place.ok_or_else(|| D::Error::custom(format!("a long press {PLACE_NEEDS}")))?;
+        Ok(LongPress { place, duration })
+    }
+}
+
+impl Serialize for LongPress {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        write_pointer(serializer, Some(&self.place), LongPressOptions { duration: self.duration })
+    }
+}
+
+/// A scroll over a place: by `dx` and `dy` points, by `ticks` of the wheel,
+/// `to` an edge, or `until` a node is in view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scroll {
+    /// What it scrolls over. A scroll `until` a node may leave it out, and
+    /// scrolls the scroll area the node is in.
+    pub place: Option<Place>,
+    /// Points to scroll right (negative: left).
+    pub dx: f32,
+    /// Points to scroll down the content (negative: up).
+    pub dy: f32,
+    /// Wheel ticks (lines) down the content (negative: up).
+    pub ticks: Option<f32>,
+    /// All the way to an edge.
+    pub to: Option<Edge>,
+    /// Scrolls a page at a time (or `dy`/`dx`) until this node is in view.
+    pub until: Option<Target>,
+    /// Milliseconds a scroll `until` keeps going at most.
+    pub timeout: u64,
+}
+
+/// How long a scroll `until` keeps going when it doesn't say.
+pub const SCROLL_TIMEOUT: u64 = 10_000;
+
+/// An edge of a scroll area's content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScrollOptions {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    dx: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    dy: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ticks: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to: Option<Edge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until: Option<Target>,
+    #[serde(default = "scroll_timeout")]
+    timeout: u64,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.
+}
+
+fn scroll_timeout() -> u64 {
+    SCROLL_TIMEOUT
+}
+
+impl<'de> Deserialize<'de> for Scroll {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (place, ScrollOptions { dx, dy, ticks, to, until, timeout }) =
+            read_pointer(deserializer, &["dx", "dy", "ticks", "to", "until", "timeout"])?;
+        Ok(Scroll { place, dx, dy, ticks, to, until, timeout })
+    }
+}
+
+impl Serialize for Scroll {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let options = ScrollOptions {
+            dx: self.dx,
+            dy: self.dy,
+            ticks: self.ticks,
+            to: self.to,
+            until: self.until.clone(),
+            timeout: self.timeout,
+        };
+        write_pointer(serializer, self.place.as_ref(), options)
+    }
+}
+
+impl Scroll {
+    /// A scroll by points over a point.
+    pub fn at(x: f32, y: f32, dx: f32, dy: f32) -> Self {
+        Scroll {
+            place: Some(Place::Point(Point { x, y })),
+            dx,
+            dy,
+            ticks: None,
+            to: None,
+            until: None,
+            timeout: SCROLL_TIMEOUT,
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if let Some(place) = &self.place {
+            place.check()?;
+        }
+        if ![self.dx, self.dy].iter().chain(&self.ticks).all(|distance| distance.is_finite()) {
+            return Err("the distance isn't a number".into());
+        }
+        let by = self.dx != 0. || self.dy != 0.;
+        if let Some(node) = &self.until {
+            node.check()?;
+            if self.ticks.is_some() || self.to.is_some() {
+                return Err(
+                    "a scroll until a node moves by itself: give dx or dy for each turn, not ticks or to".into()
+                );
+            }
+            return Ok(());
+        }
+        if self.place.is_none() {
+            return Err(format!("a scroll {PLACE_NEEDS} to scroll over"));
+        }
+        match [by, self.ticks.is_some(), self.to.is_some()].iter().filter(|given| **given).count() {
+            0 => Err("say how far: dx or dy, ticks, to (top, bottom, left or right) or until a node shows".into()),
+            1 => Ok(()),
+            _ => Err("scroll by dx and dy, by ticks or to an edge, one of them".into()),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let over = self.place.as_ref().map(Place::describe);
+        let over = over.as_deref().unwrap_or("its scroll area");
+        if let Some(node) = &self.until {
+            return format!("scroll {over} until {} shows", node.describe());
+        }
+        if let Some(edge) = self.to {
+            return format!("scroll {over} to the {}", format!("{edge:?}").to_lowercase());
+        }
+        if let Some(ticks) = self.ticks {
+            return format!("scroll {over} {ticks} ticks");
+        }
+        format!("scroll {},{} at {over}", self.dx, self.dy)
+    }
+}
+
+/// A drag from a place to another, or by an offset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Drag {
-    pub from: Point,
-    pub to: Point,
+    pub from: Place,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Place>,
+    /// How far it drags from `from`, instead of `to`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<Point>,
     /// How many pointer moves it takes from `from` to `to`, each drawn
     /// before the next, so drag handlers see it go.
     #[serde(default = "default_moves")]
     pub moves: u32,
+    /// Milliseconds from press to release, spread over the moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<u64>,
     /// Modifier keys held through the drag, like `"alt"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modifiers: Option<String>,
@@ -263,10 +712,116 @@ fn default_moves() -> u32 {
 }
 
 impl Drag {
-    /// Where the pointer is after move `index` of `moves` (1 to `moves`).
-    pub fn at(&self, index: u32) -> Point {
-        let t = index as f32 / self.moves as f32;
-        Point { x: self.from.x + (self.to.x - self.from.x) * t, y: self.from.y + (self.to.y - self.from.y) * t }
+    /// A drag from one point to another.
+    pub fn between(from: Point, to: Point) -> Self {
+        Drag {
+            from: Place::Point(from),
+            to: Some(Place::Point(to)),
+            by: None,
+            moves: DRAG_MOVES,
+            duration: None,
+            modifiers: None,
+        }
+    }
+
+    /// The pause before each move and before the release.
+    pub fn frame(&self) -> Duration {
+        self.duration.map_or(DRAG_FRAME, |ms| Duration::from_millis(ms) / (self.moves + 1))
+    }
+
+    fn describe(&self) -> String {
+        match (&self.to, self.by) {
+            (Some(to), _) => format!("drag {} to {}", self.from.describe(), to.describe()),
+            (None, Some(by)) => format!("drag {} by {},{}", self.from.describe(), by.x, by.y),
+            (None, None) => format!("drag {}", self.from.describe()),
+        }
+    }
+}
+
+/// Where the pointer is after move `index` of `moves` (1 to `moves`) from
+/// `from` to `to`.
+pub fn drag_point(from: Point, to: Point, index: u32, moves: u32) -> Point {
+    let t = index as f32 / moves as f32;
+    Point { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t }
+}
+
+/// A `set_value` step: the node, and its new value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetValue {
+    pub node: Target,
+    pub value: NodeValue,
+}
+
+/// A value a step gives a node: text, or a number (a slider's).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NodeValue {
+    Text(String),
+    Number(f64),
+}
+
+impl NodeValue {
+    /// Whether a node that says `value` has this one. Numbers match as
+    /// numbers, so `40` is `"40.0"`.
+    pub fn matches(&self, value: Option<&str>) -> bool {
+        match self {
+            NodeValue::Text(text) => value.unwrap_or_default() == text,
+            NodeValue::Number(number) => value
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .is_some_and(|read| (read - number).abs() < 1e-6),
+        }
+    }
+}
+
+impl fmt::Display for NodeValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NodeValue::Text(text) => write!(f, "{text:?}"),
+            NodeValue::Number(number) => write!(f, "{number}"),
+        }
+    }
+}
+
+/// A `choose` step: opens `node` (a popup button, a dropdown), waits for
+/// `option` to show, and chooses it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choose {
+    /// What opens the options. Left out when they already show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<Target>,
+    pub option: Target,
+    /// Milliseconds to wait for the option at most.
+    #[serde(default = "until_timeout")]
+    pub timeout: u64,
+}
+
+/// Files dropped onto a place in the window. Paths are from the steps
+/// file's folder unless they're absolute.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileDrop {
+    pub place: Place,
+    pub paths: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileDropOptions {
+    paths: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for FileDrop {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (place, FileDropOptions { paths }) = read_pointer(deserializer, &["paths"])?;
+        let place = place.ok_or_else(|| D::Error::custom(format!("a drop {PLACE_NEEDS} to drop on")))?;
+        Ok(FileDrop { place, paths })
+    }
+}
+
+impl Serialize for FileDrop {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        write_pointer(serializer, Some(&self.place), FileDropOptions { paths: self.paths.clone() })
     }
 }
 
@@ -309,19 +864,44 @@ impl Modifiers {
     }
 }
 
+/// The time a pointer step takes to put the pointer on a node and look
+/// again that it's still there.
+fn aims(place: &Place) -> Duration {
+    if place.target().is_some() { DRAG_FRAME } else { Duration::ZERO }
+}
+
 impl Step {
     /// How the step reads in messages: `step 3 (key "cmd-k")`.
     pub fn describe(&self) -> String {
         match self {
             Step::Key(keys) => format!("key {keys:?}"),
             Step::Type(text) => format!("type {text:?}"),
-            Step::Click(Click { node: Some(node), .. }) => format!("click {}", node.describe()),
             Step::Click(click) => {
-                format!("click at {},{}", click.x.unwrap_or_default(), click.y.unwrap_or_default())
+                let kind = match (click.button, click.count) {
+                    (Button::Left, 1) => "click".to_owned(),
+                    (Button::Left, 2) => "double click".to_owned(),
+                    (Button::Left, _) => "triple click".to_owned(),
+                    (button, 1) => format!("{} click", format!("{button:?}").to_lowercase()),
+                    (button, count) => format!("{} click x{count}", format!("{button:?}").to_lowercase()),
+                };
+                match &click.place {
+                    Place::Point(point) => format!("{kind} at {},{}", point.x, point.y),
+                    place => format!("{kind} {}", place.describe()),
+                }
             }
             Step::Move(point) => format!("move to {},{}", point.x, point.y),
-            Step::Scroll(scroll) => format!("scroll {},{} at {},{}", scroll.dx, scroll.dy, scroll.x, scroll.y),
-            Step::Drag(drag) => format!("drag {},{} to {},{}", drag.from.x, drag.from.y, drag.to.x, drag.to.y),
+            Step::Hover(place) => format!("hover {}", place.describe()),
+            Step::Unhover(node) => format!("unhover {}", node.describe()),
+            Step::LongPress(press) => format!("long press {} for {}ms", press.place.describe(), press.duration),
+            Step::Scroll(scroll) => scroll.describe(),
+            Step::Drag(drag) => drag.describe(),
+            Step::Clear(node) => format!("clear {}", node.describe()),
+            Step::SetValue(set) => format!("set {} to {}", set.node.describe(), set.value),
+            Step::Choose(Choose { node: Some(node), option, .. }) => {
+                format!("choose {} in {}", option.describe(), node.describe())
+            }
+            Step::Choose(choose) => format!("choose {}", choose.option.describe()),
+            Step::Drop(drop) => format!("drop {} on {}", drop.paths.join(", "), drop.place.describe()),
             Step::Menu(path) => format!("menu {path:?}"),
             Step::Menus(name) => format!("menus {name:?}"),
             Step::Wait(ms) => format!("wait {ms}ms"),
@@ -335,45 +915,80 @@ impl Step {
     }
 
     /// Time the step takes on its own, before the settle every step gets.
+    /// For a step that waits for something, the longest it waits.
     pub fn duration(&self) -> Duration {
         match self {
             Step::Wait(ms) => Duration::from_millis(*ms),
-            Step::Drag(drag) => DRAG_FRAME * (drag.moves + 1),
+            Step::Click(click) => aims(&click.place),
+            Step::Hover(place) => aims(place),
+            Step::LongPress(press) => aims(&press.place) + Duration::from_millis(press.duration),
+            Step::Drag(drag) => aims(&drag.from) + drag.frame() * (drag.moves + 1),
+            Step::Drop(drop) => aims(&drop.place) + DRAG_FRAME * 2,
+            Step::Scroll(Scroll { until: Some(_), timeout, .. }) => Duration::from_millis(*timeout),
+            Step::Choose(choose) => Duration::from_millis(choose.timeout),
+            Step::Clear(_) | Step::SetValue(_) => SETTLE * 2,
             Step::Until(until) => Duration::from_millis(until.timeout),
             _ => Duration::ZERO,
         }
     }
 
     fn check(&self) -> Result<(), String> {
-        let finite = |values: &[f32]| values.iter().all(|value| value.is_finite());
+        let modifiers = |text: &Option<String>| text.as_deref().map(Modifiers::parse).transpose().map(drop);
         match self {
             Step::Key(keys) if keys.split_whitespace().next().is_none() => Err("no keys to press".into()),
             Step::Type(text) if text.is_empty() => Err("no text to type".into()),
             Step::Click(click) => {
-                match (click.x, click.y, &click.node) {
-                    (Some(x), Some(y), None) if !finite(&[x, y]) => return Err("the point isn't a number".into()),
-                    (Some(_), Some(_), None) => {}
-                    (None, None, Some(node)) => node.check()?,
-                    (_, _, Some(_)) => return Err("click a node or a point (x and y), not both".into()),
-                    _ => return Err("a click needs x and y, or a node".into()),
-                }
+                click.place.check()?;
                 if !(1..=3).contains(&click.count) {
                     return Err(format!("count {} should be 1, 2 or 3", click.count));
                 }
-                click.modifiers.as_deref().map(Modifiers::parse).transpose().map(drop)
+                modifiers(&click.modifiers)
             }
-            Step::Move(point) if !finite(&[point.x, point.y]) => Err("the point isn't a number".into()),
-            Step::Scroll(scroll) if !finite(&[scroll.x, scroll.y, scroll.dx, scroll.dy]) => {
-                Err("the point or distance isn't a number".into())
+            Step::Move(point) => Place::Point(*point).check(),
+            Step::Hover(place) => place.check(),
+            Step::LongPress(press) => {
+                press.place.check()?;
+                if !(1..=60_000).contains(&press.duration) {
+                    return Err(format!("duration {} should be 1 to 60000 ms", press.duration));
+                }
+                Ok(())
             }
+            Step::Scroll(scroll) => scroll.check(),
             Step::Drag(drag) => {
+                drag.from.check()?;
+                match (&drag.to, drag.by) {
+                    (Some(to), None) => to.check()?,
+                    (None, Some(by)) => Place::Point(by).check()?,
+                    (Some(_), Some(_)) => return Err("drag to a place or by an offset, not both".into()),
+                    (None, None) => {
+                        return Err("a drag needs to (a place) or by (an offset, {\"x\": 40, \"y\": 0})".into());
+                    }
+                }
                 if !(1..=100).contains(&drag.moves) {
                     return Err(format!("moves {} should be 1 to 100", drag.moves));
                 }
-                drag.modifiers.as_deref().map(Modifiers::parse).transpose().map(drop)
+                if drag.duration.is_some_and(|ms| ms > 60_000) {
+                    return Err("a drag's duration should be at most 60000 ms".into());
+                }
+                modifiers(&drag.modifiers)
+            }
+            Step::SetValue(SetValue { value: NodeValue::Number(number), .. }) if !number.is_finite() => {
+                Err("the value isn't a number".into())
+            }
+            Step::SetValue(set) => set.node.check(),
+            Step::Choose(choose) => {
+                choose.node.as_ref().map(Target::check).transpose()?;
+                choose.option.check()
+            }
+            Step::Drop(drop) => {
+                drop.place.check()?;
+                if drop.paths.is_empty() || drop.paths.iter().any(String::is_empty) {
+                    return Err("say which files to drop: paths, from the steps file's folder".into());
+                }
+                Ok(())
             }
             Step::Menu(path) => menu_path(path).map(drop),
-            Step::Press(node) | Step::Focus(node) => node.check(),
+            Step::Press(node) | Step::Focus(node) | Step::Unhover(node) | Step::Clear(node) => node.check(),
             Step::Until(until) => until.node.check(),
             Step::Shot(name) | Step::Menus(name) | Step::Tree(name) => check_shot_name(name),
             _ => Ok(()),
@@ -504,29 +1119,21 @@ mod tests {
                 Step::Type("hello".into()),
                 Step::Click(Click::at(10., 20.5)),
                 Step::Click(Click {
-                    x: Some(1.),
-                    y: Some(2.),
-                    node: None,
                     button: Button::Right,
                     count: 2,
-                    modifiers: Some("cmd-shift".into())
+                    modifiers: Some("cmd-shift".into()),
+                    ..Click::at(1., 2.)
                 }),
                 Step::Move(Point { x: 3., y: 4. }),
-                Step::Scroll(Scroll { x: 5., y: 6., dx: 0., dy: 120. }),
+                Step::Scroll(Scroll::at(5., 6., 0., 120.)),
                 Step::Wait(250),
                 Step::Resize(Size { width: 1280., height: 820. }),
                 Step::Shot("after typing".into()),
+                Step::Drag(Drag::between(Point { x: 300., y: 400. }, Point { x: 420., y: 400. })),
                 Step::Drag(Drag {
-                    from: Point { x: 300., y: 400. },
-                    to: Point { x: 420., y: 400. },
-                    moves: DRAG_MOVES,
-                    modifiers: None
-                }),
-                Step::Drag(Drag {
-                    from: Point { x: 1., y: 2. },
-                    to: Point { x: 3., y: 4. },
                     moves: 4,
-                    modifiers: Some("alt".into())
+                    modifiers: Some("alt".into()),
+                    ..Drag::between(Point { x: 1., y: 2. }, Point { x: 3., y: 4. })
                 }),
                 Step::Menu("View > Hide Sidebar".into()),
                 Step::Menus("menu bar".into()),
@@ -542,13 +1149,7 @@ mod tests {
                     node: Target::Match(Query { label: Some("Sent".into()), ..Default::default() }),
                     timeout: 900
                 }),
-                Step::Click(Click {
-                    node: Some(Target::Id("inbox".into())),
-                    x: None,
-                    y: None,
-                    count: 2,
-                    ..Click::at(0., 0.)
-                }),
+                Step::Click(Click { place: Place::node(Target::Id("inbox".into())), count: 2, ..Click::at(0., 0.) }),
                 Step::Press(Target::Select("button \"Send\" in #composer".parse().unwrap())),
                 Step::Until(Until { node: Target::Select("row ~\"sent\"".parse().unwrap()), timeout: 900 }),
             ]
@@ -556,11 +1157,152 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_node_actions() {
+        let id = |id: &str| Target::Id(id.into());
+        let steps = parse(
+            r#"[
+                {"click": "send"},
+                {"click": {"select": "row in #inbox first", "button": "right"}},
+                {"click": {"node": "volume", "at": 30}},
+                {"click": {"node": "pad", "at": {"x": 10}, "count": 2}},
+                {"hover": "send"},
+                {"hover": {"x": 4, "y": 5}},
+                {"unhover": "send"},
+                {"long_press": "pad"},
+                {"long_press": {"node": "pad", "duration": 1200}},
+                {"scroll": {"node": "rows", "ticks": -3}},
+                {"scroll": {"node": "rows", "to": "bottom"}},
+                {"scroll": {"until": "row-20"}},
+                {"scroll": {"node": "rows", "until": "row-20", "dy": 40, "timeout": 3000}},
+                {"drag": {"from": "chip", "to": {"node": "bin", "at": {"y": 10}}, "duration": 300}},
+                {"drag": {"from": "thumb", "by": {"x": 40, "y": 0}}},
+                {"clear": "message"},
+                {"set_value": {"node": "volume", "value": 40}},
+                {"set_value": {"node": "message", "value": "hi"}},
+                {"choose": {"node": "fruit", "option": {"role": "menu item", "label": "Pear"}}},
+                {"choose": {"option": "fruit-pear", "timeout": 900}},
+                {"drop": {"node": "zone", "paths": ["a.txt", "/tmp/b.png"]}}
+            ]"#,
+        )
+        .unwrap();
+        let rows = || Some(Place::node(id("rows")));
+        let scroll = Scroll { place: None, ..Scroll::at(0., 0., 0., 0.) };
+        assert_eq!(
+            steps,
+            [
+                Step::Click(Click { place: Place::node(id("send")), ..Click::at(0., 0.) }),
+                Step::Click(Click {
+                    place: Place::node(Target::Select("row in #inbox first".parse().unwrap())),
+                    button: Button::Right,
+                    ..Click::at(0., 0.)
+                }),
+                Step::Click(Click {
+                    place: Place::Node { node: id("volume"), at: Some(At::Along(30.)) },
+                    ..Click::at(0., 0.)
+                }),
+                Step::Click(Click {
+                    place: Place::Node { node: id("pad"), at: Some(At::Point { x: 10., y: 50. }) },
+                    count: 2,
+                    ..Click::at(0., 0.)
+                }),
+                Step::Hover(Place::node(id("send"))),
+                Step::Hover(Place::Point(Point { x: 4., y: 5. })),
+                Step::Unhover(id("send")),
+                Step::LongPress(LongPress { place: Place::node(id("pad")), duration: LONG_PRESS }),
+                Step::LongPress(LongPress { place: Place::node(id("pad")), duration: 1200 }),
+                Step::Scroll(Scroll { place: rows(), ticks: Some(-3.), ..scroll.clone() }),
+                Step::Scroll(Scroll { place: rows(), to: Some(Edge::Bottom), ..scroll.clone() }),
+                Step::Scroll(Scroll { until: Some(id("row-20")), ..scroll.clone() }),
+                Step::Scroll(Scroll { place: rows(), until: Some(id("row-20")), dy: 40., timeout: 3000, ..scroll }),
+                Step::Drag(Drag {
+                    from: Place::node(id("chip")),
+                    to: Some(Place::Node { node: id("bin"), at: Some(At::Point { x: 50., y: 10. }) }),
+                    duration: Some(300),
+                    ..Drag::between(Point { x: 0., y: 0. }, Point { x: 0., y: 0. })
+                }),
+                Step::Drag(Drag {
+                    from: Place::node(id("thumb")),
+                    to: None,
+                    by: Some(Point { x: 40., y: 0. }),
+                    ..Drag::between(Point { x: 0., y: 0. }, Point { x: 0., y: 0. })
+                }),
+                Step::Clear(id("message")),
+                Step::SetValue(SetValue { node: id("volume"), value: NodeValue::Number(40.) }),
+                Step::SetValue(SetValue { node: id("message"), value: NodeValue::Text("hi".into()) }),
+                Step::Choose(Choose {
+                    node: Some(id("fruit")),
+                    option: Target::Match(Query {
+                        role: Some("menu item".into()),
+                        label: Some("Pear".into()),
+                        ..Default::default()
+                    }),
+                    timeout: UNTIL_TIMEOUT,
+                }),
+                Step::Choose(Choose { node: None, option: id("fruit-pear"), timeout: 900 }),
+                Step::Drop(FileDrop {
+                    place: Place::node(id("zone")),
+                    paths: vec!["a.txt".into(), "/tmp/b.png".into()]
+                }),
+            ]
+        );
+        let described: Vec<String> = steps.iter().map(Step::describe).collect();
+        assert_eq!(described[0], "click \"send\"");
+        assert_eq!(described[1], "right click row in #inbox first");
+        assert_eq!(described[2], "click \"volume\" at 30%");
+        assert_eq!(described[3], "double click \"pad\" at 10%,50%");
+        assert_eq!(described[11], "scroll its scroll area until \"row-20\" shows");
+        assert_eq!(described[16], "set \"volume\" to 40");
+        assert_eq!(described[18], "choose menu item \"Pear\" in \"fruit\"");
+    }
+
+    #[test]
+    fn steps_write_back_the_way_they_read() {
+        let text = r#"[
+            {"click": {"node": "volume", "at": 30, "count": 2}},
+            {"click": {"x": 1, "y": 2, "button": "right"}},
+            {"long_press": {"select": "row first", "duration": 900}},
+            {"scroll": {"x": 5, "y": 6, "dy": 120}},
+            {"scroll": {"until": "row-20", "dy": 40}},
+            {"drag": {"from": "chip", "to": {"node": "bin", "at": {"x": 10, "y": 90}}, "duration": 300}},
+            {"drop": {"node": "zone", "paths": ["a.txt"]}},
+            {"set_value": {"node": "volume", "value": 4.5}}
+        ]"#;
+        let steps = parse(text).unwrap();
+        let again = parse(&serde_json::to_string(&steps).unwrap()).unwrap();
+        assert_eq!(steps, again);
+    }
+
+    #[test]
+    fn a_point_in_a_node_stays_in_it() {
+        let frame = Frame { x: 100., y: 20., width: 200., height: 10. };
+        assert_eq!(At::Along(0.).point(&frame), Point { x: 100., y: 25. });
+        assert_eq!(At::Along(25.).point(&frame), Point { x: 150., y: 25. });
+        assert_eq!(At::Along(100.).point(&frame), Point { x: 299.5, y: 25. });
+        let tall = Frame { x: 0., y: 0., width: 10., height: 100. };
+        assert_eq!(At::Along(30.).point(&tall), Point { x: 5., y: 70. });
+        assert_eq!(At::Point { x: 0., y: 100. }.point(&tall), Point { x: 0., y: 99.5 });
+    }
+
+    #[test]
+    fn a_value_matches_as_text_or_as_a_number() {
+        assert!(NodeValue::Number(40.).matches(Some("40")));
+        assert!(NodeValue::Number(40.).matches(Some("40.0")));
+        assert!(!NodeValue::Number(40.).matches(Some("41")));
+        assert!(!NodeValue::Number(40.).matches(None));
+        assert!(NodeValue::Text(String::new()).matches(None));
+        assert!(NodeValue::Text("hi".into()).matches(Some("hi")));
+    }
+
+    #[test]
     fn a_drag_moves_evenly_and_ends_where_it_says() {
-        let drag = Drag { from: Point { x: 100., y: 50. }, to: Point { x: 200., y: 30. }, moves: 4, modifiers: None };
-        assert_eq!(drag.at(1), Point { x: 125., y: 45. });
-        assert_eq!(drag.at(4), drag.to);
-        assert_eq!(Step::Drag(drag).duration(), DRAG_FRAME * 5);
+        let (from, to) = (Point { x: 100., y: 50. }, Point { x: 200., y: 30. });
+        assert_eq!(drag_point(from, to, 1, 4), Point { x: 125., y: 45. });
+        assert_eq!(drag_point(from, to, 4, 4), to);
+        let drag = Drag { moves: 4, ..Drag::between(from, to) };
+        assert_eq!(Step::Drag(drag.clone()).duration(), DRAG_FRAME * 5);
+        let slow = Drag { duration: Some(1000), ..drag };
+        assert_eq!(slow.frame(), Duration::from_millis(200));
+        assert_eq!(Step::Drag(slow).duration(), Duration::from_millis(1000));
     }
 
     #[test]
@@ -604,7 +1346,30 @@ mod tests {
             (r#"[{"shot": "a"}, {"menus": "a"}]"#, "step 2: there's already"),
             (r#"[{"menus": "../bar"}]"#, "shot name"),
             (r#"[{"menu": "Quit"}]"#, "should name a menu and an item"),
-            (r#"[{"drag": {"from": {"x": 1, "y": 2}}}]"#, "missing field"),
+            (r#"[{"drag": {"from": {"x": 1, "y": 2}}}]"#, "a drag needs to"),
+            (r#"[{"drag": {"from": "a", "to": "b", "by": {"x": 1, "y": 0}}}]"#, "not both"),
+            (r#"[{"drag": {"to": "b"}}]"#, "missing field `from`"),
+            (r#"[{"click": {"node": "volume", "at": 120}}]"#, "0 to 100"),
+            (r#"[{"click": {"node": "volume", "at": {"z": 1}}}]"#, "unknown field `z`"),
+            (r#"[{"click": {"at": 30}}]"#, "{\"node\": …, \"at\": …}"),
+            (r#"[{"click": {"count": 2}}]"#, "needs x and y, or a node"),
+            (r#"[{"click": 7}]"#, "needs x and y, or a node"),
+            (r#"[{"hover": {"y": 4}}]"#, "needs x and y"),
+            (r#"[{"unhover": {}}]"#, "say which node"),
+            (r#"[{"long_press": {"node": "a", "duration": 0}}]"#, "duration 0"),
+            (r#"[{"long_press": {"node": "a", "for": 9}}]"#, "unknown field `for`"),
+            (r#"[{"scroll": {"node": "list"}}]"#, "say how far"),
+            (r#"[{"scroll": {"node": "list", "dy": 9, "ticks": 2}}]"#, "one of them"),
+            (r#"[{"scroll": {"dy": 9}}]"#, "needs x and y, or a node to scroll over"),
+            (r#"[{"scroll": {"until": "row-9", "to": "top"}}]"#, "not ticks or to"),
+            (r#"[{"scroll": {"node": "list", "to": "middle"}}]"#, "unknown variant `middle`"),
+            (r#"[{"set_value": {"node": "volume"}}]"#, "missing field `value`"),
+            (r#"[{"set_value": {"node": "", "value": 3}}]"#, "id is empty"),
+            (r#"[{"choose": {"node": "fruit"}}]"#, "missing field `option`"),
+            (r#"[{"choose": {"node": "fruit", "option": {}}}]"#, "say which node"),
+            (r#"[{"drop": {"node": "zone", "paths": []}}]"#, "say which files"),
+            (r#"[{"drop": {"paths": ["a.txt"]}}]"#, "a drop needs x and y, or a node"),
+            (r#"[{"clear": 3}]"#, "a node is an id"),
             (r#"[{"drag": {"from": {"x": 1, "y": 2}, "to": {"x": 3, "y": 4}, "moves": 0}}]"#, "moves 0"),
             (
                 r#"[{"drag": {"from": {"x": 1, "y": 2}, "to": {"x": 3, "y": 4}, "modifiers": "meta"}}]"#,
@@ -635,6 +1400,11 @@ mod tests {
         assert_eq!(duration(&steps), Duration::from_millis(300) + SETTLE * 3);
         let until = Step::Until(Until { node: Target::Id("sent".into()), timeout: 900 });
         assert_eq!(until.duration(), Duration::from_millis(900));
+        let scroll =
+            Step::Scroll(Scroll { place: None, until: Some(Target::Id("row".into())), ..Scroll::at(0., 0., 0., 0.) });
+        assert_eq!(scroll.duration(), Duration::from_millis(SCROLL_TIMEOUT));
+        let press = Step::LongPress(LongPress { place: Place::Point(Point { x: 1., y: 1. }), duration: 700 });
+        assert_eq!(press.duration(), Duration::from_millis(700));
     }
 
     #[test]

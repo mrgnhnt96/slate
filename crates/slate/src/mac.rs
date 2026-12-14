@@ -15,6 +15,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::keys::AppKitKey;
 use crate::menus::{self, MenuItem};
+use crate::steps::NodeValue;
 use crate::tree::{Frame, Node, Tree};
 
 type Id = *mut Object;
@@ -646,6 +647,23 @@ impl Accessibility {
         // SAFETY: `element` was read in this turn of the run loop.
         let _: () = unsafe { msg_send![element, setAccessibilityFocused: YES] };
     }
+
+    /// Gives the node a value, as VoiceOver does: AccessKit hands the app a
+    /// `SetValue` action with the text or the number. Whether the app took it
+    /// shows in the node's value once it has drawn.
+    pub fn set_value(&self, node: &Node, value: &NodeValue) {
+        let element = self.elements[node.handle];
+        // SAFETY: `element` was read in this turn of the run loop; the value
+        // is an autoreleased NSString or NSNumber, kept by the element if it
+        // wants it.
+        unsafe {
+            let value: Id = match value {
+                NodeValue::Text(text) => ns_string(text),
+                NodeValue::Number(number) => msg_send![class!(NSNumber), numberWithDouble: *number],
+            };
+            let _: () = msg_send![element, setAccessibilityValue: value];
+        }
+    }
 }
 
 fn read_children(element: Id, content: NSRect, depth: usize, elements: &mut Vec<Id>) -> Vec<Node> {
@@ -675,7 +693,7 @@ fn read_node(element: Id, content: NSRect, depth: usize, elements: &mut Vec<Id>)
     // SAFETY: `element` is a live accessibility element (an AccessKit node);
     // every getter here is part of NSAccessibility and answers nil, an
     // NSString, an NSNumber, a BOOL or an NSRect.
-    let (role, id, label, raw_value, frame, enabled, focused, can_press, can_focus) = unsafe {
+    let (role, id, label, raw_value, frame, enabled, focused, can_press, can_focus, can_set) = unsafe {
         let allowed = |selector: Sel| -> bool {
             let allowed: BOOL = msg_send![element, isAccessibilitySelectorAllowed: selector];
             allowed == YES
@@ -697,6 +715,7 @@ fn read_node(element: Id, content: NSRect, depth: usize, elements: &mut Vec<Id>)
             focused == YES,
             allowed(sel!(accessibilityPerformPress)),
             allowed(sel!(setAccessibilityFocused:)),
+            allowed(sel!(setAccessibilityValue:)),
         )
     };
     let (value, checked) = read_value(raw_value);
@@ -706,6 +725,9 @@ fn read_node(element: Id, content: NSRect, depth: usize, elements: &mut Vec<Id>)
     }
     if can_focus {
         actions.push("focus".to_owned());
+    }
+    if can_set {
+        actions.push("set_value".to_owned());
     }
     let role = role.strip_prefix("AX").unwrap_or(&role).to_owned();
     Node {

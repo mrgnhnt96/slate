@@ -41,10 +41,15 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | --- | --- |
 | `{"key": "cmd-k"}` | Presses keys, GPUI style (`cmd-shift-p`, `escape`, `j`). Several keys separated by spaces are pressed in turn: `"j j k"`. Runs the keymap in the focused element's key contexts, then types into the focused text field. |
 | `{"type": "text"}` | Types the text one character at a time. |
-| `{"click": {"x": 10, "y": 20}}` | Clicks at a point in the window, in points from its top left, or with `"node"` in place of `x` and `y`, in the middle of a node ([below](#drive-it-by-its-accessibility-tree)). Optional: `"button"` (`left`, `right`, `middle`), `"count"` (1 to 3, for double and triple clicks), `"modifiers"` (`"cmd-shift"`). The pointer stays there, so whatever is under it shows its hover. |
-| `{"move": {"x": 10, "y": 20}}` | Moves the pointer, for hover. |
-| `{"scroll": {"x": 10, "y": 20, "dy": 200}}` | Scrolls whatever is under the point. Positive `dy` scrolls down the page, positive `dx` right. |
-| `{"drag": {"from": {"x": 10, "y": 20}, "to": {"x": 200, "y": 20}}}` | Presses the left button at `from`, moves the pointer to `to` with it held and releases it there. Optional: `"moves"` (1 to 100, default 10), how many pointer moves it takes, each drawn before the next so drag handlers follow it; `"modifiers"` held throughout. |
+| `{"click": {"x": 10, "y": 20}}` | Clicks a [place](#places): a point in the window, in points from its top left, or a node. Optional: `"button"` (`left`, `right`, `middle`), `"count"` (1 to 3, for double and triple clicks), `"modifiers"` (`"cmd-shift"`). The pointer stays there, so whatever is under it shows its hover. |
+| `{"move": {"x": 10, "y": 20}}` | Moves the pointer to a point, for hover. |
+| `{"hover": "send"}` | Moves the pointer onto a place, for hover. |
+| `{"unhover": "send"}` | Moves the pointer off a node and out of the window, so nothing shows hovered. |
+| `{"long_press": {"node": "send"}}` | Holds the left button on a place for `"duration"` ms (default 800, up to 60000), drawing as it's held, then releases it. |
+| `{"scroll": {"x": 10, "y": 20, "dy": 200}}` | Scrolls whatever is under a place by points: positive `dy` scrolls down the page, positive `dx` right. Or by wheel ticks (`{"node": "inbox", "ticks": 3}`, negative goes up), or to an edge (`"to"`: `top`, `bottom`, `left`, `right`). |
+| `{"scroll": {"until": "row-40"}}` | Scrolls until a node is in view, looking after each turn, for up to 10 s (`"timeout"`). Once the node is in the tree it scrolls straight to it; until then a stride at a time (80% of the area, or `dy`), back the other way once it stops moving. It scrolls over the place given, else the scroll area the node is in (its parent when macOS shows none), else the window's only one. |
+| `{"drag": {"from": {"x": 10, "y": 20}, "to": {"x": 200, "y": 20}}}` | Presses the left button at one place, moves the pointer to another (`"to"`, found once the drag has started) or by an offset (`"by": {"x": 40, "y": 0}`) with it held and releases it there. Optional: `"moves"` (1 to 100, default 10), how many pointer moves it takes, each drawn before the next so drag handlers follow it; `"duration"` in ms for them all (up to 60000); `"modifiers"` held throughout. |
+| `{"drop": {"paths": ["notes.md"], "node": "attachments"}}` | Drops files on a place as if dragged in from the Finder: GPUI hands the element under it `ExternalPaths`. Paths are from the steps file's folder, and must exist. Only on GPUI's view, not a native one. |
 | `{"menu": "View > Hide Sidebar"}` | Chooses an item in the app's menu bar by the menu titles and its own, `>` between them (`"File > Open Recent > notes.md"`). Fails when the item is disabled, isn't there (the message lists what is) or is one of macOS's own items. |
 | `{"menus": "name"}` | Saves the menu bar as it would show now as `<out>/<name>.json`: each menu's items with their titles, shortcuts as macOS writes them (`⇧⌘A`), `enabled`, `checked`, separators and submenus. |
 | `{"wait": 500}` | Waits, in milliseconds, for animations or loading. |
@@ -53,9 +58,25 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | `{"tree": "name"}` | Saves the window's accessibility tree as `<out>/<name>.json`. Shot, menus and tree names are unique among them all. |
 | `{"press": "send"}` | Presses a node the way VoiceOver does, so its click handler runs. Fails when the node can't be pressed or is out of the window's view. |
 | `{"focus": "search"}` | Moves the keyboard focus to a node. Fails when it can't take focus. |
+| `{"clear": "search"}` | Empties a text field, as `set_value` with `""` does. |
+| `{"set_value": {"node": "volume", "value": 40}}` | Gives a node a value, text or a number: through accessibility when the node takes one (its `actions` have `set_value`, as a slider with a handler for it does), else, for text, by focusing it, selecting all and typing over it. Fails unless the node shows the value after. |
+| `{"choose": {"node": "fruit", "option": {"role": "menu item", "label": "Pear"}}}` | Opens a popup or dropdown, waits for the option to show (up to 5 s, `"timeout"`) and chooses it. Each is pressed when it takes a press, else clicked. Without `"node"` it chooses in a popup that's already open. |
 | `{"until": "results"}` | Waits until a node is in the tree, drawing a frame before each look, up to 5 s or `{"until": {"node": "results", "timeout": 2000}}`. |
 
 After each step Slate waits 50 ms and draws a frame, so the next click lands on what the window shows now.
+
+#### Places
+
+A pointer step (`click`, `hover`, `long_press`, `scroll`, `drag`, `drop`) lands on a place:
+
+| Place | Where |
+| --- | --- |
+| `{"x": 10, "y": 20}` | That point in the window. |
+| `"send"`, `{"select": "button \"Send\""}`, `{"role": "button", "label": "Send"}` | The middle of a node, picked [by the tree](#drive-it-by-its-accessibility-tree). A step's options sit beside it: `{"node": "send", "count": 2}`. |
+| `{"node": "volume", "at": 30}` | 30% along a node's long side: from the left of a wide one, from the bottom of a tall one, as a slider runs. |
+| `{"node": "card", "at": {"x": 10, "y": 90}}` | That point in a node, in % from its top left. Either one left out is 50. |
+
+Slate puts the pointer on a node, draws a frame and looks again. A node that moved in that frame (it went stale) is found again and aimed at once more, but only while its selector still picks exactly one node. A press the node turns down is tried once more the same way.
 
 ### Drive it by its accessibility tree
 
@@ -113,7 +134,7 @@ A `tree` step's file holds the window's nodes, each with:
 | `label`, `value`, `checked` | Its text, what it holds, whether a toggle or tab is on. |
 | `frame` | Where it is, in window points from the top left. |
 | `enabled`, `focused`, `selected`, `expanded`, `hidden`, `clipped` | Its state. The last four are written only when set. Slate doesn't read `selected`, `expanded` and `hidden` from macOS yet, so on a Mac app only `clipped` is set. |
-| `actions` | `press`, `focus`: what a step can do to it. |
+| `actions` | `press`, `focus`, `set_value`: what a step can do to it through accessibility. |
 | `view`, `source` | The GPUI view that rendered it and where it was built (`src/inbox.rs:42:9`, debug builds only), where Slate can pair macOS's nodes with GPUI's. |
 | `children` | The nodes inside it. |
 
@@ -220,4 +241,4 @@ cargo test -p slate-cli --test web -- --ignored     # the web view example; one 
 
 `crates/slate/examples/web.rs` hosts a transparent `wry` web view over a yellow GPUI box, with a purple block over the page's top half that turns teal when clicked. The `web` tests shoot and drive it with `render` and check the block's colour and GPUI's yellow through the rest of the page, then compare the app's render of the web view's box with `screencapture -l` of the same window, converted to sRGB.
 
-`scripts/prove.sh` shoots the example app in `crates/slate/examples/hello.rs` both ways, then drives it both ways with `crates/slate/examples/hello.steps.json`: it types into a text field, clicks a button twice, focuses a list and moves its selection with `j` and `k` (bound only in the list's key context), opens a palette with `cmd-k`, scrolls and resizes. Then it drives the rendering build by its accessibility tree alone with `crates/slate/examples/hello.nodes.json` (waits for the card built in render, focuses the text field and types into it, presses the button twice, focuses the list, presses and clicks rows) and checks the tree it saved shows the typed text, the button pressed twice and the list focused. While each run goes it asks System Events for the frontmost app every 100 ms, and fails if the example ever becomes frontmost or its window isn't below the desktop. It also fails if a shot in the drive looks just like the one before it, and runs the ignored `shoot` test on the rendering build, which fails unless the card built during render shows loaded. The example changes what it draws after it opens (a counter, a "Loaded" card, and a card whose view it builds while rendering once that card has loaded, which then loads 60 ms later), so the PNGs show the hidden window kept drawing, and its status line shows whether GPUI sees the window as active and how many focus events the list heard. Last it runs the ignored `web` tests on a rendering build of the web view example.
+`scripts/prove.sh` shoots the example app in `crates/slate/examples/hello.rs` both ways, then drives it both ways with `crates/slate/examples/hello.steps.json`: it types into a text field, clicks a button twice, focuses a list and moves its selection with `j` and `k` (bound only in the list's key context), opens a palette with `cmd-k`, scrolls and resizes. Then it drives the rendering build by its accessibility tree alone with `crates/slate/examples/hello.nodes.json` (waits for the card built in render, focuses the text field and types into it, presses the button twice, focuses the list, presses and clicks rows) and checks the tree it saved shows the typed text, the button pressed twice and the list focused. Then it plays the node actions with `crates/slate/examples/hello.actions.json` (hovers, double, right and long presses a pad, clicks 30% along a slider and sets it to 80 through accessibility, clears and sets the text field, chooses a fruit in a dropdown, drags a chip into a bin, drops two files from `crates/slate/examples/files` and scrolls the list until row 20 shows, back to the top and by ticks) and checks the slider and the field. While each run goes it asks System Events for the frontmost app every 100 ms, and fails if the example ever becomes frontmost or its window isn't below the desktop. It also fails if a shot in the drive looks just like the one before it, and runs the ignored `shoot` test on the rendering build, which fails unless the card built during render shows loaded. The example changes what it draws after it opens (a counter, a "Loaded" card, and a card whose view it builds while rendering once that card has loaded, which then loads 60 ms later), so the PNGs show the hidden window kept drawing, and its status line shows whether GPUI sees the window as active and how many focus events the list heard. Last it runs the ignored `web` tests on a rendering build of the web view example.

@@ -17,12 +17,20 @@
 //! palette from anywhere. The status line says whether GPUI sees the window
 //! as active and how many times the list heard it gained focus.
 //!
-//! The cards, the text field, the button, the list and its rows are in the
-//! accessibility tree (each has an id, a role, a label and an accessibility
-//! id), so a drive can wait for, press, focus and type into them by name.
-//! Clicking a row selects it.
+//! Under the button are controls for the node actions
+//! (`hello.actions.json` drives them): a pad that says what the pointer last
+//! did to it (hovered, left, clicked, double or right clicked, held), a
+//! volume slider (0 to 100 in tens, set by a click along it or by its
+//! accessibility value), a fruit dropdown whose options open in a popup, a
+//! chip to drag into one of two bins, and a zone that lists files dropped on
+//! it.
+//!
+//! The cards, the text field, the button, the list and its rows, and those
+//! controls are in the accessibility tree (each has an id, a role, a label and
+//! an accessibility id), so a drive can wait for, press, focus and type into
+//! them by name. Clicking a row selects it.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::input::{Input, InputBase, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -32,6 +40,22 @@ actions!(hello, [TogglePalette, Next, Previous]);
 
 const ROWS: usize = 24;
 const TICKS: u32 = 5;
+const FRUITS: [&str; 3] = ["Apple", "Pear", "Plum"];
+/// How long a press on the pad lasts before it counts as held.
+const HOLD: Duration = Duration::from_millis(500);
+
+/// What a drag of the chip carries.
+#[derive(Clone, Copy)]
+struct Chip;
+
+/// What follows the pointer while the chip is dragged.
+struct ChipGhost;
+
+impl Render for ChipGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().px(px(8.)).py(px(4.)).rounded(px(6.)).bg(rgb(0x6a1b9a)).text_color(rgb(0xffffff)).child("Chip")
+    }
+}
 
 struct Hello {
     loaded: bool,
@@ -42,6 +66,15 @@ struct Hello {
     list_focus: FocusHandle,
     list_focus_events: u32,
     input: Entity<InputState>,
+    /// What the pointer last did to the pad.
+    pad: &'static str,
+    pad_down: Option<Instant>,
+    volume: f64,
+    fruit: Option<&'static str>,
+    fruits_open: bool,
+    /// The bin the chip was dropped in.
+    bin: Option<&'static str>,
+    dropped: Vec<String>,
     /// Built on the first render after loading, like a screen that makes its
     /// view lazily.
     lazy: Option<Entity<Lazy>>,
@@ -86,6 +119,13 @@ impl Hello {
             list_focus,
             list_focus_events: 0,
             input,
+            pad: "waiting",
+            pad_down: None,
+            volume: 50.,
+            fruit: None,
+            fruits_open: false,
+            bin: None,
+            dropped: Vec::new(),
             lazy: None,
             _subscriptions: vec![heard],
         }
@@ -132,6 +172,254 @@ impl Hello {
                     .when(selected, |row| row.bg(rgb(0x1565c0)).text_color(rgb(0xffffff)))
                     .child(format!("Row {}", row + 1))
             }))
+    }
+
+    /// The pad, the fruit dropdown, the volume slider, the chip, its bins and
+    /// the file drop zone.
+    fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pad = format!("Pad: {}", self.pad);
+        let fruit = format!("Fruit: {}", self.fruit.unwrap_or("none"));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .text_size(px(13.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .h(px(28.))
+                    .child(
+                        div()
+                            .id("pad")
+                            .role(Role::Button)
+                            .aria_label(pad.clone())
+                            .accessibility_id("pad")
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                this.pad = if *hovered { "hovered" } else { "left" };
+                                cx.notify();
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| this.pad_down = Some(Instant::now())),
+                            )
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                let held = this.pad_down.take().is_some_and(|down| down.elapsed() >= HOLD);
+                                this.pad = match event.click_count() {
+                                    _ if held => "held",
+                                    1 => "clicked",
+                                    2 => "double clicked",
+                                    _ => "triple clicked",
+                                };
+                                cx.notify();
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    this.pad = "right clicked";
+                                    cx.notify();
+                                }),
+                            )
+                            .flex_1()
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
+                            .bg(rgb(0x37474f))
+                            .text_color(rgb(0xffffff))
+                            .child(pad),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .id("fruit")
+                                    .role(Role::ComboBox)
+                                    .aria_label(fruit.clone())
+                                    .aria_expanded(self.fruits_open)
+                                    .accessibility_id("fruit")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.fruits_open = !this.fruits_open;
+                                        cx.notify();
+                                    }))
+                                    .size_full()
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(0xbdb6a6))
+                                    .bg(rgb(0xffffff))
+                                    .child(format!("{fruit} ▾")),
+                            )
+                            .when(self.fruits_open, |dropdown| dropdown.child(deferred(self.fruits(cx)))),
+                    ),
+            )
+            .child(self.slider(cx))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .h(px(28.))
+                    .child(
+                        div()
+                            .id("chip")
+                            .role(Role::Button)
+                            .aria_label("Chip")
+                            .accessibility_id("chip")
+                            .on_drag(Chip, |_, _, _, cx| cx.new(|_| ChipGhost))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
+                            .bg(rgb(0x6a1b9a))
+                            .text_color(rgb(0xffffff))
+                            .child("Chip"),
+                    )
+                    .child(self.bin("bin-a", "Bin A", cx))
+                    .child(self.bin("bin-b", "Bin B", cx))
+                    .child({
+                        let label = if self.dropped.is_empty() {
+                            "Drop files here".to_owned()
+                        } else {
+                            format!("Dropped: {}", self.dropped.join(", "))
+                        };
+                        div()
+                            .id("files")
+                            .role(Role::Group)
+                            .aria_label(label.clone())
+                            .accessibility_id("files")
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                                this.dropped = paths
+                                    .paths()
+                                    .iter()
+                                    .map(|path| path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                                    .collect();
+                                cx.notify();
+                            }))
+                            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(0xfff3c4)))
+                            .flex_1()
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_dashed()
+                            .border_color(rgb(0x8d6e63))
+                            .child(label)
+                    }),
+            )
+    }
+
+    /// The fruit options, in a popup under the dropdown.
+    fn fruits(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("fruits")
+            .role(Role::Menu)
+            .aria_label("Fruits")
+            .accessibility_id("fruits")
+            .occlude()
+            .absolute()
+            .top(px(30.))
+            .left_0()
+            .right_0()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(0xbdb6a6))
+            .bg(rgb(0xffffff))
+            .children(FRUITS.into_iter().map(|name| {
+                div()
+                    .id(name)
+                    .role(Role::MenuItem)
+                    .aria_label(name)
+                    .accessibility_id(format!("fruit-{}", name.to_lowercase()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.fruit = Some(name);
+                        this.fruits_open = false;
+                        cx.notify();
+                    }))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .hover(|item| item.bg(rgb(0xe3f2fd)))
+                    .child(name)
+            }))
+    }
+
+    /// The volume slider: eleven steps from 0 to 100, set by a click on one
+    /// or by its accessibility value.
+    fn slider(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let volume = self.volume;
+        let hello = cx.entity().downgrade();
+        div()
+            .id("volume")
+            .role(Role::Slider)
+            .aria_label("Volume")
+            .accessibility_id("volume")
+            .aria_numeric_value(volume)
+            .aria_min_numeric_value(0.)
+            .aria_max_numeric_value(100.)
+            .aria_numeric_value_step(10.)
+            .on_a11y_action(
+                AccessibleAction::SetValue,
+                move |data: Option<&accesskit::ActionData>, _: &mut Window, cx: &mut App| {
+                    let value = match data {
+                        Some(accesskit::ActionData::NumericValue(value)) => Some(*value),
+                        Some(accesskit::ActionData::Value(text)) => text.trim().parse().ok(),
+                        _ => None,
+                    };
+                    if let Some(value) = value.filter(|value: &f64| value.is_finite()) {
+                        let _ = hello.update(cx, |this, cx| {
+                            this.volume = value.clamp(0., 100.);
+                            cx.notify();
+                        });
+                    }
+                },
+            )
+            .h(px(20.))
+            .flex()
+            .rounded(px(6.))
+            .overflow_hidden()
+            .bg(rgb(0xe0dccf))
+            .children((0..=10_u8).map(|step| {
+                let value = f64::from(step) * 10.;
+                div()
+                    .id(("volume-step", usize::from(step)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.volume = value;
+                        cx.notify();
+                    }))
+                    .flex_1()
+                    .h_full()
+                    .when(value <= volume, |step| step.bg(rgb(0x1565c0)))
+            }))
+    }
+
+    /// A bin the chip can be dragged into.
+    fn bin(&self, id: &'static str, name: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let holds = self.bin == Some(name);
+        let label = if holds { format!("{name}: chip") } else { format!("{name}: empty") };
+        div()
+            .id(id)
+            .role(Role::Group)
+            .aria_label(label.clone())
+            .accessibility_id(id)
+            .on_drop(cx.listener(move |this, _: &Chip, _, cx| {
+                this.bin = Some(name);
+                cx.notify();
+            }))
+            .drag_over::<Chip>(|style, _, _, _| style.bg(rgb(0xe1bee7)))
+            .flex_1()
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(0xbdb6a6))
+            .when(holds, |bin| bin.bg(rgb(0xf3e5f5)))
+            .child(label)
     }
 }
 
@@ -276,7 +564,7 @@ impl Render for Hello {
                                     .text_color(rgb(0xffffff))
                                     .child(format!("Clicked {} times", self.clicks)),
                             )
-                            .child(div().text_size(px(13.)).child("Every pixel here was drawn below the desktop.")),
+                            .child(self.controls(cx)),
                     )
                     .child(self.list(window, cx)),
             )

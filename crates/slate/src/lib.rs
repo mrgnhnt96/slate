@@ -61,6 +61,9 @@ mod mac;
 mod app;
 
 #[cfg(feature = "gpui")]
+mod act;
+
+#[cfg(feature = "gpui")]
 mod drive;
 
 #[cfg(all(feature = "gpui", target_os = "macos"))]

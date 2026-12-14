@@ -8,7 +8,10 @@
 # accessibility tree alone with crates/slate/examples/hello.nodes.json (wait
 # for a node, focus and type into a text field, press, focus, click a node;
 # no points, no fixed waits) and
-# checks the tree it saved shows what the steps did. While each run goes, it asks System Events for the frontmost app every
+# checks the tree it saved shows what the steps did, and a third time with
+# crates/slate/examples/hello.actions.json (hover, double, right and % clicks,
+# long press, unhover, set and clear values, a dropdown, a drag between nodes,
+# a file drop and scrolls, all by node). While each run goes, it asks System Events for the frontmost app every
 # 100 ms and fails if the example ever becomes frontmost (it reports any other
 # change, which comes from some other app), and it checks with CGWindowList
 # that the window sits below the desktop.
@@ -147,4 +150,19 @@ if ! grep -A12 '"id": "rows"' "$out/drive-nodes/after.json" | grep -q '"focused"
   echo "FAIL: drive-nodes/after.json doesn't show the list focused" >&2
   exit 1
 fi
-echo "ok: $out/render.png, $out/screencapture.png and the shots in $out/drive, $out/drive-screencapture and $out/drive-nodes"
+
+echo "drive the node actions (hover, clicks, long press, values, dropdown, drag, file drop, scrolls):"
+watched drive-actions target/release/slate drive --steps crates/slate/examples/hello.actions.json \
+  --out "$out/drive-actions" --size 800x500 --wait 0 -- "$out/render/hello"
+# The steps wait for each label they change, so these check what the last
+# ones left: the slider's value set through accessibility, the field's text
+# set by typing over it, and the list scrolled back near the top.
+if ! grep -A3 '"id": "volume"' "$out/drive-actions/after.json" | grep -q '"value": "80"'; then
+  echo "FAIL: drive-actions/after.json doesn't show the volume set to 80" >&2
+  exit 1
+fi
+if ! grep -A3 '"id": "message"' "$out/drive-actions/after.json" | grep -q '"value": "Set by node"'; then
+  echo "FAIL: drive-actions/after.json doesn't show the field's text set by node" >&2
+  exit 1
+fi
+echo "ok: $out/render.png, $out/screencapture.png and the shots in $out/drive, $out/drive-screencapture, $out/drive-nodes and $out/drive-actions"
