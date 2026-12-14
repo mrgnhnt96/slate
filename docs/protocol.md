@@ -1,0 +1,504 @@
+# In-app server protocol
+
+The rules an app's built-in Slate server follows, so that `slate` can read and drive a Flutter app on a phone and a GPUI app on a Mac the same way: what each endpoint takes and returns, when the server may open a port, and how the computer launches an app with a token and reaches it.
+
+This page is the spec that the Flutter package, the GPUI server and the `slate` client are built to. None of them serve it yet. Where this page and the code disagree once they ship, one of them is a bug.
+
+**Contents:** [Where the server listens](#where-the-server-listens) · [When the server turns on](#when-the-server-turns-on) · [Launch an app with a token](#launch-an-app-with-a-token) · [Requests](#requests) · [Nodes](#nodes) · [Targets](#targets) · [`GET /info`](#get-info) · [`GET /tree`](#get-tree) · [`POST /act`](#post-act) · [`POST /wait`](#post-wait) · [`GET /shot`](#get-shot) · [Errors](#errors) · [How `slate drive` uses it](#how-slate-drive-uses-it) · [Versions](#versions) · [Launching store builds](#launching-store-builds-with-a-token) · [Limits](#limits)
+
+## Where the server listens
+
+The server speaks HTTP/1.1 with JSON bodies, on the device's own loopback and nowhere else. It never binds `0.0.0.0`, a Wi-Fi address or `::`, so nothing on the network can reach it. The computer reaches it through the cable's tunnel.
+
+| Platform | Listens on | The computer reaches it with |
+| --- | --- | --- |
+| Android | The abstract Unix socket `slate_<package>`, such as `@slate_com.example.app` | `adb forward tcp:0 localabstract:slate_<package>`, which prints the computer's port |
+| iOS device | TCP `127.0.0.1:<port>` | `iproxy <computer port>:<port> -u <udid>`, over USB |
+| iOS simulator | TCP `127.0.0.1:<port>`, which is the Mac's own loopback | Nothing: connect to `127.0.0.1:<port>` |
+| macOS (GPUI) | TCP `127.0.0.1:<port>` | Nothing: connect to `127.0.0.1:<port>` |
+
+On Android the server accepts a connection only when the peer's uid, read with `SO_PEERCRED` (`LocalSocket.getPeerCredentials()` in Kotlin), is `2000` (shell, which `adbd` runs as) or `0` (root, under `adb root`). It closes every other connection before reading a byte. This is the guard that stops another app on the phone from talking to the server: any app can start the launcher activity with an intent extra of its own choosing, and any app can connect to a loopback TCP port, but only `adb` connects as shell. Chrome's DevTools socket on Android uses the same check. A Unix socket also needs no `INTERNET` permission, which Flutter adds to release builds only when the app asks for it.
+
+### Ports
+
+On iOS and macOS the port is `SLATE_PORT` when the app was launched with one, and the server binds that port or nothing. Without it the server tries `7528`, then each port up to `7537`, and binds the first that's free, so several debug apps on one Mac each get one. `slate` tells them apart with [`GET /info`](#get-info). `slate` passes `SLATE_PORT` whenever it launches an app itself, picking a free port on the Mac for a simulator or Mac app.
+
+### What the server prints
+
+The server prints one line when it starts, so a person running the app, or `slate` reading the app's output, sees where it is:
+
+```text
+slate: serving on 127.0.0.1:7528
+slate: serving on @slate_com.example.app
+```
+
+A debug build launched without a token adds the one it made:
+
+```text
+slate: serving on 127.0.0.1:7528 with token 9f2c4e0b7a1d4f3e8b6a5c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f
+```
+
+When it can't start, it prints why and serves nothing; the app itself carries on:
+
+```text
+slate: not serving: SLATE_TOKEN must be 32 to 256 letters, digits, - or _
+slate: not serving: port 7528 is in use
+slate: not serving: ports 7528-7537 are in use
+```
+
+A release build launched without a token prints nothing and opens nothing.
+
+## When the server turns on
+
+The app turns the server on with one call: `SlateServer.start()` in Flutter's `main`, and `slate::attach`, which a GPUI app already calls for its main window. The call reads the build mode and the launch token, and opens a socket only when this table says to.
+
+| Build | Launched with a token | Launched without one |
+| --- | --- | --- |
+| Debug (`kDebugMode`, `cfg!(debug_assertions)`) | Serves, and every request must carry the token | Makes its own token, prints it, and serves; every request must carry that token |
+| Profile or release | Serves, and every request must carry the token | Opens no port and starts no server |
+
+A debug build launched without a token still serves, so an app started by `flutter run` or `cargo run` can be driven: its serving line carries the token it made, for the person running it to pass to `slate`. Every request carries a token in every build. Anything that may reach a phone in someone's hand, which includes every TestFlight, App Store, Play and profile build, never listens unless the computer launched it with a token.
+
+### The token
+
+`slate` makes a new token for each launch: 32 bytes from the operating system's secure random source, written as 64 lowercase hex characters. The app reads it at launch and keeps it in memory.
+
+- The server accepts a token of 32 to 256 characters, each a letter, a digit, `-` or `_`. Any other value is a mistake on the computer's side, so the server prints why and serves nothing, in every build mode.
+- The server compares tokens in constant time.
+- The server never prints a token it was launched with, never returns a token and never writes one to a file. The one it prints is a token a debug build made for itself, in its own output, which only the person or tool running the app sees: Android lets an app read only its own log lines, and iOS doesn't let apps read each other's output.
+
+### Where the app reads the token and port
+
+Each platform has one launch channel that only the computer controls. The names are the same everywhere.
+
+| Platform | Token | Port |
+| --- | --- | --- |
+| Android | Launch intent string extra `SLATE_TOKEN` | Not used: the socket is named after the package |
+| iOS | Launch environment `SLATE_TOKEN` | Launch environment `SLATE_PORT` |
+| macOS | Environment `SLATE_TOKEN` | Environment `SLATE_PORT` |
+
+On Android the package reads the extra from the activity's launch intent once, when it attaches to the activity. An intent that arrives later, through `onNewIntent`, never turns the server on or changes its token. `slate` launches with `am start -S` so the app is stopped first and the extra comes on a fresh launch.
+
+These variables are separate from the hidden-window ones in the [README](../README.md#what-the-command-and-the-app-say-to-each-other). `SLATE=1` still hides a GPUI app's window, with or without a server.
+
+## Launch an app with a token
+
+Each block launches a release build with a token and makes one request to check that it answers. The server starts while the app does, so a request sent straight after launch may find nothing listening yet; `slate` retries `GET /info` until it answers or its `--timeout` runs out. Put the app's package or bundle id where it says `com.example.app`.
+
+### Android
+
+The launcher activity is always exported, so `am start` can name it. Find it, launch the app with the token, then forward a computer port to the socket:
+
+```sh
+TOKEN=$(openssl rand -hex 32)
+ACTIVITY=$(adb shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER com.example.app | tail -n 1)
+adb shell am start -S -W -n "$ACTIVITY" --es SLATE_TOKEN "$TOKEN"
+PORT=$(adb forward tcp:0 localabstract:slate_com.example.app)
+curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/info"
+```
+
+`-S` stops the app first, `-W` waits until it has launched, and `adb forward tcp:0` prints the computer port it picked. Remove the forward afterwards with `adb forward --remove tcp:$PORT`.
+
+### iOS device
+
+`devicectl` passes the environment as a JSON object whose keys and values are all strings. `--terminate-existing` stops a running copy first, so the app starts with this environment. `iproxy` then carries a Mac port to the phone's loopback over USB:
+
+```sh
+TOKEN=$(openssl rand -hex 32)
+xcrun devicectl device process launch --device <udid> --terminate-existing \
+  -e "{\"SLATE_TOKEN\":\"$TOKEN\",\"SLATE_PORT\":\"7528\"}" com.example.app
+iproxy 7528:7528 -u <udid> &
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7528/info
+```
+
+Without `-e`, `devicectl` passes each variable from its own environment that starts with `DEVICECTL_CHILD_`, with the prefix removed. With `-e`, its help says the object overrides them.
+
+### iOS simulator
+
+`simctl` passes each variable from its own environment that starts with `SIMCTL_CHILD_`, with the prefix removed. The simulator shares the Mac's loopback, so no forward is needed:
+
+```sh
+TOKEN=$(openssl rand -hex 32)
+SIMCTL_CHILD_SLATE_TOKEN=$TOKEN SIMCTL_CHILD_SLATE_PORT=7528 \
+  xcrun simctl launch --terminate-running-process <device> com.example.app
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7528/info
+```
+
+Flutter builds only debug apps for the simulator, so a simulator run always tests the debug rules.
+
+### macOS
+
+Run the app's binary with the variables set, or pass them through `open`:
+
+```sh
+TOKEN=$(openssl rand -hex 32)
+SLATE_TOKEN=$TOKEN SLATE_PORT=7528 path/to/App.app/Contents/MacOS/App &
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7528/info
+```
+
+Through `open`, `-n` starts a new copy even when one is running:
+
+```sh
+open -n --env SLATE_TOKEN="$TOKEN" --env SLATE_PORT=7528 path/to/App.app
+```
+
+## Requests
+
+Every request goes through these checks, in this order, before the server reads its body:
+
+1. **Host.** The `Host` header's host part is `127.0.0.1`, `localhost` or `[::1]`, with any port. A port forward changes the port, so the server doesn't check it. Anything else gets `403 forbidden`, which stops a web page from reaching the server through a DNS name that points at `127.0.0.1`.
+2. **Origin.** A request with an `Origin` header gets `403 forbidden`. Browsers send it on the requests a web page makes, and `slate` never does. The server never sends CORS headers.
+3. **Token.** The request carries `Authorization: Bearer <token>`. A missing or wrong token gets `401 unauthorized`, the same answer for both.
+
+After those:
+
+- A request body is JSON, `Content-Type: application/json`, at most 1 MiB. A larger one gets `413 too_large`.
+- The server handles one request at a time, in the order they arrive. A second request waits for the first to finish.
+- `GET` requests change nothing in the app.
+- An unknown field in a request body gets `400 bad_request` naming the field, so a client newer than the server learns that the server can't do what it asked rather than having part of it ignored.
+- A client ignores fields in a response that it doesn't know.
+
+The protocol has no TLS. The bytes stay on the device's loopback, the Mac's loopback, or inside `adb`'s and usbmux's own connections over the cable.
+
+## Nodes
+
+A node is one element of the app's accessibility tree, in the shape `crates/slate/src/tree.rs` already writes for a `tree` step, so a test reads a Flutter tree and a GPUI tree the same way. Fields that are absent mean "no" or "none": a node with no `selected` isn't selected.
+
+```json
+{
+  "ref": 41,
+  "role": "Button",
+  "mac_role": "Button",
+  "id": "send",
+  "label": "Send",
+  "frame": { "x": 10.0, "y": 20.0, "width": 100.0, "height": 40.0 },
+  "enabled": true,
+  "focused": false,
+  "actions": ["press", "focus"]
+}
+```
+
+| Field | Type | What it is | GPUI | Flutter |
+| --- | --- | --- | --- | --- |
+| `ref` | integer | The server's handle for the node, for [targets](#targets). Valid for the tree it came from. | AccessKit `NodeId` | `SemanticsNode.id` |
+| `role` | string | What the node is, as an AccessKit role name: `Button`, `Label`, `TextInput`. | The GPUI `Role` | Mapped, in [Flutter roles](#flutter-roles) |
+| `mac_role` | string, optional | macOS's accessibility role without `AX`: `StaticText`. | Always | Never |
+| `id` | string, optional | The app's own id for it. | `.accessibility_id(...)` | `Semantics(identifier: ...)` |
+| `label` | string, optional | Its text. | `.aria_label(...)` | `label` |
+| `value` | string, optional | What it holds: a text field's text, a slider's value. | AX value | `value`; absent for an obscured text field |
+| `hint` | string, optional | What happens when it's used. | Never | `hint` |
+| `checked` | boolean, optional | Whether a checkbox, switch, radio button or tab is on. | AX value | `isChecked`, or `isToggled` for a switch |
+| `selected` | boolean, optional | Whether it's the selected item in a list, tab bar or table. | Not read yet | `isSelected` |
+| `expanded` | boolean, optional | Whether a disclosure, menu or tree row is open. | Not read yet | `isExpanded` |
+| `hidden` | boolean, optional | In the tree but not drawn: offstage, or left out of what a screen reader reads. Written only when true. | Not read yet | `isHidden` |
+| `clipped` | boolean, optional | Its middle is out of view: outside the window, or scrolled out of a scroll area it's in. Written only when true. | Computed | Computed, the same way |
+| `frame` | object | Where it is: `x`, `y`, `width`, `height` in points from the window's top left. | Window points | Logical pixels in the `FlutterView` |
+| `enabled` | boolean | Whether it takes input. | AX enabled | `isEnabled`, or `true` when it has no enabled state |
+| `focused` | boolean | Whether it has the keyboard focus. | AX focused | `isFocused` |
+| `actions` | array of strings, optional | What [`POST /act`](#post-act) can do to it, from the list after this table. | `press`, `focus` | From `SemanticsAction`s |
+| `view`, `source` | string, optional | The GPUI view that drew it and where it was built (`src/inbox.rs:42:9`, debug only). | Yes | Never |
+| `children` | array of nodes, optional | The nodes inside it. | Yes | Yes |
+
+A Flutter frame is in logical pixels, which are points on iOS and density-independent pixels on Android, measured from the top left of the app's view. On a phone that view fills the screen, status bar included.
+
+The node actions, and the Flutter `SemanticsAction` each comes from:
+
+| Action | Flutter | What it does |
+| --- | --- | --- |
+| `press` | `tap` | What a tap or VoiceOver's double tap does. |
+| `long_press` | `longPress` | What a long press does. |
+| `focus` | `focus` | Moves the keyboard focus to it. |
+| `set_text` | `setText` | Replaces a text field's text. |
+| `scroll_up`, `scroll_down`, `scroll_left`, `scroll_right` | `scrollDown`, `scrollUp`, `scrollRight`, `scrollLeft` | Scrolls a page so content further in that direction comes into view. Flutter names the way the finger moves, so `scroll_down` is Flutter's `scrollUp`. |
+| `show` | `showOnScreen` | Scrolls its ancestors until it's in view. |
+| `increase`, `decrease` | `increase`, `decrease` | Moves a slider or stepper one step. |
+
+`tree.rs` already has every field here except `ref` and `hint`, and the actions other than `press` and `focus`; those, and `mac_role` becoming optional, come with the servers. The Mac reader doesn't fill `selected`, `expanded` or `hidden` yet. The `rev` and `window` of a tree response wrap the existing `nodes`.
+
+### Flutter roles
+
+The Flutter package names a node's role from the first row that fits, so selectors like `button "Send"` match on both kinds of app:
+
+| Flutter semantics | `role` |
+| --- | --- |
+| A `SemanticsRole` other than `none` | Its AccessKit name: `tab` is `Tab`, `tabBar` is `TabList`, `dialog` is `Dialog`, `alertDialog` is `AlertDialog`, `list` is `List`, `listItem` is `ListItem`, `menu` is `Menu`, `menuItem` is `MenuItem`, `table` is `Table`, `row` is `Row`, `cell` is `Cell`, `radioGroup` is `RadioGroup`, `progressBar` is `ProgressIndicator` |
+| `isTextField` and `isMultiline` | `MultilineTextInput` |
+| `isTextField` | `TextInput` |
+| `isButton` | `Button` |
+| `isLink` | `Link` |
+| `hasToggledState` | `Switch` |
+| `hasCheckedState` and `isInMutuallyExclusiveGroup` | `RadioButton` |
+| `hasCheckedState` | `CheckBox` |
+| `isSlider` | `Slider` |
+| `isHeader` | `Heading` |
+| `isImage` | `Image` |
+| `hasImplicitScrolling` | `ScrollView` |
+| A label and no children | `Label` |
+| Anything else | `GenericContainer` |
+
+## Targets
+
+A target picks the node an action or a wait is about. On the wire it takes two of the forms a steps file uses, plus a `ref`:
+
+| Form | Picks |
+| --- | --- |
+| `"send"` | The node whose `id` is `send`. |
+| `{"role": "button", "label": "Send"}` | The node matching every field given, out of `id`, `role` and `label`. A role matches the app's name or `mac_role`, ignoring case, spaces, dashes and an `AX` prefix; `id` and `label` match exactly. |
+| `{"ref": 41}` | The node with that `ref` in the tree it came from. |
+
+A target that matches no node gets `404 no_node`, and one that matches several gets `409 ambiguous`, listing them, so the server never acts on one by chance. The messages follow the ones `tree.rs` writes, with advice that fits a wire target, which can't carry selector words like `first`:
+
+```text
+no node is "archive"
+2 nodes are "Send": Button "Send" (id "send") at 10,20, Row "Send" at 10,80; add a role, label or id, or send a ref
+```
+
+A steps file's third form, a selector (`{"select": "row in #inbox first"}`, in the [README's selector table](../README.md#selectors)), never goes to the server, which answers it with `400 bad_request`. `slate` reads [`GET /tree`](#get-tree), picks the node with the selector on the computer, and sends its `ref`. The language then lives in one place, the `slate` crate, and the Flutter package doesn't need its own copy.
+
+A `ref` names a node in the tree with the `rev` it came from. A server that can tell the node is still the same one accepts the `ref` in a later tree too. One that can't, or whose node has gone, answers `409 stale`, and `slate` reads the tree again and picks again, once.
+
+## `GET /info`
+
+Says which app answered and what its server can do. `slate` calls it first, to check it reached the app it launched and that it speaks a protocol version `slate` knows.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7528/info
+```
+
+A Flutter app's release build on an iPhone answers:
+
+```json
+{
+  "protocol": 1,
+  "server": "slate_flutter 0.1.0",
+  "kit": "flutter",
+  "platform": "ios",
+  "app": { "id": "com.example.app", "name": "Example", "version": "1.2.0", "build": "15" },
+  "pid": 4182,
+  "mode": "release",
+  "window": { "width": 393.0, "height": 852.0, "scale": 3.0 },
+  "act": ["press", "long_press", "focus", "set_text", "scroll_node", "show", "increase", "decrease", "type", "click", "move", "scroll", "drag"]
+}
+```
+
+| Field | What it is |
+| --- | --- |
+| `protocol` | The protocol version, `1`. See [Versions](#versions). |
+| `server` | The package or crate and its version. |
+| `kit` | `flutter` or `gpui`. |
+| `platform` | `android`, `ios` or `macos`. |
+| `app` | The bundle id or package name, the display name, the version and the build number. |
+| `pid` | The app's process id. |
+| `mode` | `debug`, `profile` or `release`. |
+| `window` | The window's size in points and its pixels per point. |
+| `act` | The [`POST /act`](#post-act) forms this server does, by their key. `scroll` is the wheel turn at a point and `scroll_node` the node form. A form not listed gets `501 unsupported`. |
+
+## `GET /tree`
+
+Returns the window's accessibility tree, hidden and clipped nodes included, so a selector can ask for them.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7528/tree
+```
+
+A window with one button answers:
+
+```json
+{
+  "rev": 12,
+  "window": { "width": 393.0, "height": 852.0, "scale": 3.0 },
+  "nodes": [
+    {
+      "ref": 1,
+      "role": "GenericContainer",
+      "frame": { "x": 0.0, "y": 0.0, "width": 393.0, "height": 852.0 },
+      "enabled": true,
+      "focused": false,
+      "children": [
+        {
+          "ref": 41,
+          "role": "Button",
+          "id": "send",
+          "label": "Send",
+          "frame": { "x": 10.0, "y": 20.0, "width": 100.0, "height": 40.0 },
+          "enabled": true,
+          "focused": false,
+          "actions": ["press", "focus"]
+        }
+      ]
+    }
+  ]
+}
+```
+
+`rev` goes up by at least one whenever the tree changes, and a [`POST /wait`](#post-wait) can wait for it to change. Each [node](#nodes) is as described there. The server reads the tree as it is when the request arrives and doesn't wait for anything to load.
+
+## `POST /act`
+
+Does one thing to the app, then waits 50 ms and for a frame to draw before it answers, so the next request sees the result. The body is one step in the form a steps file uses, or one of the forms new here.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"press": "send"}' http://127.0.0.1:7528/act
+```
+
+The answer to a node action carries the node it acted on, without its children:
+
+```json
+{ "node": { "ref": 41, "role": "Button", "id": "send", "label": "Send", "frame": { "x": 10.0, "y": 20.0, "width": 100.0, "height": 40.0 }, "enabled": true, "focused": false, "actions": ["press", "focus"] } }
+```
+
+An action with no node answers `{}`. A `menus` step answers with the menu bar, in [`menus`](#menus).
+
+### Node actions
+
+Each one needs its action in the node's `actions`, or it gets `422 no_action`. A disabled node gets `422 disabled`. The forms that act like a finger, `press` and `long_press`, also need the node in view, or they get `422 out_of_view` with the message `tree.rs` writes: `Button "Send" (id "send") at 10,20 is out of the window's view; scroll to it first`.
+
+| Body | What it does | GPUI | Flutter |
+| --- | --- | --- | --- |
+| `{"press": <target>}` | Presses it, so its tap or click handler runs. | Yes | Yes |
+| `{"long_press": <target>}` | Long-presses it. | No | Yes |
+| `{"focus": <target>}` | Moves the keyboard focus to it. | Yes | Yes |
+| `{"set_text": {"node": <target>, "text": "Hello"}}` | Replaces a text field's text. | No | Yes |
+| `{"scroll": {"node": <target>, "direction": "down"}}` | Scrolls it one page: `up`, `down`, `left` or `right`, the content that comes into view. | No | Yes |
+| `{"show": <target>}` | Scrolls its ancestors until it's in view. | No | Yes |
+| `{"increase": <target>}`, `{"decrease": <target>}` | Moves a slider or stepper one step. | No | Yes |
+
+`scroll` with `node` is the node form, which [`GET /info`](#get-info) lists as `scroll_node`. `scroll` with `x` and `y`, from a steps file, is a wheel turn at a point, in [Window actions](#window-actions), listed as `scroll`.
+
+### Window actions
+
+These are the steps a steps file has today, with the same JSON and meaning as in the [README's steps table](../README.md#drive-it-with-keys-and-clicks). Points are in window points from the top left, or a `node`, whose middle is used.
+
+| Body | GPUI | Flutter |
+| --- | --- | --- |
+| `{"key": "cmd-k"}` | Yes | No |
+| `{"type": "Hello"}` | Yes | Yes: adds the text to the end of the focused text field's text through `setText`, with no key events |
+| `{"click": {"x": 10, "y": 20}}` | Yes | Yes, as pointer events through the gesture binding. The left button only |
+| `{"move": {"x": 10, "y": 20}}` | Yes | Yes, as a mouse pointer hovering |
+| `{"scroll": {"x": 10, "y": 20, "dy": 200}}` | Yes | Yes, as a pointer scroll event |
+| `{"drag": {"from": {"x": 10, "y": 20}, "to": {"x": 200, "y": 20}}}` | Yes | Yes, as a touch pointer moving |
+| `{"menu": "View > Hide Sidebar"}` | Yes | No |
+| `{"menus": "name"}` | Yes | No |
+| `{"resize": "1024x700"}` | Yes | No |
+
+A form the server doesn't do gets `501 unsupported`, and [`GET /info`](#get-info) lists the ones it does. The steps `wait`, `until`, `shot` and `tree` aren't act forms; [How `slate drive` uses it](#how-slate-drive-uses-it) says what takes their place. Sending one gets `400 bad_request`, naming the endpoint to use.
+
+### Menus
+
+A `menus` act answers with the menu bar as it would show now, the same record a `menus` step saves today, under `menus`:
+
+```json
+{ "menus": [ { "title": "View", "enabled": true, "items": [ { "title": "Hide Sidebar", "shortcut": "⌃⌘S", "enabled": true } ] } ] }
+```
+
+The record's fields are the ones `crates/slate/src/menus.rs` writes. The name in the request is for `slate`, which saves the record as `<name>.json`.
+
+## `POST /wait`
+
+Waits on the server until a node shows up, goes away or the tree changes, drawing a frame before each look, so a test doesn't sleep for a guessed time.
+
+| Body | Answers when |
+| --- | --- |
+| `{"node": <target>}` | A node matches the target. Answers `{"node": <node>}`. |
+| `{"node": <target>, "gone": true}` | No node matches the target. Answers `{}`. |
+| `{"changed": 12}` | The tree's `rev` is no longer `12`. Answers `{"rev": 13}`. |
+
+Each form takes an optional `"timeout"` in milliseconds, `5000` when it's left out and at most `120000`. When it runs out the answer is `408 timeout`, with the message `no node is "results" after 5000 ms` for a node.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"node": {"role": "label", "label": "Loaded"}, "timeout": 2000}' http://127.0.0.1:7528/wait
+```
+
+A target that matches more than one node still counts as there; `ambiguous` comes from acting on it. `slate` waits on a selector by reading the tree, checking the selector, and sending `{"changed": <rev>}` until it matches or its own timeout runs out.
+
+## `GET /shot`
+
+Returns a PNG of the window as it is now, in device pixels.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -o shot.png http://127.0.0.1:7528/shot
+```
+
+The body is `image/png`. The header `Slate-Scale` gives the pixels per point, so `slate` can scale the image to points as it does for a `shot` step today. A GPUI app built with the `render` feature draws the window as it does for `slate shoot`; one built without it can't capture itself and answers `501 unsupported`. A Flutter app draws its root layer, which leaves out platform views such as web views and maps; they come out blank.
+
+## Errors
+
+Every error is a JSON body with an HTTP status:
+
+```json
+{ "error": { "code": "no_node", "message": "no node is \"archive\"" } }
+```
+
+`code` is for programs and stays the same across versions. `message` is for people and may change.
+
+| Status | `code` | Cause | Fix |
+| --- | --- | --- | --- |
+| 400 | `bad_request` | The body isn't JSON, a field is unknown or wrong, or the act form is a step that has its own endpoint. The message names the field. | Fix the request. If the field is new, the server is older than the client. |
+| 401 | `unauthorized` | No `Authorization` header, or the wrong token. | Send the token the app was launched with, or the one a debug build printed in its serving line. |
+| 403 | `forbidden` | The `Host` isn't loopback, or the request has an `Origin`. | Request `127.0.0.1` without an `Origin` header. |
+| 404 | `no_endpoint` | No such path, or the wrong method for it. | Use an endpoint on this page. |
+| 404 | `no_node` | The target matches no node. | Wait for it with [`POST /wait`](#post-wait), or check the tree. |
+| 408 | `timeout` | A wait ran out. | Wait longer, or check the target. |
+| 409 | `ambiguous` | The target matches several nodes. The message lists them. | Add a role, label or id, or send a `ref`. |
+| 409 | `stale` | The `ref` is from an older tree and the server can't vouch for it. | Read the tree and pick again. |
+| 413 | `too_large` | The body is over 1 MiB. | Send less. |
+| 422 | `no_action` | The node doesn't have that action. | Check its `actions`. A click at its middle may work where a press doesn't. |
+| 422 | `disabled` | The node is disabled. | Wait for it to be enabled. |
+| 422 | `out_of_view` | The node's middle is outside the window or scrolled out of a scroll area. | `show` it or scroll to it first. |
+| 422 | `failed` | The app turned the action down, such as a menu item that's disabled or not there. The message says why. | Read the message. |
+| 501 | `unsupported` | This server doesn't do that act form, or can't take a shot (a GPUI app built without `render`). | Check `act` in [`GET /info`](#get-info). For a shot, `slate` falls back to `screencapture`. |
+| 500 | `internal` | The server failed. | Report it with the message. |
+
+## How `slate drive` uses it
+
+Steps files stay as they are. `slate drive` launches the app with a token, a port and, for a GPUI app, `SLATE=1` and `SLATE_SIZE`, waits for `GET /info` to answer, waits `--wait`, then sends each step:
+
+| Step | Goes to |
+| --- | --- |
+| `key`, `type`, `click`, `move`, `scroll`, `drag`, `menu`, `resize`, `press`, `focus` | `POST /act`, with the step as the body |
+| `menus` | `POST /act`; `slate` saves the answer's `menus` as `<out>/<name>.json` |
+| `until` | `POST /wait` with its `node` and `timeout` |
+| `wait` | Nothing: `slate` sleeps |
+| `shot` | `GET /shot`; `slate` saves it as `<out>/<name>.png`, scaled to points |
+| `tree` | `GET /tree`; `slate` saves its `nodes` as `<out>/<name>.json`, without `rev` and `window` |
+
+When the steps are done or one fails, `slate` writes `drive.json` itself, with the same fields as today, and stops the app. `SLATE_STEPS` and `SLATE_OUT` stay readable by the app, so a steps file still plays the old way while the server is being built.
+
+## Versions
+
+`protocol` in [`GET /info`](#get-info) is `1`. A server adds endpoints, act forms, fields in a response and optional fields in a request without changing it. Anything that would make a client that knows version `1` act wrongly is a new number: a removed or renamed field, a new meaning for a field, or a new required field. `slate` refuses to drive a server whose `protocol` it doesn't know, and says which versions it knows. Because a server refuses fields it doesn't know with `400 bad_request`, a client newer than the server learns that, rather than having its request partly ignored.
+
+## Launching store builds with a token
+
+An App Store build on iOS took the launch environment from the computer, shown in this section, so the rules work in a production iOS build. A TestFlight build and a Play build haven't been launched this way yet; the proof tasks on a real iPhone and an Android emulator do that.
+
+**iOS, App Store build, run on a real iPhone on 14 December 2026.** Firefox 162.0 from the App Store, signed for distribution and without `get-task-allow`, was launched from a Mac (Xcode 27.2, `devicectl` 651.32) with a variable Apple's Objective-C runtime reads at start:
+
+```sh
+xcrun devicectl device process launch --device <udid> --terminate-existing --console \
+  -e '{"OBJC_HELP":"YES","OBJC_PRINT_OPTIONS":"YES"}' org.mozilla.ios.Firefox
+```
+
+Its output, streamed back by `--console`, began with the runtime's own lines, which a launch without `-e` doesn't print:
+
+```text
+objc[5809]: Objective-C runtime debugging. Set variable=YES to enable.
+objc[5809]: OBJC_HELP is set
+objc[5809]: OBJC_PRINT_OPTIONS is set
+```
+
+So the launch environment reaches a store-signed app. The same launch of Clock Tower 1.3.0 (15), a store install not built on this Mac (the device doesn't say whether from TestFlight or the App Store), printed the same lines. TestFlight builds carry the same distribution signing as App Store ones, without `get-task-allow`, so the same path is expected to work. An app reads the variable with `ProcessInfo.processInfo.environment` or Dart's `Platform.environment`.
+
+**Android, Play build: not run yet.** `am start` passes extras to any exported activity whatever the build, and the launcher activity is always exported. Nothing in that path depends on the app being debuggable, which only `run-as` and the debugger need. The release proof on an emulator checks it.
+
+## Limits
+
+- **Flutter iOS simulator builds are debug only.** Flutter doesn't build release or profile apps for the simulator, so the release rules can be proved on iOS only on a real device.
+- **iOS devices over USB only.** `iproxy -n` connects to a phone over Wi-Fi, but it hasn't been checked that this reaches the phone's loopback rather than its Wi-Fi address, which the server doesn't answer on.
+- **Sandboxed Mac apps.** A Mac app in the App Sandbox, which every Mac App Store app is, can't listen without the `com.apple.security.network.server` entitlement. Flutter's macOS template has it only in `DebugProfile.entitlements`, so a release Flutter Mac app can't serve without a change this design rules out. Flutter on macOS isn't a target; GPUI apps aren't sandboxed.
+- **A process on the same Mac.** On macOS any process running as the same user can launch an app with a token of its own and drive it, as it can already run the app's binary. The token keeps other users' processes and other apps' requests out, not the user's own programs.
+- **The token is on the command line.** `devicectl`'s `-e` and `adb shell am start` put it in those tools' arguments, which other processes of the same user on the Mac can read while they run. The token is good for one launch only.
+- **Flutter platform views.** Web views and maps aren't in a Flutter shot, and their contents aren't in the semantics tree.
+- **One window.** The tree, shots and points belong to the app's main window: the one passed to `slate::attach` in a GPUI app, and the implicit `FlutterView` in a Flutter app.
