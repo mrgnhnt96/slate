@@ -1,0 +1,359 @@
+//! Completions: the words a line can start with where it is (top level, an
+//! app block, a test or function), then selectors' parts, ids from the
+//! running app, and the file's functions, screens, fields and aliases.
+
+use lsp_types::{CompletionItem, CompletionItemKind, InsertTextFormat};
+use slate::tree::{Node, Tree};
+
+use crate::scan::{Kind, Outline};
+use crate::text;
+
+/// What a line can start with at the top of a file.
+const TOP: &[(&str, &str, &str)] = &[
+    ("test", "test \"${1:name}\" {\n\t$0\n}", "a test"),
+    ("app", "app ${1:name} {\n\trun \"${2:path}\"\n}", "the app to drive"),
+    ("fn", "fn ${1:name}(${2}) {\n\t$0\n}", "a function tests call"),
+    ("screen", "screen ${1:name} = ${2:#id} {\n\t${3:field} = ${4:selector}\n}", "a screen's selectors by name"),
+    ("alias", "alias ${1:name} = ${2:selector}", "a name for a selector"),
+];
+
+/// What an app block holds.
+const APP: &[(&str, &str, &str)] = &[
+    ("run", "run \"${1:path}\"", "the command that starts the app"),
+    ("size", "size ${1:800}x${2:500}", "the window's size"),
+    ("port", "port ${1:9000}", "the port the app serves on"),
+    ("shown", "shown ${1:selector}", "a node that shows once the app is up"),
+    ("reuse", "reuse", "drive an app already running"),
+    ("env", "env ${1:NAME} = \"${2:value}\"", "an environment variable for the app"),
+];
+
+/// What a test's or function's line can start with.
+const STEPS: &[(&str, &str, &str)] = &[
+    ("click", "click ${1:selector}", "left click in the middle of a node"),
+    ("double click", "double click ${1:selector}", "double click a node"),
+    ("right click", "right click ${1:selector}", "right click a node"),
+    ("hover", "hover ${1:selector}", "the pointer onto a node"),
+    ("unhover", "unhover ${1:selector}", "the pointer out of the window"),
+    ("move to", "move to ${1:x}, ${2:y}", "the pointer to a point"),
+    ("long press", "long press ${1:selector} for ${2:1s}", "hold a node down"),
+    ("tap", "tap ${1:selector}", "a node's own press action"),
+    ("focus", "focus ${1:selector}", "focus a node"),
+    ("type", "type \"${1:text}\" into ${2:selector}", "type text, into a node"),
+    ("press", "press ${1:cmd-k}", "keys, as the app's keymap reads them"),
+    ("clear", "clear ${1:selector}", "empty a text field"),
+    ("set", "set ${1:selector} to ${2:value}", "a node's value"),
+    ("choose", "choose ${1:selector} from ${2:selector}", "pick from a menu"),
+    ("scroll", "scroll ${1:selector} ${2|down,up|} ${3:2}", "wheel ticks"),
+    ("scroll until", "scroll until ${1:selector} within ${2:5s}", "scroll until a node shows"),
+    ("drag", "drag ${1:selector} to ${2:selector}", "drag a node onto another"),
+    ("drop", "drop \"${1:file}\" on ${2:selector}", "files dropped from outside"),
+    ("menu", "menu \"${1:View > Item}\"", "a menu item by its path"),
+    ("resize", "resize ${1:800}x${2:500}", "the window's size"),
+    ("wait", "wait ${1:300ms}", "wait a while"),
+    ("wait for", "wait for ${1:selector} within ${2:3s}", "until a check holds"),
+    ("expect", "expect ${1:selector}", "a check holds now"),
+    ("shot", "shot \"${1:name}\"", "a screenshot"),
+    ("tree", "tree \"${1:name}\"", "the tree, saved"),
+    ("menus", "menus \"${1:name}\"", "the menus, saved"),
+    ("compare", "compare \"${1:name}\" of ${2:selector}", "against a baseline screenshot"),
+    ("record", "record \"${1:name}\" as ${2|gif,mp4|}", "start a recording"),
+    ("stop record", "stop record \"${1:name}\"", "end a recording"),
+    ("let", "let ${1:name} = ${2:value}", "a variable"),
+    ("for", "for ${1:item} in ${2:list} {\n\t$0\n}", "a loop"),
+    ("retry", "retry ${1:2} times {\n\t$0\n}", "lines tried again when they fail"),
+    ("timeout", "timeout ${1:5s} {\n\t$0\n}", "lines that must finish in time"),
+    ("on error", "on error {\n\t$0\n}", "lines run when the test fails"),
+    ("precondition", "precondition {\n\tcheck {\n\t\t$1\n\t}\n\tsetup {\n\t\t$0\n\t}\n}", "set up what a check needs"),
+];
+
+/// Value functions a line's expression can call.
+const VALUES: &[(&str, &str, &str)] = &[
+    ("count", "count(${1:selector})", "how many nodes a selector finds"),
+    ("text", "text(${1:selector})", "a node's text"),
+    ("number", "number(${1:selector})", "a node's text as a number"),
+    ("node", "node(${1:selector})", "a node, to read its properties"),
+];
+
+/// Roles most apps have, beside those in the running app's tree.
+const ROLES: &[&str] = &[
+    "button",
+    "checkbox",
+    "switch",
+    "slider",
+    "textinput",
+    "textfield",
+    "label",
+    "statictext",
+    "heading",
+    "link",
+    "image",
+    "row",
+    "cell",
+    "list",
+    "table",
+    "menu",
+    "menuitem",
+    "tab",
+    "toolbar",
+    "group",
+    "window",
+    "dialog",
+    "combobox",
+    "popupbutton",
+    "radiobutton",
+    "scrollarea",
+];
+const PICKS: &[&str] = &["first", "last", "nth", "nth-last", "odd", "even", "in", "parent of"];
+const PSEUDO: &[&str] = &["has", "not", "is", "parent-is"];
+const PROPS: &[&str] = &[
+    "role", "mac_role", "id", "label", "value", "view", "source", "enabled", "focused", "checked", "selected",
+    "expanded", "hidden", "clipped", "actions", "x", "y", "width", "height",
+];
+
+/// The completions at `byte` of line `line` (from 0).
+pub fn complete(source: &str, line: usize, byte: usize, tree: Option<&Tree>) -> Vec<CompletionItem> {
+    let Some(text) = source.lines().nth(line).or((line == source.lines().count()).then_some("")) else {
+        return Vec::new();
+    };
+    let before = &text[..byte.min(text.len())];
+    if text::code_end(before) < before.len() || quoted(before) {
+        return Vec::new();
+    }
+    let outline = Outline::read(source);
+    // The word being typed, and what's just before it.
+    let word_start = before.rfind(|c: char| !(c.is_alphanumeric() || "_-.".contains(c))).map_or(0, |at| at + 1);
+    let lead = before[..word_start].chars().next_back();
+    match lead {
+        Some('#') => return ids(tree),
+        Some('[') => return words(PROPS, CompletionItemKind::PROPERTY, "a property"),
+        Some(':') => {
+            return snippets(
+                PSEUDO.iter().map(|word| (*word, format!("{word}(${{1}})"), "a filter")),
+                CompletionItemKind::KEYWORD,
+            );
+        }
+        _ => {}
+    }
+    let typed = &before[word_start..];
+    if let Some((screen, _)) = typed.rsplit_once('.') {
+        // A screen's fields.
+        let prefix = format!("{screen}.");
+        return outline
+            .all()
+            .into_iter()
+            .filter(|symbol| symbol.kind == Kind::Field && symbol.path.starts_with(&prefix))
+            .map(|symbol| CompletionItem {
+                label: symbol.path[prefix.len()..].to_owned(),
+                kind: Some(CompletionItemKind::FIELD),
+                detail: symbol.selector.clone(),
+                ..Default::default()
+            })
+            .collect();
+    }
+    let first = before[..word_start].trim().is_empty();
+    let block = outline.block_at(line).map(|symbol| symbol.kind);
+    match (first, block) {
+        (true, None) => snippets(
+            TOP.iter().map(|(label, body, about)| (*label, body.to_string(), *about)),
+            CompletionItemKind::KEYWORD,
+        ),
+        (true, Some(Kind::App)) => snippets(
+            APP.iter().map(|(label, body, about)| (*label, body.to_string(), *about)),
+            CompletionItemKind::KEYWORD,
+        ),
+        (true, Some(Kind::Screen | Kind::Field)) => Vec::new(),
+        (true, Some(Kind::Test | Kind::Function | Kind::Alias)) => {
+            let mut found = snippets(
+                STEPS.iter().map(|(label, body, about)| (*label, body.to_string(), *about)),
+                CompletionItemKind::KEYWORD,
+            );
+            found.extend(functions(&outline));
+            found
+        }
+        (false, _) => {
+            let mut found = selector_parts(&outline, tree);
+            found.extend(snippets(
+                VALUES.iter().map(|(label, body, about)| (*label, body.to_string(), *about)),
+                CompletionItemKind::FUNCTION,
+            ));
+            found
+        }
+    }
+}
+
+/// Whether `before` ends inside quotes.
+fn quoted(before: &str) -> bool {
+    let (mut inside, mut escaped) = (false, false);
+    for c in before.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if inside => escaped = true,
+            '"' => inside = !inside,
+            _ => {}
+        }
+    }
+    inside
+}
+
+fn snippets<'a>(
+    items: impl Iterator<Item = (&'a str, String, &'a str)>,
+    kind: CompletionItemKind,
+) -> Vec<CompletionItem> {
+    items
+        .map(|(label, body, about)| CompletionItem {
+            label: label.to_owned(),
+            kind: Some(kind),
+            detail: Some(about.to_owned()),
+            insert_text: Some(body),
+            insert_text_format: Some(InsertTextFormat::SNIPPET),
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn words(words: &[&str], kind: CompletionItemKind, about: &str) -> Vec<CompletionItem> {
+    words
+        .iter()
+        .map(|word| CompletionItem {
+            label: (*word).to_owned(),
+            kind: Some(kind),
+            detail: Some(about.to_owned()),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// Calls to the file's functions, their parameters to fill in.
+fn functions(outline: &Outline) -> Vec<CompletionItem> {
+    outline
+        .all()
+        .into_iter()
+        .filter(|symbol| symbol.kind == Kind::Function)
+        .map(|symbol| {
+            let params: Vec<String> =
+                symbol.params.iter().enumerate().map(|(index, param)| format!("${{{}:{param}}}", index + 1)).collect();
+            CompletionItem {
+                label: symbol.name.clone(),
+                kind: Some(CompletionItemKind::FUNCTION),
+                detail: Some(format!("fn {}{}", symbol.name, symbol.detail)),
+                insert_text: Some(format!("{}({})", symbol.name, params.join(", "))),
+                insert_text_format: Some(InsertTextFormat::SNIPPET),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+/// Roles, picks, and the file's screens, fields and aliases.
+fn selector_parts(outline: &Outline, tree: Option<&Tree>) -> Vec<CompletionItem> {
+    let mut roles: Vec<String> = ROLES.iter().map(|role| (*role).to_owned()).collect();
+    if let Some(tree) = tree {
+        walk(&tree.nodes, &mut |node| {
+            let role: String = node.role.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+            if !role.is_empty() && !roles.contains(&role) {
+                roles.push(role);
+            }
+        });
+    }
+    let mut found: Vec<CompletionItem> = roles
+        .into_iter()
+        .map(|role| CompletionItem {
+            label: role,
+            kind: Some(CompletionItemKind::CLASS),
+            detail: Some("a role".into()),
+            ..Default::default()
+        })
+        .collect();
+    found.extend(words(PICKS, CompletionItemKind::KEYWORD, "a selector's word"));
+    for symbol in outline.all() {
+        let kind = match symbol.kind {
+            Kind::Screen => CompletionItemKind::MODULE,
+            Kind::Field => CompletionItemKind::FIELD,
+            Kind::Alias => CompletionItemKind::VARIABLE,
+            _ => continue,
+        };
+        found.push(CompletionItem {
+            label: symbol.path.clone(),
+            kind: Some(kind),
+            detail: symbol.selector.clone(),
+            ..Default::default()
+        });
+    }
+    found
+}
+
+/// The ids in the running app, each with its node.
+fn ids(tree: Option<&Tree>) -> Vec<CompletionItem> {
+    let mut found: Vec<CompletionItem> = Vec::new();
+    if let Some(tree) = tree {
+        walk(&tree.nodes, &mut |node| {
+            if let Some(id) = &node.id
+                && !found.iter().any(|item| &item.label == id)
+            {
+                found.push(CompletionItem {
+                    label: id.clone(),
+                    kind: Some(CompletionItemKind::CONSTANT),
+                    detail: Some(node.describe()),
+                    ..Default::default()
+                });
+            }
+        });
+    }
+    found
+}
+
+fn walk<'a>(nodes: &'a [Node], each: &mut impl FnMut(&'a Node)) {
+    for node in nodes {
+        each(node);
+        walk(&node.children, each);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: &str = "app hello {\n  \n}\nscreen inbox = #inbox {\n  compose = button \"Compose\"\n}\nfn send(who, subject = \"Hi\") {\n  \n}\ntest \"t\" {\n  \n  tap \n  tap inbox.\n  tap row[\n  tap #\n  type \"in\n}\n\n";
+
+    fn labels(line: usize, tree: Option<&Tree>) -> Vec<String> {
+        let text = FILE.lines().nth(line).unwrap_or_default();
+        complete(FILE, line, text.len(), tree).into_iter().map(|item| item.label).collect()
+    }
+
+    #[test]
+    fn a_line_starts_with_what_its_block_holds() {
+        assert!(labels(1, None).contains(&"run".to_owned()));
+        assert!(labels(7, None).contains(&"click".to_owned()));
+        assert!(labels(10, None).contains(&"wait for".to_owned()));
+        assert!(labels(10, None).contains(&"send".to_owned()));
+        assert_eq!(labels(17, None), ["test", "app", "fn", "screen", "alias"]);
+    }
+
+    #[test]
+    fn a_function_call_fills_in_its_parameters() {
+        let items = complete(FILE, 10, 2, None);
+        let send = items.iter().find(|item| item.label == "send").unwrap();
+        assert_eq!(send.insert_text.as_deref(), Some("send(${1:who}, ${2:subject})"));
+    }
+
+    #[test]
+    fn selectors_parts_and_names_follow_a_step() {
+        let found = labels(11, None);
+        assert!(found.contains(&"button".to_owned()) && found.contains(&"inbox.compose".to_owned()), "{found:?}");
+        assert!(found.contains(&"count".to_owned()) && found.contains(&"first".to_owned()), "{found:?}");
+        assert_eq!(labels(12, None), ["compose"]);
+        assert!(labels(13, None).contains(&"label".to_owned()));
+        assert!(labels(15, None).is_empty());
+    }
+
+    #[test]
+    fn ids_come_from_the_running_app() {
+        let tree: Tree = serde_json::from_value(serde_json::json!({"nodes": [{
+            "role": "Button", "id": "send", "label": "Send", "frame": {"x": 0, "y": 0, "width": 1, "height": 1},
+            "enabled": true, "focused": false
+        }]}))
+        .unwrap();
+        assert_eq!(labels(14, Some(&tree)), ["send"]);
+        assert!(labels(14, None).is_empty());
+    }
+}
