@@ -6,6 +6,8 @@
 mod client;
 mod config;
 mod connect;
+mod debug;
+mod doctor;
 mod drive;
 #[cfg(test)]
 mod fake;
@@ -104,6 +106,23 @@ enum Command {
     ///
     /// Example: slate shot --out now.png --to phone
     Shot(ShotArgs),
+    /// Check an app for what makes it hard to test.
+    Doctor {
+        #[command(subcommand)]
+        command: DoctorCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DoctorCommand {
+    /// Report accessibility ids that two nodes share and controls with no id,
+    /// on the screen a connected app shows or on every screen some tests pass
+    /// through. Exits 1 when it finds any.
+    ///
+    /// Example: slate doctor ids --to phone
+    ///
+    /// Example: slate doctor ids --steps tests/*.slate --skip ids.skip --json
+    Ids(doctor::IdsArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -291,6 +310,11 @@ pub struct DriveArgs {
     /// says its seed.
     #[arg(long, value_name = "N")]
     pub seed: Option<u64>,
+    /// Pause before the steps on this line, FILE:LINE, and wait on stdin for resume, step or stop, one a
+    /// line; give it again for more. Stdout is --format ndjson with a "paused" event at each stop. Needs an
+    /// app's server.
+    #[arg(long, value_name = "FILE:LINE", value_parser = debug::Breakpoint::parse)]
+    pub break_at: Vec<debug::Breakpoint>,
     /// Play only the tests with any of these tags (@smoke in a .slate file): --tags smoke,inbox, or give it
     /// again.
     #[arg(long = "tags", visible_alias = "tag", value_name = "TAG", value_parser = tag, value_delimiter = ',')]
@@ -347,6 +371,7 @@ fn main() -> ExitCode {
         Command::Tree(args) => remote::tree_command(&args).map(|()| Code::Pass),
         Command::Act(args) => remote::act_command(&args).map(|()| Code::Pass),
         Command::Shot(args) => remote::shot_command(&args).map(|()| Code::Pass),
+        Command::Doctor { command: DoctorCommand::Ids(args) } => doctor::ids(&args),
     };
     let code = match result {
         Ok(code) => code,

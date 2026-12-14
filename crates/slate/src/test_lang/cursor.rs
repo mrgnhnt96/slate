@@ -420,6 +420,7 @@ impl<'a> Cursor<'a> {
             self.pos = start + end;
             return Ok(selector);
         };
+        self.refs.note(self.line, &expanded.used);
         // Its columns are the text's with the names put in: a problem
         // points at the selector's start.
         let (selector, end) = Selector::parse_prefix(&expanded.text)

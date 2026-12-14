@@ -35,9 +35,13 @@ pub fn tests(path: &Path, text: &str) -> Result<Vec<Test>, String> {
         parsed
             .functions
             .into_iter()
-            .map(|function| (function.name, Function { params: function.params, lines: lines(function.lines) }))
+            .map(|function| {
+                let held = Function { params: function.params, line: function.line, lines: lines(function.lines) };
+                (function.name, held)
+            })
             .collect(),
     );
+    let names = Arc::new(parsed.names);
     parsed
         .tests
         .into_iter()
@@ -50,6 +54,7 @@ pub fn tests(path: &Path, text: &str) -> Result<Vec<Test>, String> {
                 lines: lines(test.lines),
                 expanded: None,
                 functions: functions.clone(),
+                names: names.clone(),
             };
             // An app slate launches reads its steps as JSON.
             let steps = serde_json::to_string_pretty(&test.steps()).map_err(|error| format!("{file}: {error}"))?;

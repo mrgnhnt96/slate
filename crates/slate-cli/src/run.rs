@@ -8,27 +8,31 @@
 //! go to the app.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use slate::steps::{self, Compare, NodeValue, SetValue, Step};
 use slate::test_lang::values::{Eval, Expr, Statement};
-use slate::test_lang::{Flow, Over, Param};
+use slate::test_lang::{Flow, Name, NameKind, Over, Param};
 use slate::wire::Info;
 
 use crate::DriveArgs;
 use crate::client::Client;
 use crate::config::{self, Set, Vars};
+use crate::debug::{Breakpoint, Command, Debugger};
+use crate::doctor::Walk;
 use crate::drive::Launch;
 use crate::lang;
 use crate::launch::{self, Instances, Want};
 use crate::record::{self, Encoding, Recorder, Video};
 use crate::remote;
-use crate::report::{Code, Exit, Problem, Reporter, Run, Saved, SavedKind, Status, StepReport, TestReport, millis};
+use crate::report::{
+    Code, Exit, Format, Problem, Reporter, Run, Saved, SavedKind, Status, StepReport, TestReport, millis,
+};
 use crate::values::{self, Done, Scope, Value as Held};
 use crate::visual::{self, Baselines};
 
@@ -86,6 +90,8 @@ impl Item {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     pub params: Vec<Param>,
+    /// The line `fn` is on.
+    pub line: usize,
     pub lines: Vec<Line>,
 }
 
@@ -113,6 +119,8 @@ pub struct Test {
     pub expanded: Option<String>,
     /// The functions of its `.slate` file, by name.
     pub functions: Arc<BTreeMap<String, Function>>,
+    /// The screens, fields and aliases its `.slate` file's lines name, by line.
+    pub names: Arc<BTreeMap<usize, Vec<Name>>>,
 }
 
 impl Test {
@@ -221,6 +229,7 @@ fn read_with(path: &Path, expand: Expand) -> Result<Vec<Test>, Unread> {
         lines,
         expanded,
         functions: Default::default(),
+        names: Default::default(),
     }])
 }
 
@@ -400,6 +409,10 @@ pub struct Options {
     pub ffmpeg: Option<PathBuf>,
     /// Save the pictures `compare` steps find new or different.
     pub update_baselines: bool,
+    /// Pauses at breakpoints: `--break-at`.
+    pub debug: Option<Debugger>,
+    /// Reads each screen the tests pass through: `slate doctor ids`.
+    pub walk: Option<Arc<Walk>>,
     /// What random picks start from: `--seed`, or one made for the run.
     pub seed: u64,
 }
@@ -419,6 +432,8 @@ pub fn play<W: Write>(
     reporter.test_start(&test.name, Some(&test.file));
     let mut recorder = Recorder::new(client.clone(), options.ffmpeg.clone());
     let captures = out.join("captures");
+    // Time spent paused at a breakpoint isn't the test's.
+    let mut paused = Duration::ZERO;
     match prepare(client, test, dir) {
         Err((step, problem)) => {
             if let Some(step) = step.and_then(|index| report.steps.get_mut(index - 1)) {
@@ -452,9 +467,21 @@ pub fn play<W: Write>(
                 reporter,
                 context: Vec::new(),
                 deadlines: Vec::new(),
+                names: Vec::new(),
+                paused: Duration::ZERO,
             };
-            if let Err((index, fail)) = player.lines(&test.lines) {
-                report.fail(fail.problem, fail.step);
+            if let Some(walk) = &options.walk {
+                walk.see(client, &format!("at the start of {}", test.name));
+            }
+            let result = player.lines(&test.lines);
+            paused = player.paused;
+            if let Err((index, fail)) = result {
+                if fail.stopped {
+                    report.status = Status::Skipped;
+                    report.warnings.push("stopped by the debugger".into());
+                } else {
+                    report.fail(fail.problem, fail.step);
+                }
                 for line in test.lines[index + 1..].iter().filter(|line| !is_handler(line)) {
                     let index = report.steps.len() + 1;
                     report.steps.push(StepReport::new(index, line.item.describe(), Some(line.line), Status::Skipped));
@@ -462,7 +489,7 @@ pub fn play<W: Write>(
             }
         }
     }
-    report.duration_ms = millis(started.elapsed());
+    report.duration_ms = millis(started.elapsed().saturating_sub(paused));
     for step in report.steps.iter().filter(|step| step.status == Status::Skipped) {
         reporter.step(&test.name, step);
     }
@@ -479,10 +506,34 @@ pub fn play<W: Write>(
     report
 }
 
+impl Test {
+    /// Whether a line of this test or of a function it can call starts on
+    /// `breakpoint`.
+    fn plays(&self, breakpoint: &Breakpoint) -> bool {
+        fn has(lines: &[Line], at: usize) -> bool {
+            lines
+                .iter()
+                .any(|line| line.line == at || matches!(&line.item, Item::Block { lines, .. } if has(lines, at)))
+        }
+        let file = |path: &Path| std::fs::canonicalize(path).ok();
+        file(&self.path) == file(&breakpoint.file)
+            && (has(&self.lines, breakpoint.line)
+                || self.functions.values().any(|function| has(&function.lines, breakpoint.line)))
+    }
+}
+
 /// A line that failed, and the step of the report it failed on.
 struct Fail {
     problem: Problem,
     step: Option<usize>,
+    /// The debugger stopped the run: nothing failed.
+    stopped: bool,
+}
+
+impl Fail {
+    fn new(problem: Problem, step: Option<usize>) -> Self {
+        Self { problem, step, stopped: false }
+    }
 }
 
 /// Whether a line is an `on error` block, which plays only on a failure.
@@ -513,6 +564,10 @@ struct Player<'p, 'r, W: Write> {
     /// The timeouts the lines playing are in: when each runs out, its line
     /// and its milliseconds.
     deadlines: Vec<(Instant, usize, u64)>,
+    /// The functions and names of the lines playing, outermost first.
+    names: Vec<Name>,
+    /// How long the debugger has held the test.
+    paused: Duration,
 }
 
 impl<W: Write> Player<'_, '_, W> {
@@ -524,13 +579,22 @@ impl<W: Write> Player<'_, '_, W> {
             if is_handler(line) {
                 continue;
             }
-            if let Err(fail) = self.line(line) {
+            // The lines a line of the file made (`type ... into` is two) stop
+            // once, at the first.
+            let first = index == 0 || lines[index - 1].line != line.line;
+            let played = if first { self.pause(line) } else { Ok(()) };
+            if let Err(fail) = played.and_then(|()| self.line(line)) {
+                if fail.stopped {
+                    return Err((index, fail));
+                }
                 if let Some(Line { item: Item::Block { lines: handled, .. }, line: at }) = handler {
                     // The handler runs whatever time is left.
                     let deadlines = std::mem::take(&mut self.deadlines);
                     let handled = self.within("on error › ".into(), handled);
                     self.deadlines = deadlines;
-                    if let Err(also) = handled {
+                    if let Err(also) = handled
+                        && !also.stopped
+                    {
                         self.report
                             .warnings
                             .push(format!("the on error block on line {at} failed too: {}", also.problem.message));
@@ -551,11 +615,87 @@ impl<W: Write> Player<'_, '_, W> {
     }
 
     fn line(&mut self, line: &Line) -> Result<(), Fail> {
-        match &line.item {
+        let outer = self.names.len();
+        for name in self.names_of(line) {
+            self.names.push(name);
+        }
+        let result = match &line.item {
             Item::Call { name, args, code } => self.call(line, name, args, code),
             Item::Block { flow, lines, .. } => self.block(line, flow, lines),
             _ => self.leaf(line),
+        };
+        self.names.truncate(outer);
+        result
+    }
+
+    /// What `line` names that the lines it's in don't: the function it calls
+    /// and the screens, fields and aliases written on it.
+    fn names_of(&self, line: &Line) -> Vec<Name> {
+        let called = match &line.item {
+            Item::Call { name, .. } => self.test.functions.get(name).map(|function| Name {
+                name: name.clone(),
+                kind: NameKind::Function,
+                line: function.line,
+                selector: None,
+            }),
+            _ => None,
+        };
+        let written = self.test.names.get(&line.line).into_iter().flatten().cloned();
+        called.into_iter().chain(written).filter(|name| !self.names.contains(name)).collect()
+    }
+
+    /// Holds the test before `line` when the debugger says to, until it says
+    /// to go on.
+    fn pause(&mut self, line: &Line) -> Result<(), Fail> {
+        let options = self.options;
+        let Some(debugger) = &options.debug else {
+            return Ok(());
+        };
+        // A step with its own `timeout` is a block of one line: stop at the step.
+        if let Item::Block { lines, .. } = &line.item
+            && lines.first().is_some_and(|inner| inner.line == line.line)
+        {
+            return Ok(());
         }
+        let stopped = debugger.stopped();
+        let reason = debugger.stops_at(&self.test.path, line.line);
+        if !stopped && reason.is_none() {
+            return Ok(());
+        }
+        let mut resolved = self.names.clone();
+        resolved.extend(self.names_of(line));
+        let step = self.described(&line.item);
+        if let (false, Some(reason)) = (stopped, reason) {
+            self.reporter.debug_event(json!({
+                "event": "paused",
+                "reason": reason,
+                "test": self.test.name,
+                "file": self.test.file,
+                "line": line.line,
+                "step": step,
+                "resolved": resolved,
+            }));
+            let held = Instant::now();
+            let command = loop {
+                match debugger.command() {
+                    Ok(command) => break command,
+                    Err(problem) => self.reporter.debug_event(json!({"event": "error", "message": problem})),
+                }
+            };
+            let waited = held.elapsed();
+            self.paused += waited;
+            for (at, ..) in &mut self.deadlines {
+                *at += waited;
+            }
+            if command != Command::Stop {
+                return Ok(());
+            }
+        }
+        let index = self.report.steps.len() + 1;
+        let mut skipped = StepReport::new(index, step, Some(line.line), Status::Skipped);
+        skipped.resolved = resolved;
+        self.report.steps.push(skipped);
+        Err(Fail { problem: Problem::error("stopped by the debugger"), step: None, stopped: true })
     }
 
     /// A step for `line` that failed before anything played: a call's
@@ -564,9 +704,10 @@ impl<W: Write> Player<'_, '_, W> {
         let index = self.report.steps.len() + 1;
         let mut step = StepReport::new(index, self.described(&line.item), Some(line.line), problem.status());
         step.problem = Some(problem.clone());
+        step.resolved = self.names.clone();
         self.reporter.step(&self.test.name, &step);
         self.report.steps.push(step);
-        Fail { problem, step: Some(index) }
+        Fail::new(problem, Some(index))
     }
 
     fn described(&self, item: &Item) -> String {
@@ -640,7 +781,9 @@ impl<W: Write> Player<'_, '_, W> {
                 for attempt in 1..=tries {
                     match self.within(format!("try {attempt}/{tries} › "), lines) {
                         Ok(()) => return Ok(()),
-                        Err(fail) if fail.problem.status() == Status::Error || attempt == tries => return Err(fail),
+                        Err(fail) if fail.stopped || fail.problem.status() == Status::Error || attempt == tries => {
+                            return Err(fail);
+                        }
                         Err(fail) => self.report.warnings.push(format!(
                             "line {}: try {attempt} of {tries} failed, so it tried again: {}",
                             line.line, fail.problem.message
@@ -665,7 +808,7 @@ impl<W: Write> Player<'_, '_, W> {
                 let (check, setup) = (part(Flow::Check).unwrap_or_default(), part(Flow::Setup).unwrap_or_default());
                 match self.within("precondition check › ".into(), check) {
                     Ok(()) => Ok(()),
-                    Err(fail) if fail.problem.status() == Status::Error => Err(fail),
+                    Err(fail) if fail.stopped || fail.problem.status() == Status::Error => Err(fail),
                     Err(fail) => {
                         self.report.warnings.push(format!(
                             "line {}: the precondition's check failed, so its setup ran: {}",
@@ -782,6 +925,7 @@ impl<W: Write> Player<'_, '_, W> {
         let out = self.out;
         let mut step = StepReport::new(index, described, Some(line.line), Status::Passed);
         step.duration_ms = Some(millis(started.elapsed()));
+        step.resolved = self.names.clone();
         let failed = match result {
             Ok(saved) => {
                 step.saved = saved.iter().map(|(kind, path)| Saved::new(*kind, out, path)).collect();
@@ -795,10 +939,13 @@ impl<W: Write> Player<'_, '_, W> {
             }
         };
         self.reporter.step(&self.test.name, &step);
+        if let Some(walk) = &options.walk {
+            walk.see(client, &format!("after {}:{} {}", self.test.file, line.line, step.step));
+        }
         self.report.steps.push(step);
         match failed {
             None => Ok(()),
-            Some(problem) => Err(Fail { problem, step: Some(index) }),
+            Some(problem) => Err(Fail::new(problem, Some(index))),
         }
     }
 }
@@ -865,7 +1012,7 @@ fn prepare(client: &Client, test: &Test, dir: &Path) -> Result<Info, (Option<usi
 /// every test with `--shots every`.
 fn capture(client: &Client, report: &mut TestReport, captures: &Path, out: &Path, shots: Shots) {
     let failed = report.status != Status::Passed;
-    if shots == Shots::Never || (shots == Shots::Failure && !failed) {
+    if report.status == Status::Skipped || shots == Shots::Never || (shots == Shots::Failure && !failed) {
         return;
     }
     let path = captures.join(format!("{}-{}.png", report.name, if failed { "failure" } else { "end" }));
@@ -960,6 +1107,22 @@ fn picked(tests: Vec<Test>, tags: &[String], skip: &[String], names: &[String]) 
 /// tests are shared out from one queue to N instances (or apps launched at
 /// once) and told as one run.
 pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
+    drive_with(args, None)
+}
+
+/// [`drive`], with `walk` reading each screen and the run told on stderr, so
+/// stdout is the walker's.
+pub fn drive_with(args: &DriveArgs, walk: Option<Arc<Walk>>) -> Result<Code, Exit> {
+    let aside = walk.is_some();
+    let debugging = !args.break_at.is_empty();
+    // A debugger reads the run line by line, and drives one test at a time.
+    if debugging && !matches!(args.format, Format::Text | Format::Ndjson) {
+        return Err(Exit::config("--break-at tells the run as --format ndjson: leave --format out"));
+    }
+    if debugging && args.parallel.is_some_and(|count| count > 1) {
+        return Err(Exit::config("--break-at plays one test at a time: leave --parallel out"));
+    }
+    let format = if debugging { Format::Ndjson } else { args.format };
     let flags = args.flags();
     let explicit = args.project.config.as_deref();
     // A connection's app is its own: the folders' files can't disagree on it.
@@ -975,6 +1138,19 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
         Ok(expanded)
     })?;
     let tests = picked(tests, &args.tag, &args.skip_tag, &args.test)?;
+    let debug = debugging
+        .then(|| Debugger::new(&args.break_at, Box::new(BufReader::new(std::io::stdin()))))
+        .transpose()
+        .map_err(Exit::config)?;
+    for breakpoint in &args.break_at {
+        if !tests.iter().any(|test| test.plays(breakpoint)) {
+            eprintln!(
+                "slate: no step of the tests to play starts on {}:{}, so it won't pause there",
+                breakpoint.file.display(),
+                breakpoint.line
+            );
+        }
+    }
     let settings = config::settings(explicit, folders, &flags).map_err(Exit::config)?;
     let shots: Shots = choice(&settings.shots, "shots")?;
     let video: Video = choice(&settings.video, "video")?;
@@ -988,7 +1164,7 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
         wait: settings.wait.value,
         timeout: settings.test.value,
     });
-    let count = settings.parallel.value.clamp(1, tests.len().max(1));
+    let count = if debugging || aside { 1 } else { settings.parallel.value.clamp(1, tests.len().max(1)) };
     // Held to the end of the run: an instance's lease, and the app with it
     // when it isn't kept.
     let mut leases = Vec::new();
@@ -1024,15 +1200,18 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
     std::fs::create_dir_all(&args.out)
         .map_err(|error| Exit::config(format!("making {}: {error}", args.out.display())))?;
     let seed = args.seed.unwrap_or_else(values::new_seed);
-    let options = Options { shots, record, encoding, ffmpeg, update_baselines: args.update_baselines, seed };
+    let update_baselines = args.update_baselines;
+    let options = Options { shots, record, encoding, ffmpeg, update_baselines, debug, walk, seed };
     let redact = |text: &str| secrets.iter().fold(text.to_owned(), |text, vars| vars.redact(&text));
     let reporter = |out| {
-        let reporter = Reporter::new(args.format, out);
+        let reporter = Reporter::new(format, out);
         if secrets.is_empty() { reporter } else { reporter.redacting(&redact) }
     };
     let started = (SystemTime::now(), Instant::now());
-    reporter(Output::Live).run_start(tests.len(), &args.out, seed);
-    let mut reports = play_all(&workers, &tests, &args.out, &options, &reporter);
+    // Where the run is told while nothing else is telling it.
+    let live = || if aside { Output::Aside } else { Output::Live };
+    reporter(live()).run_start(tests.len(), &args.out, seed);
+    let mut reports = play_all(&workers, &tests, &args.out, &options, &reporter, live);
     drop(leases);
     if !secrets.is_empty() {
         for report in &mut reports {
@@ -1042,7 +1221,7 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
     let mut run = Run::new(started.0, started.1.elapsed(), &args.out, reports);
     run.seed = Some(seed);
     let code = run.summary.code();
-    let mut reporter = reporter(Output::Live);
+    let mut reporter = reporter(live());
     match run.write(&args.out) {
         Ok(html) => {
             reporter.run_end(&run, Some(&html));
@@ -1063,6 +1242,7 @@ fn play_all<'a>(
     out: &Path,
     options: &Options,
     reporter: &(dyn Fn(Output) -> Reporter<'a, Output> + Sync),
+    told: impl Fn() -> Output + Copy + Send,
 ) -> Vec<TestReport> {
     let next = AtomicUsize::new(0);
     let reports: Mutex<Vec<Option<TestReport>>> = Mutex::new(vec![None; tests.len()]);
@@ -1080,8 +1260,12 @@ fn play_all<'a>(
                     let Some(test) = tests.get(index) else { break };
                     // One test keeps its files in the run folder; more get a folder each.
                     let dir = if tests.len() == 1 { out.to_owned() } else { out.join(&test.name) };
-                    let mut reporter = reporter(if live { Output::Live } else { Output::Held(Vec::new()) });
-                    let report = worker.play(test, &dir, out, options, &mut reporter);
+                    let mut reporter = reporter(if live { told() } else { Output::Held(Vec::new()) });
+                    let report = if options.debug.as_ref().is_some_and(Debugger::stopped) {
+                        not_played(test, &mut reporter)
+                    } else {
+                        worker.play(test, &dir, out, options, &mut reporter)
+                    };
                     reporter.into_inner().release();
                     reports.lock().unwrap_or_else(|poison| poison.into_inner())[index] = Some(report);
                 }
@@ -1091,10 +1275,25 @@ fn play_all<'a>(
     reports.into_inner().unwrap_or_else(|poison| poison.into_inner()).into_iter().flatten().collect()
 }
 
+/// A test the debugger stopped the run before.
+fn not_played<W: Write>(test: &Test, reporter: &mut Reporter<'_, W>) -> TestReport {
+    let mut report = test.report();
+    report.status = Status::Skipped;
+    report.warnings.push("not played: the debugger stopped the run".into());
+    reporter.test_start(&test.name, Some(&test.file));
+    for step in &report.steps {
+        reporter.step(&test.name, step);
+    }
+    reporter.test_end(&report);
+    report
+}
+
 /// Where a test is told: straight to stdout, or held until it's done so
 /// tests played at once don't mix their lines.
 enum Output {
     Live,
+    /// Straight to stderr.
+    Aside,
     Held(Vec<u8>),
 }
 
@@ -1113,6 +1312,7 @@ impl Write for Output {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         match self {
             Output::Live => std::io::stdout().write(bytes),
+            Output::Aside => std::io::stderr().write(bytes),
             Output::Held(text) => text.write(bytes),
         }
     }
@@ -1120,6 +1320,7 @@ impl Write for Output {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Output::Live => std::io::stdout().flush(),
+            Output::Aside => std::io::stderr().flush(),
             Output::Held(_) => Ok(()),
         }
     }
@@ -1217,6 +1418,7 @@ mod tests {
             lines: parse(text).unwrap(),
             expanded: None,
             functions: Default::default(),
+            names: Default::default(),
         }
     }
 
@@ -1233,7 +1435,16 @@ mod tests {
     }
 
     fn options(shots: Shots) -> Options {
-        Options { shots, record: false, encoding: Encoding::Gif, ffmpeg: None, update_baselines: false, seed: 0 }
+        Options {
+            shots,
+            record: false,
+            encoding: Encoding::Gif,
+            ffmpeg: None,
+            update_baselines: false,
+            debug: None,
+            walk: None,
+            seed: 0,
+        }
     }
 
     fn played(fake: &Fake, test: &Test, shots: Shots) -> (TestReport, tempfile::TempDir, String) {
@@ -1403,7 +1614,7 @@ mod tests {
             .collect();
         let out = tempfile::tempdir().unwrap();
         let reporter = |output| Reporter::new(Format::Json, output);
-        let reports = play_all(&workers, &tests, out.path(), &options(Shots::Never), &reporter);
+        let reports = play_all(&workers, &tests, out.path(), &options(Shots::Never), &reporter, || Output::Live);
         let names: Vec<&str> = reports.iter().map(|report| report.name.as_str()).collect();
         assert_eq!(names, ["t0", "t1", "t2", "t3", "t4"]);
         assert!(reports.iter().all(|report| report.status == Status::Passed));
@@ -1637,6 +1848,7 @@ mod tests {
             lines,
             expanded: None,
             functions: Default::default(),
+            names: Default::default(),
         };
         assert!(server_ready(&test).unwrap_err().starts_with("s.json:1: step 1: a selector in until"));
     }

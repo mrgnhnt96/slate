@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use slate::steps::Step;
+use slate::test_lang::{Name, NameKind};
 
 use crate::client::Failure;
 
@@ -256,16 +257,32 @@ pub struct StepReport {
     pub problem: Option<Problem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved: Vec<Saved>,
+    /// The functions it was called through and the screens and aliases it
+    /// named, outermost first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved: Vec<Name>,
 }
 
 impl StepReport {
     pub fn new(index: usize, step: impl Into<String>, line: Option<usize>, status: Status) -> Self {
-        Self { index, step: step.into(), line, status, duration_ms: None, problem: None, saved: Vec::new() }
+        Self {
+            index,
+            step: step.into(),
+            line,
+            status,
+            duration_ms: None,
+            problem: None,
+            saved: Vec::new(),
+            resolved: Vec::new(),
+        }
     }
 
     /// Passes its text through `redact`: a step can type a secret.
     pub fn redact(&mut self, redact: Redact) {
         self.step = redact(&self.step);
+        for name in &mut self.resolved {
+            name.selector = name.selector.as_deref().map(redact);
+        }
         if let Some(problem) = &mut self.problem {
             problem.redact(redact);
         }
@@ -487,6 +504,18 @@ pub enum Format {
     Junit,
 }
 
+/// `inbox.compose → field (line 3): button "Compose" in #inbox`.
+pub fn resolution(name: &Name) -> String {
+    let kind = match name.kind {
+        NameKind::Screen => "screen",
+        NameKind::Field => "field",
+        NameKind::Alias => "alias",
+        NameKind::Function => "function",
+    };
+    let selector = name.selector.as_ref().map(|selector| format!(": {selector}")).unwrap_or_default();
+    format!("{} → {kind} (line {}){selector}", name.name, name.line)
+}
+
 /// Rewrites text before anyone sees it: swaps secrets out.
 pub type Redact<'a> = &'a (dyn Fn(&str) -> String + Sync);
 
@@ -510,6 +539,22 @@ impl<'a, W: Write> Reporter<'a, W> {
 
     pub fn into_inner(self) -> W {
         self.out
+    }
+
+    /// Tells a debugger what happened, secrets swapped out of its text.
+    pub fn debug_event(&mut self, mut event: serde_json::Value) {
+        fn redacted(value: &mut serde_json::Value, redact: Redact) {
+            match value {
+                serde_json::Value::String(text) => *text = redact(text),
+                serde_json::Value::Array(items) => items.iter_mut().for_each(|item| redacted(item, redact)),
+                serde_json::Value::Object(object) => object.values_mut().for_each(|item| redacted(item, redact)),
+                _ => {}
+            }
+        }
+        if let Some(redact) = self.redact {
+            redacted(&mut event, redact);
+        }
+        self.event(event);
     }
 
     fn event(&mut self, event: serde_json::Value) {
@@ -564,6 +609,9 @@ impl<'a, W: Write> Reporter<'a, W> {
                 let time = step.duration_ms.map(|ms| format!(" ({})", seconds(ms))).unwrap_or_default();
                 let line = step.line.map(|line| format!("  line {line}")).unwrap_or_default();
                 let _ = writeln!(self.out, "  {} {}. {}{time}{line}", step.status.mark(), step.index, step.step);
+                for name in &step.resolved {
+                    let _ = writeln!(self.out, "      {}", resolution(name));
+                }
                 if let Some(problem) = &step.problem {
                     let _ = writeln!(self.out, "{}", indent(&problem_text(problem), 6));
                 }

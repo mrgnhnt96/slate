@@ -22,6 +22,8 @@ fn played(fake: &Fake, test: &Test) -> (TestReport, String) {
         encoding: Encoding::Gif,
         ffmpeg: None,
         update_baselines: false,
+        debug: None,
+        walk: None,
         seed: 0,
     };
     let mut reporter = Reporter::new(Format::Verbose, Vec::new());
@@ -51,7 +53,7 @@ fn acts(fake: &Fake) -> Vec<String> {
 
 fn server(act: impl Fn(&serde_json::Value) -> Reply + Send + Sync + 'static) -> Fake {
     Fake::start(move |request| match request.line().as_str() {
-        "GET /info" => Reply::json(200, fake::info(&["press", "type", "until"])),
+        "GET /info" => Reply::json(200, fake::info(&["press", "focus", "type", "until"])),
         "GET /tree" => Reply::json(200, fake::tree()),
         "POST /act" => act(&request.json()),
         _ => Reply::json(200, json!({})),
@@ -251,4 +253,98 @@ fn timeouts_cap_waits_and_fail_what_takes_longer() {
 fn a_launched_app_without_a_server_cannot_play_calls_and_blocks() {
     let test = test("test \"t\" {\n  retry 1 time {\n    tap #a\n  }\n}\n");
     assert!(test.records() && test.has_flow() && !test.has_values());
+}
+
+/// Plays the first test of `text` with breakpoints on `lines` and `commands`
+/// on stdin; gives the report and what was told as ndjson.
+fn debugged(fake: &Fake, text: &str, lines: &[usize], commands: &str) -> (TestReport, Vec<serde_json::Value>) {
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("t.slate");
+    std::fs::write(&file, text).unwrap();
+    let test = crate::lang::tests(&file, text).unwrap_or_else(|problem| panic!("{problem}")).remove(0);
+    let breakpoints: Vec<Breakpoint> = lines.iter().map(|&line| Breakpoint { file: file.clone(), line }).collect();
+    let input = Box::new(std::io::Cursor::new(commands.to_owned()));
+    let options = Options {
+        shots: Shots::Never,
+        record: false,
+        encoding: Encoding::Gif,
+        ffmpeg: None,
+        update_baselines: false,
+        debug: Some(Debugger::new(&breakpoints, input).unwrap()),
+        walk: None,
+        seed: 0,
+    };
+    let mut reporter = Reporter::new(Format::Ndjson, Vec::new());
+    let report = play(&Client::new(fake.port, "t"), &test, out.path(), out.path(), &options, &mut reporter);
+    let told = String::from_utf8(reporter.into_inner()).unwrap();
+    (report, told.lines().map(|line| serde_json::from_str(line).unwrap()).collect())
+}
+
+/// The line and reason of each stop.
+fn stops(told: &[serde_json::Value]) -> Vec<(u64, &str)> {
+    told.iter()
+        .filter(|event| event["event"] == "paused")
+        .map(|event| (event["line"].as_u64().unwrap(), event["reason"].as_str().unwrap()))
+        .collect()
+}
+
+const DEBUGGED: &str = r##"screen inbox = #inbox {
+  lunch = "Lunch?"
+}
+fn greet(who) {
+  type "hi " + who
+}
+test "t" {
+  greet("ann")
+  tap inbox.lunch
+  type "bye" into inbox.lunch
+  type "end"
+}
+"##;
+
+#[test]
+fn a_breakpoint_pauses_before_its_line_and_step_goes_into_functions() {
+    let fake = server(|_| Reply::json(200, json!({})));
+    let (report, told) = debugged(&fake, DEBUGGED, &[8, 10], "step\nhop\nresume\nstep\nresume\n");
+    assert_eq!(report.status, Status::Passed, "{told:?}");
+    // `type ... into` is two steps and one stop.
+    assert_eq!(stops(&told), [(8, "breakpoint"), (5, "step"), (10, "breakpoint"), (11, "step")]);
+    let inside = told.iter().find(|event| event["event"] == "paused" && event["line"] == 5).unwrap();
+    assert_eq!(inside["resolved"][0]["name"], "greet");
+    assert_eq!(inside["resolved"][0]["kind"], "function");
+    assert_eq!(inside["resolved"][0]["line"], 4);
+    let problem = told.iter().find(|event| event["event"] == "error").unwrap();
+    assert!(problem["message"].as_str().unwrap().contains("hop"));
+}
+
+#[test]
+fn stop_plays_nothing_more_and_fails_nothing() {
+    let fake = server(|_| Reply::json(200, json!({})));
+    let (report, told) = debugged(&fake, DEBUGGED, &[9], "stop\n");
+    assert_eq!(report.status, Status::Skipped, "{told:?}");
+    assert_eq!(report.warnings, ["stopped by the debugger"]);
+    assert_eq!(acts(&fake), ["type hi ann"]);
+    let statuses: Vec<Status> = report.steps.iter().map(|step| step.status).collect();
+    assert_eq!(statuses[0], Status::Passed);
+    assert!(statuses[1..].iter().all(|status| *status == Status::Skipped), "{statuses:?}");
+
+    // A retry or an on error block doesn't carry on after it.
+    let text = "test \"t\" {\n  on error {\n    type \"no\"\n  }\n  retry 3 times {\n    type \"a\"\n  }\n}\n";
+    let fake = server(|_| Reply::json(200, json!({})));
+    let (report, _) = debugged(&fake, text, &[6], "");
+    assert_eq!(report.status, Status::Skipped);
+    assert!(acts(&fake).is_empty());
+}
+
+#[test]
+fn a_step_says_what_its_names_stood_for() {
+    let fake = server(|_| Reply::json(200, json!({})));
+    let (report, _) = debugged(&fake, DEBUGGED, &[], "");
+    let resolved = |step: usize| -> Vec<(&str, usize)> {
+        report.steps[step].resolved.iter().map(|name| (name.name.as_str(), name.line)).collect()
+    };
+    assert_eq!(resolved(0), [("greet", 4)]);
+    assert_eq!(resolved(1), [("inbox.lunch", 2)]);
+    assert!(report.steps[1].resolved[0].selector.as_deref().unwrap().contains("Lunch?"));
+    assert!(resolved(4).is_empty());
 }
