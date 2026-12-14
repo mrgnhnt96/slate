@@ -16,6 +16,7 @@ mod remote;
 mod report;
 mod run;
 mod shoot;
+mod values;
 mod visual;
 
 use std::path::PathBuf;
@@ -286,6 +287,10 @@ pub struct DriveArgs {
     /// Save the pictures compare steps find new or different as their baselines (with an app's server).
     #[arg(long)]
     pub update_baselines: bool,
+    /// Start random picks (random in a .slate file) from this seed, to play a run's picks again. Every run
+    /// says its seed.
+    #[arg(long, value_name = "N")]
+    pub seed: Option<u64>,
     /// Play only the tests with this tag (@smoke in a .slate file); give it again for any of several.
     #[arg(long, value_name = "TAG", value_parser = tag)]
     pub tag: Vec<String>,

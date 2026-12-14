@@ -1,0 +1,35 @@
+// Values against the hello example: remember what the app shows, work it
+// out, act with it and expect on it. Value lines need the app's server.
+
+test "values" @values {
+  wait for #message is visible within 3s
+
+  // A match count, a node's value, and a list of matches with fields.
+  let rows = count([id^="row-"] in #rows)
+  expect rows == 24
+  let found = find [id^="row-"] in #rows { id: .id, name: .label }
+  expect found | count == rows
+  expect found.name contains "Row 24"
+  let tens = found | filter .name matches /0$/ | map .id
+  expect tens == ["row-10", "row-20"]
+  let last = found | sort by .name desc | first
+  expect last.id == "row-9"
+
+  // Arithmetic on what the app showed, before and after.
+  tap #clicker
+  let clicks = text(#clicker) | capture /(\d+)/ | as number
+  tap #clicker
+  wait for text(#clicker) == "Clicked " + (clicks + 1) + " times" within 2s
+
+  let volume = number(#volume)
+  set #volume to volume - 20
+  wait for number(#volume) == volume - 20
+  expect number(#volume) < volume
+
+  // Data: inline, from a command, and a random pick (its seed is logged).
+  let greeting = random ["Hi", "Hello", "Hey"]
+  type greeting + " from Slate" into #message
+  expect text(#message) == greeting + " from Slate"
+  let people = shell csv "printf 'name,team\nAnn,red\nBo,blue\n'"
+  expect people | filter .team == "blue" | map .name == ["Bo"]
+}

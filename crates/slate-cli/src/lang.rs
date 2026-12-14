@@ -63,6 +63,7 @@ fn item(action: Action) -> Item {
             }),
         },
         Action::StopRecord(name) => Item::StopRecord(name),
+        Action::Value(eval) => Item::Value(eval),
     }
 }
 

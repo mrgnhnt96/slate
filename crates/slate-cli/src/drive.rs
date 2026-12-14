@@ -55,11 +55,17 @@ pub fn play<W: Write>(
     reporter.test_start(&test.name, Some(&test.file));
     let result = launched.and_then(|launched| match launched {
         Launched::Serving(..) => unreachable!("played above"),
-        // The app plays only the steps it does itself; record and compare
-        // steps are slate's, over a server.
+        // The app plays only the steps it does itself; record, compare and
+        // value lines are slate's, over a server.
         Launched::Played(..) if test.records() || test.compares() => Err(format!(
-            "{}: its record and compare steps need the app's server, and {} didn't serve",
-            test.file, launch.app[0]
+            "{}: its {} need the app's server, and {} didn't serve",
+            test.file,
+            if test.has_values() {
+                "value lines (let, and the lines that use values)"
+            } else {
+                "record and compare steps"
+            },
+            launch.app[0]
         )),
         Launched::Played(drive, from) => {
             report.warnings.extend(fallback_warnings(test, options));
@@ -326,6 +332,7 @@ mod tests {
             encoding: Encoding::Gif,
             ffmpeg: None,
             update_baselines: false,
+            seed: 0,
         };
         let warnings = fallback_warnings(&test, &options);
         assert!(warnings[0].contains("the app didn't serve"), "{warnings:?}");
@@ -410,6 +417,7 @@ mod tests {
             encoding: Encoding::Gif,
             ffmpeg: None,
             update_baselines: false,
+            seed: 0,
         };
         let mut reporter = Reporter::new(crate::report::Format::Text, Vec::new());
         let report = play(&args("/nonexistent/app"), &test, dir.path(), dir.path(), &options, &mut reporter);

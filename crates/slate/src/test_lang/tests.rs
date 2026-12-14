@@ -346,3 +346,88 @@ fn block_problems() {
     assert_eq!((error.line, error.column), (3, 3));
     assert_eq!(error.message, "there's already a shot, menus, tree or compare called \"x\", on line 2");
 }
+
+/// The value lines of a test with these lines, as their statements.
+fn values_of(lines: &str) -> Vec<values::Statement> {
+    let file =
+        parse(&format!("test \"t\" {{\n{lines}\n}}\n")).unwrap_or_else(|errors| panic!("{}", errors[0].pointed()));
+    file.tests[0]
+        .lines
+        .iter()
+        .filter_map(|line| match &line.action {
+            Action::Value(eval) => Some(eval.statement.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn value_lines() {
+    use values::{Compare, Cond, Expr, Op, Read, Statement, Test};
+    let lines = values_of(
+        r#"  let unread = number(#unread-badge)
+  click #mark-read
+  expect number(#unread-badge) == unread - 1
+  wait for unread > 0 within 2s
+  let names = ["Ann", "Bo"]
+  type names | first into #to
+  set #volume to unread * 10
+  expect [1, 2] contains 2"#,
+    );
+    let badge = || Expr::Read(Read::Number, Target::Id("unread-badge".into()));
+    let unread = || Box::new(Expr::Var("unread".into()));
+    assert_eq!(lines[0], Statement::Let { name: "unread".into(), value: badge() });
+    assert_eq!(
+        lines[1],
+        Statement::Expect {
+            cond: Cond {
+                left: badge(),
+                test: Some(Test::Compare(
+                    Compare::Equal,
+                    Expr::Math(unread(), Op::Subtract, Box::new(Expr::Number(1.)))
+                )),
+                not: false,
+            },
+            within: None,
+        }
+    );
+    assert!(matches!(lines[2], Statement::Expect { within: Some(2000), .. }));
+    assert!(matches!(&lines[4], Statement::Type(Expr::Pipe(..))));
+    assert!(matches!(&lines[5], Statement::Set { node: Target::Id(id), value: Expr::Math(..) } if id == "volume"));
+    assert!(matches!(&lines[6], Statement::Expect { cond: Cond { left: Expr::List(_), .. }, .. }));
+    assert_eq!(lines.len(), 7);
+
+    // `type into` focuses first; text in quotes and plain checks stay steps.
+    let file = parse("test \"t\" {\n  let n = 3\n  type n into #to\n}\n").unwrap();
+    assert!(matches!(file.tests[0].lines[1].action, Action::Step(Step::Focus(_))));
+    assert!(matches!(file.tests[0].lines[2].action, Action::Value(_)));
+    assert_eq!(step("  type \"hi\""), Step::Type("hi".into()));
+    assert!(matches!(step("  set #volume to 40"), Step::SetValue(_)));
+    assert!(matches!(step("  expect count(row) == 3"), Step::Expect(_)));
+    assert!(matches!(step("  wait for \"Clicked 2 times\""), Step::Until(_)));
+}
+
+#[test]
+fn value_line_problems() {
+    // A variable is known from its let on, in its own test only.
+    let error = error("  expect unread == 3");
+    assert_eq!((error.line, error.column), (2, 10));
+    assert!(error.message.contains("`unread` isn't a variable"), "{}", error.message);
+    // A node check's own problem shows as one.
+    let error = self::error("  expect row in #list is shiny");
+    assert!(error.message.starts_with("shiny isn't a state"), "{}", error.message);
+    let error = self::error("  expect #send extra");
+    assert_eq!(error.column, 16);
+    let error = self::error("  expect number(#badge) == unread - 1");
+    assert_eq!(error.column, 28);
+    assert!(error.message.contains("`unread` isn't a variable"), "{}", error.message);
+    let found = errors("test \"a\" {\n  let n = 1\n}\ntest \"b\" {\n  type n\n}\n");
+    assert_eq!((found[0].line, found[0].column), (5, 8));
+    // A let with a problem doesn't make every later use one too.
+    let found = errors("test \"a\" {\n  let n = wiggle\n  type n\n}\n");
+    assert_eq!(found.len(), 1);
+    let error = self::error("  let count = 3");
+    assert!(error.message.contains("the language's own"), "{}", error.message);
+    let error = self::error("  let n = [1, 2] | wiggle");
+    assert_eq!(error.column, 20);
+}

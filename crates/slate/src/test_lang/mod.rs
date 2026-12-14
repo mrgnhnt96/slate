@@ -28,6 +28,7 @@
 mod condition;
 mod cursor;
 mod statement;
+pub mod values;
 
 use std::fmt;
 
@@ -94,6 +95,9 @@ pub enum Action {
     },
     /// `stop record "name"`.
     StopRecord(String),
+    /// A line with values in it: `let`, or an `expect`, `wait for`, `type`
+    /// or `set` on one. The runner works it out as the test plays.
+    Value(values::Eval),
 }
 
 /// How a recording is saved.
@@ -277,7 +281,8 @@ impl<'a> Reader<'a> {
             }
         };
         let mut lines = Vec::new();
-        self.body(line, "this test", |reader, mut cursor| match statement::statement(&mut cursor) {
+        let mut names = values::Names::default();
+        self.body(line, "this test", |reader, mut cursor| match statement::statement(&mut cursor, &mut names) {
             Ok(actions) => lines.extend(actions.into_iter().map(|action| Line { action, line: cursor.line() })),
             Err(error) => reader.errors.push(error),
         });
