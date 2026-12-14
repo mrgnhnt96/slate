@@ -416,7 +416,7 @@ fn check_record_name(name: &str) -> Result<(), String> {
 pub(super) fn check_names(lines: &[Line]) -> Result<(), (usize, String)> {
     let mut names: Vec<(&str, &str, usize)> = Vec::new();
     let mut recording: Vec<&str> = Vec::new();
-    for line in lines {
+    for line in leaves(lines) {
         let named = match &line.action {
             Action::Step(
                 Step::Shot(name) | Step::Menus(name) | Step::Tree(name) | Step::Compare(Compare { name, .. }),
@@ -438,8 +438,19 @@ pub(super) fn check_names(lines: &[Line]) -> Result<(), (usize, String)> {
                 };
                 recording.remove(at);
             }
-            Action::Step(_) | Action::Value(_) => {}
+            Action::Step(_) | Action::Value(_) | Action::Call(_) | Action::Block(_) => {}
         }
     }
     Ok(())
+}
+
+/// The lines that aren't blocks, blocks' lines in their place.
+fn leaves(lines: &[Line]) -> Vec<&Line> {
+    lines
+        .iter()
+        .flat_map(|line| match &line.action {
+            Action::Block(block) => leaves(&block.lines),
+            _ => vec![line],
+        })
+        .collect()
 }

@@ -60,7 +60,9 @@ pub fn play<W: Write>(
         Launched::Played(..) if test.records() || test.compares() => Err(format!(
             "{}: its {} need the app's server, and {} didn't serve",
             test.file,
-            if test.has_values() {
+            if test.has_flow() {
+                "calls and blocks (for, retry, timeout, on error, precondition)"
+            } else if test.has_values() {
                 "value lines (let, and the lines that use values)"
             } else {
                 "record and compare steps"

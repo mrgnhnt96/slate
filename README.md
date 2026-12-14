@@ -215,7 +215,7 @@ test "typing and clicking" @smoke @nodes {
 }
 ```
 
-Each `test "name" { … }` block is a test, with its steps one to a line between its braces. Names are unique in a file. `@tags` after the name pick which tests run: `--tag smoke` runs only those tagged `@smoke` (give it again for several, any of them), and `--skip-tag slow` leaves out those tagged `@slow`. A node in a line is a [selector](#selectors) written straight in: `#send`, `button "Send"`, `row in #inbox :has(#unread-dot) first`. A duration says its unit: `300ms`, `3s`, `1.5s`.
+Each `test "name" { … }` block is a test, with its steps one to a line between its braces. Names are unique in a file. `@tags` after the name pick which tests run: `--tags smoke,inbox` runs only those tagged `@smoke` or `@inbox` (or give it again), and `--exclude-tags slow` leaves out those tagged `@slow`. `-t "sends"` (`--test`) runs only the tests whose name has that in it, any case; give it again for any of several. A run that leaves no test stops before anything plays (exit 2). A node in a line is a [selector](#selectors) written straight in: `#send`, `button "Send"`, `row in #inbox :has(#unread-dot) first`. A duration says its unit: `300ms`, `3s`, `1.5s`.
 
 | Line | Step |
 | --- | --- |
@@ -340,6 +340,57 @@ slate drive --steps crates/slate/examples/hello.values.slate --size 800x500 -- t
 ```sh
 slate drive --steps crates/slate/examples/hello.nodes.slate --size 800x500 -- target/release/examples/hello
 ```
+
+### Functions, screens and blocks
+
+A file can name what its tests do over and over, and the parts of the app they do it to:
+
+```text
+alias send = button "Send"
+screen inbox, mail = #inbox {
+  compose = button "Compose"
+  rows = row in #mail-list
+  toolbar = #toolbar {
+    archive = button "Archive"
+  }
+}
+
+fn write_to(who, subject = "Hi") {
+  tap inbox.compose
+  type who into #to
+  type subject into #subject
+  tap send
+}
+
+test "sending" {
+  write_to("ann@example.com")
+  for who in ["bob@example.com", "cy@example.com"] {
+    write_to(who, "Lunch?")
+  }
+  for row in inbox.rows {
+    expect row.label != ""
+  }
+  tap mail.toolbar.archive timeout 2s
+}
+```
+
+- `alias name = <selector>` names a selector. `screen name = <selector> { … }` names one too, with fields inside it: each field's selector is looked for inside its screen's, and a field with `{ … }` has fields of its own. `inbox.compose` reaches a field by its path. More names after a comma (`screen inbox, mail = …`) name the same thing. A name goes in a line wherever a node goes, and inside a selector wherever a role goes: `row in inbox first`.
+- `fn name(a, b = 2) { … }` holds lines a test plays by calling it, `name(1)` (the parentheses always). Its parameters are its only variables, a test's aren't seen in it; one with a default can be left out of a call, after those without one. A function can call another, but not itself, through others or not.
+- A name means one thing in a file: a function, a screen and an alias can't share one, a variable can't take one, and none can be one of the language's own words (`click`, `in`, `timeout`, …). Functions, screens and aliases can go anywhere in the file, before or after the tests that use them.
+
+A test's lines (and a function's) can sit in blocks:
+
+| Block | Plays its lines |
+| --- | --- |
+| `for x in ["a", "b"] {`, `for x in list {` | Once for each item, `x` the item. |
+| `for i in 1..5 {` | Once for each whole number from one to the other, both in; `5..1` counts down. |
+| `for row in row in #inbox {`, `for row in find row in #inbox {` | Once for each node the selector matches, as `node(…)` gives it. |
+| `retry 3 times {` | Again, up to 3 more times, until they pass. Each try that fails is a warning in the report. A step that couldn't play (the app is gone) isn't tried again. |
+| `timeout 5s {` | Failing the test when they take longer: a step that ends past the time fails, the rest don't play, and a `wait for … within` in it waits no longer than the time left. A line ending `timeout 2s` is a block of that one line. |
+| `on error {` | Only when a line of the block it's in (or the test) fails: then its lines play, and the test still fails, at the step that failed. A step of its own that fails is a warning. One to a block. |
+| `precondition { check { … } setup { … } }` | `check`; only when it fails, `setup`, then `check` again, which must pass. Each on its own line. |
+
+The report shows where each step played from: `for who = "ann" › write_to(who) › tap inbox.compose`, `try 2/3 › expect #fresh`, `on error › shot "failed"`. Calls and blocks are played by Slate over the app's server, as value lines are.
 
 ## Drive an app through its own server
 

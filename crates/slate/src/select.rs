@@ -101,7 +101,40 @@ impl Selector {
         if next.tok != Tok::End {
             return Err(unexpected(&next));
         }
-        Ok(Self { text: text.trim().to_owned(), alts })
+        Ok(Self::read(text, alts))
+    }
+
+    /// A selector of `text`'s alternatives, its spans from where its
+    /// text starts.
+    fn read(text: &str, mut alts: Vec<Chain>) -> Self {
+        let lead = text.len() - text.trim_start().len();
+        let text = text.trim();
+        for chain in &mut alts {
+            chain.span = chain.span.map(|at| at.saturating_sub(lead).min(text.len()));
+        }
+        Self { text: text.to_owned(), alts }
+    }
+
+    /// This selector, looked for inside what `root` finds: each of its
+    /// alternatives' scopes goes `in` the root, its picks after that, so
+    /// `row last` inside `#inbox` is `row in #inbox last`.
+    pub fn inside(&self, root: &Selector) -> Result<Selector, SelectorError> {
+        let root = if root.alts.len() == 1 && root.alts[0].tail.is_empty() {
+            root.text.clone()
+        } else {
+            format!("*:is({})", root.text)
+        };
+        let alts: Vec<String> = self
+            .alts
+            .iter()
+            .map(|chain| {
+                let [start, scope_end, end] = chain.span;
+                let tail = self.text[scope_end..end].trim();
+                let scope = self.text[start..scope_end].trim();
+                if tail.is_empty() { format!("{scope} in {root}") } else { format!("{scope} in {root} {tail}") }
+            })
+            .collect();
+        Selector::parse(&alts.join(", "))
     }
 
     /// Reads a selector from the start of `text`, stopping where it can't go
@@ -112,7 +145,7 @@ impl Selector {
         let mut parser = Parser::new(text, true);
         let alts = parser.alts()?;
         let end = parser.soft()?.at;
-        Ok((Self { text: text[..end].trim().to_owned(), alts }, end))
+        Ok((Self::read(&text[..end], alts), end))
     }
 
     /// The selector as written.
@@ -139,7 +172,8 @@ impl Selector {
         parts.extend(id.map(|id| equals(Prop::Id, id)));
         let head = Compound { role: role.map(str::to_owned), parts };
         let scope = Scope::Path { path: Path { head, rest: Vec::new() }, within: None };
-        Self { text, alts: vec![Chain { scope, tail: Vec::new() }] }
+        let span = [0, text.len(), text.len()];
+        Self { text, alts: vec![Chain { scope, tail: Vec::new(), span }] }
     }
 }
 
@@ -192,6 +226,9 @@ struct Chain {
     scope: Scope,
     /// Picks, and filters after a pick, in order.
     tail: Vec<Tail>,
+    /// Bytes in its text: where it starts, where its scope ends and where
+    /// it ends.
+    span: [usize; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -679,7 +716,9 @@ impl<'a> Parser<'a> {
     }
 
     fn chain(&mut self) -> Read<Chain> {
+        let start = self.peek()?.at;
         let scope = self.scope()?;
+        let scope_end = self.soft()?.at;
         let mut tail = Vec::new();
         loop {
             let next = self.soft()?;
@@ -691,7 +730,8 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        Ok(Chain { scope, tail })
+        let end = self.soft()?.at;
+        Ok(Chain { scope, tail, span: [start, scope_end, end] })
     }
 
     fn scope(&mut self) -> Read<Scope> {
@@ -1555,5 +1595,24 @@ mod tests {
         assert!(ambiguous.starts_with("4 nodes are row in #inbox-list: Row \"Lunch?\""), "{ambiguous}");
         let error = serde_json::from_str::<Target>(r#"{"select": "button \"Send"}"#).unwrap_err().to_string();
         assert!(error.contains("no closing quote (column 8)"), "{error}");
+    }
+
+    #[test]
+    fn a_selector_goes_inside_another() {
+        let inside = |selector: &str, root: &str| {
+            let root = Selector::parse(root).unwrap();
+            Selector::parse(selector).unwrap().inside(&root).unwrap().as_str().to_owned()
+        };
+        assert_eq!(inside("button \"Send\"", "#composer"), "button \"Send\" in #composer");
+        assert_eq!(inside("  row last", "#inbox-list"), "row in #inbox-list last");
+        assert_eq!(inside("row in #inbox-list, button", "window"), "row in #inbox-list in window, button in window");
+        assert_eq!(inside("row", "#a, #b"), "row in *:is(#a, #b)");
+        assert_eq!(inside("row", "group first"), "row in *:is(group first)");
+        // The picks count what's inside the root, not the whole tree.
+        assert_eq!(found(&inside("row first", "#inbox-list")), found("row in #inbox-list first"));
+        assert_eq!(found(&inside("button", "#composer")), ["send", "cancel"]);
+        let (prefix, _) = Selector::parse_prefix(" row nth 2 within 3s").unwrap();
+        let root = Selector::parse("#inbox-list").unwrap();
+        assert_eq!(prefix.inside(&root).unwrap().as_str(), "row in #inbox-list nth 2");
     }
 }
