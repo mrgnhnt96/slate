@@ -11,7 +11,9 @@ use crate::fake::{self, Fake, Reply};
 use crate::report::Format;
 
 fn test(text: &str) -> Test {
-    crate::lang::tests(Path::new("t.slate"), text).unwrap_or_else(|problem| panic!("{problem}")).remove(0)
+    crate::lang::tests(Path::new("t.slate"), text, &mut crate::run::unexpanded)
+        .unwrap_or_else(|problem| panic!("{problem}"))
+        .remove(0)
 }
 
 fn played(fake: &Fake, test: &Test) -> (TestReport, String) {
@@ -104,7 +106,12 @@ fn a_for_goes_over_the_nodes_a_selector_matches() {
     let (report, told) = played(&fake, &test);
     assert_eq!(report.status, Status::Passed, "{told}");
     assert_eq!(acts(&fake), ["type Lunch?", "type Invoice"]);
-    let test = crate::lang::tests(Path::new("t.slate"), "test \"t\" {\n  let n = 2\n  for x in n {\n  }\n}\n").unwrap();
+    let test = crate::lang::tests(
+        Path::new("t.slate"),
+        "test \"t\" {\n  let n = 2\n  for x in n {\n  }\n}\n",
+        &mut crate::run::unexpanded,
+    )
+    .unwrap();
     let (report, _) = played(&fake, &test[0]);
     assert_eq!(report.status, Status::Error);
     assert_eq!(report.problem.unwrap().message, "a for goes over a list, not 2");
@@ -261,7 +268,9 @@ fn debugged(fake: &Fake, text: &str, lines: &[usize], commands: &str) -> (TestRe
     let out = tempfile::tempdir().unwrap();
     let file = out.path().join("t.slate");
     std::fs::write(&file, text).unwrap();
-    let test = crate::lang::tests(&file, text).unwrap_or_else(|problem| panic!("{problem}")).remove(0);
+    let test = crate::lang::tests(&file, text, &mut crate::run::unexpanded)
+        .unwrap_or_else(|problem| panic!("{problem}"))
+        .remove(0);
     let breakpoints: Vec<Breakpoint> = lines.iter().map(|&line| Breakpoint { file: file.clone(), line }).collect();
     let input = Box::new(std::io::Cursor::new(commands.to_owned()));
     let options = Options {
@@ -347,4 +356,85 @@ fn a_step_says_what_its_names_stood_for() {
     assert_eq!(resolved(1), [("inbox.lunch", 2)]);
     assert!(report.steps[1].resolved[0].selector.as_deref().unwrap().contains("Lunch?"));
     assert!(resolved(4).is_empty());
+}
+
+/// A project with a global file and a helpers file its test imports: the
+/// test file's path, and where helpers.slate is.
+fn project(dir: &Path) -> (PathBuf, PathBuf) {
+    std::fs::write(dir.join("slate.toml"), "").unwrap();
+    std::fs::write(dir.join("global.slate"), "alias done = #done\n").unwrap();
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    let helpers = dir.join("lib/helpers.slate");
+    std::fs::write(&helpers, "screen inbox = #inbox {\n  lunch = \"Lunch?\"\n}\n\nfn greet(who) {\n  type \"hi \" + who\n  tap inbox.lunch\n}\n").unwrap();
+    let test = dir.join("tests/t.slate");
+    std::fs::write(&test, "import \"../lib/helpers.slate\"\n\ntest \"t\" {\n  greet(\"ann\")\n  tap done\n}\n")
+        .unwrap();
+    (test, helpers)
+}
+
+#[test]
+fn an_imported_function_s_steps_are_on_its_own_file_s_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, helpers) = project(dir.path());
+    let helpers_name = helpers.display().to_string();
+    let test = read(&path).unwrap().remove(0);
+    assert!(test.plays(&Breakpoint { file: helpers.clone(), line: 6 }));
+    assert!(!test.plays(&Breakpoint { file: path.clone(), line: 6 }));
+
+    let fake = server(|body| match tapped(body) {
+        Some("done") => Reply::json(404, json!({"error": "no node matches"})),
+        _ => Reply::json(200, json!({})),
+    });
+    let (report, said) = played(&fake, &test);
+    let at: Vec<(Option<&str>, Option<usize>)> =
+        report.steps.iter().map(|step| (step.file.as_deref(), step.line)).collect();
+    assert_eq!(at, [(Some(helpers_name.as_str()), Some(6)), (Some(helpers_name.as_str()), Some(7)), (None, Some(5))]);
+    assert!(said.contains(&format!("line 6 of {helpers_name}")), "{said}");
+    // The field is the helpers file's, the alias the global file's.
+    let lunch = &report.steps[1].resolved;
+    assert_eq!((lunch[0].name.as_str(), lunch[0].file.as_deref()), ("greet", Some(helpers_name.as_str())));
+    assert_eq!(
+        (lunch[1].name.as_str(), lunch[1].line, lunch[1].file.as_deref()),
+        ("inbox.lunch", 2, Some(helpers_name.as_str()))
+    );
+    let done = &report.steps[2].resolved[0];
+    assert!(done.file.as_deref().is_some_and(|file| file.ends_with("global.slate")), "{done:?}");
+    assert!(said.contains(&format!("inbox.lunch → field (line 2 of {helpers_name})")), "{said}");
+}
+
+#[test]
+fn a_breakpoint_in_an_imported_file_pauses_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, helpers) = project(dir.path());
+    let test = read(&path).unwrap().remove(0);
+    let fake = server(|_| Reply::json(200, json!({})));
+    let out = tempfile::tempdir().unwrap();
+    let options = Options {
+        shots: Shots::Never,
+        record: false,
+        encoding: Encoding::Gif,
+        ffmpeg: None,
+        update_baselines: false,
+        debug: Some(
+            Debugger::new(&[Breakpoint { file: helpers.clone(), line: 7 }], Box::new(std::io::Cursor::new("resume\n")))
+                .unwrap(),
+        ),
+        walk: None,
+        seed: 0,
+    };
+    let mut reporter = Reporter::new(Format::Ndjson, Vec::new());
+    let report = play(&Client::new(fake.port, "t"), &test, out.path(), out.path(), &options, &mut reporter);
+    assert_eq!(report.status, Status::Passed);
+    let told = String::from_utf8(reporter.into_inner()).unwrap();
+    let paused: Vec<serde_json::Value> = told
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["event"] == "paused")
+        .collect();
+    assert_eq!(paused.len(), 1, "{told}");
+    assert_eq!(
+        (paused[0]["file"].as_str(), paused[0]["line"].as_u64()),
+        (Some(helpers.display().to_string().as_str()), Some(7))
+    );
 }

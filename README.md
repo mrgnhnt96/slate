@@ -378,6 +378,24 @@ test "sending" {
 - `fn name(a, b = 2) { … }` holds lines a test plays by calling it, `name(1)` (the parentheses always). Its parameters are its only variables, a test's aren't seen in it; one with a default can be left out of a call, after those without one. A function can call another, but not itself, through others or not.
 - A name means one thing in a file: a function, a screen and an alias can't share one, a variable can't take one, and none can be one of the language's own words (`click`, `in`, `timeout`, …). Functions, screens and aliases can go anywhere in the file, before or after the tests that use them.
 
+Tests in several files can share them. `import "helpers.slate"` takes in another file's functions, screens and aliases, and whatever it imports in turn. The path is read from the importing file's folder (`../lib/helpers.slate` works), and `${…}` is filled in there too. An imported file holds only `fn`, `screen`, `alias` and `import`: no tests, no app block. Imports go at the top level, anywhere in the file:
+
+```text
+// tests/inbox.slate
+import "../lib/mail.slate"
+
+test "sending" {
+  write_to("ann@example.com")
+  tap inbox.compose
+}
+```
+
+- `global.slate` beside the project's `slate.toml` (the nearest one above the test file) is imported by every `.slate` file in the project before its own imports: the screens, aliases and functions every test uses go there.
+- A name still means one thing: one defined in two files is a problem, pointed at the import that brings the second in. A file imported twice, through two others or by a test file and the global file, is read once and is no problem.
+- Files can't import in a circle (`a.slate → b.slate → a.slate`). A problem in an imported file is told at the `import` line, with the imported file's own line and column: `3:8: lib/mail.slate:5:3: …`.
+- A step of an imported function reports its own file's line: `line 6 of lib/mail.slate` in `--format verbose`, and a `file` beside `line` in `ndjson` and `report.json`. Breakpoints set in an imported file stop there.
+- `slate check` takes a file of definitions with no tests as fine: `✓ lib/mail.slate (no tests: a file others import, 2 functions)`.
+
 A test's lines (and a function's) can sit in blocks:
 
 | Block | Plays its lines |

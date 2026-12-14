@@ -96,6 +96,17 @@
           }
         },
         {
+          "match": "^\\s*(import)\\s+(\"(?:[^\"\\\\]|\\\\.)*\")",
+          "captures": {
+            "1": {
+              "name": "keyword.control.import.slate"
+            },
+            "2": {
+              "name": "string.quoted.double.slate"
+            }
+          }
+        },
+        {
           "match": "^\\s*(screen|alias)\\s+([\\w-]+(?:\\s*,\\s*[\\w-]+)*)\\s*(=)",
           "captures": {
             "1": {

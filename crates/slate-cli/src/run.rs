@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 use slate::steps::{self, Compare, NodeValue, SetValue, Step};
 use slate::test_lang::values::{Eval, Expr, Statement};
-use slate::test_lang::{Flow, Name, NameKind, Over, Param};
+use slate::test_lang::{Flow, Imported, Name, NameKind, Over, Param};
 use slate::wire::Info;
 
 use crate::DriveArgs;
@@ -93,6 +93,9 @@ pub struct Function {
     /// The line `fn` is on.
     pub line: usize,
     pub lines: Vec<Line>,
+    /// The file it's in, when that's one the test's file imports: its lines
+    /// are that file's.
+    pub from: Option<Arc<Imported>>,
 }
 
 /// An item and the line of the file it starts on.
@@ -197,6 +200,11 @@ impl Test {
 /// Fills a steps file's `${…}` in: its path and text in, the text out.
 pub type Expand<'a> = &'a mut dyn FnMut(&Path, &str) -> Result<String, String>;
 
+/// Leaves a file's `${…}` as they are.
+pub fn unexpanded(_: &Path, text: &str) -> Result<String, String> {
+    Ok(text.to_owned())
+}
+
 /// Why a steps file wasn't read.
 enum Unread {
     /// Its variables couldn't be filled in.
@@ -206,8 +214,7 @@ enum Unread {
 
 /// Reads a steps file as a test, or a `.slate` file as its tests.
 pub fn read(path: &Path) -> Result<Vec<Test>, String> {
-    read_with(path, &mut |_, text| Ok(text.to_owned()))
-        .map_err(|(Unread::Expand(problem) | Unread::Parse(problem))| problem)
+    read_with(path, &mut unexpanded).map_err(|(Unread::Expand(problem) | Unread::Parse(problem))| problem)
 }
 
 fn read_with(path: &Path, expand: Expand) -> Result<Vec<Test>, Unread> {
@@ -216,7 +223,7 @@ fn read_with(path: &Path, expand: Expand) -> Result<Vec<Test>, Unread> {
     let file = path.display().to_string();
     let expanded = expand(path, &text).map_err(|problem| Unread::Expand(format!("{file}: {problem}")))?;
     if lang::is_test_file(path) {
-        return lang::tests(path, &expanded).map_err(Unread::Parse);
+        return lang::tests(path, &expanded, expand).map_err(Unread::Parse);
     }
     let lines = parse(&expanded).map_err(|problem| Unread::Parse(format!("{file}:{problem}")))?;
     let name = path.file_stem().map_or_else(|| file.clone(), |stem| stem.to_string_lossy().into_owned());
@@ -236,7 +243,7 @@ fn read_with(path: &Path, expand: Expand) -> Result<Vec<Test>, Unread> {
 /// Reads the steps files, giving every problem in all of them at once.
 #[cfg(test)]
 pub fn read_all(paths: &[PathBuf]) -> Result<Vec<Test>, Exit> {
-    read_all_with(paths, &mut |_, text| Ok(text.to_owned()))
+    read_all_with(paths, &mut unexpanded)
 }
 
 /// Reads the steps files with their variables filled in by `expand`.
@@ -469,6 +476,7 @@ pub fn play<W: Write>(
                 context: Vec::new(),
                 deadlines: Vec::new(),
                 names: Vec::new(),
+                from: None,
                 paused: Duration::ZERO,
             };
             if let Some(walk) = &options.walk {
@@ -517,9 +525,16 @@ impl Test {
                 .any(|line| line.line == at || matches!(&line.item, Item::Block { lines, .. } if has(lines, at)))
         }
         let file = |path: &Path| std::fs::canonicalize(path).ok();
-        file(&self.path) == file(&breakpoint.file)
-            && (has(&self.lines, breakpoint.line)
-                || self.functions.values().any(|function| has(&function.lines, breakpoint.line)))
+        let at = file(&breakpoint.file);
+        let here = file(&self.path) == at;
+        (here && has(&self.lines, breakpoint.line))
+            || self.functions.values().any(|function| {
+                let mine = match &function.from {
+                    Some(from) => file(Path::new(&from.file)) == at,
+                    None => here,
+                };
+                mine && has(&function.lines, breakpoint.line)
+            })
     }
 }
 
@@ -565,15 +580,42 @@ struct Player<'p, 'r, W: Write> {
     /// Where the lines playing are, put before each step: `try 2/3 › `.
     context: Vec<String>,
     /// The timeouts the lines playing are in: when each runs out, its line
-    /// and its milliseconds.
-    deadlines: Vec<(Instant, usize, u64)>,
+    /// (`line 3`, or `line 3 of helpers.slate`) and its milliseconds.
+    deadlines: Vec<(Instant, String, u64)>,
     /// The functions and names of the lines playing, outermost first.
     names: Vec<Name>,
+    /// The file the lines playing are in, when it's one the test's file
+    /// imports: a function's from there.
+    from: Option<Arc<Imported>>,
     /// How long the debugger has held the test.
     paused: Duration,
 }
 
 impl<W: Write> Player<'_, '_, W> {
+    /// The file the lines playing are in, as reports name it.
+    fn file(&self) -> &str {
+        self.from.as_ref().map_or(&self.test.file, |from| &from.file)
+    }
+
+    fn path(&self) -> &Path {
+        self.from.as_ref().map_or(&self.test.path, |from| Path::new(&from.file))
+    }
+
+    /// `line 3`, or `line 3 of helpers.slate` in a file the test's imports.
+    fn place(&self, line: usize) -> String {
+        match &self.from {
+            Some(from) => format!("line {line} of {}", from.file),
+            None => format!("line {line}"),
+        }
+    }
+
+    /// A step of the report for `line` of the file playing.
+    fn step_report(&self, index: usize, step: String, line: &Line, status: Status) -> StepReport {
+        let mut report = StepReport::new(index, step, Some(line.line), status);
+        report.file = self.from.as_ref().map(|from| from.file.clone());
+        report
+    }
+
     /// Plays `lines`, and the `on error` block among them when one fails.
     /// A failure says which of `lines` failed.
     fn lines(&mut self, lines: &[Line]) -> Result<(), (usize, Fail)> {
@@ -639,11 +681,19 @@ impl<W: Write> Player<'_, '_, W> {
                 name: name.clone(),
                 kind: NameKind::Function,
                 line: function.line,
+                file: function.from.as_ref().map(|from| from.file.clone()),
                 selector: None,
             }),
             _ => None,
         };
-        let written = self.test.names.get(&line.line).into_iter().flatten().cloned();
+        let names = self.from.as_ref().map_or(&*self.test.names, |from| &from.names);
+        let written = names.get(&line.line).into_iter().flatten().cloned().map(|mut name| {
+            // A name the file playing imports says so; one it defines needs not.
+            if name.file.is_none() {
+                name.file = self.from.as_ref().map(|from| from.file.clone());
+            }
+            name
+        });
         called.into_iter().chain(written).filter(|name| !self.names.contains(name)).collect()
     }
 
@@ -661,7 +711,7 @@ impl<W: Write> Player<'_, '_, W> {
             return Ok(());
         }
         let stopped = debugger.stopped();
-        let reason = debugger.stops_at(&self.test.path, line.line);
+        let reason = debugger.stops_at(self.path(), line.line);
         if !stopped && reason.is_none() {
             return Ok(());
         }
@@ -673,7 +723,7 @@ impl<W: Write> Player<'_, '_, W> {
                 "event": "paused",
                 "reason": reason,
                 "test": self.test.name,
-                "file": self.test.file,
+                "file": self.file(),
                 "line": line.line,
                 "step": step,
                 "resolved": resolved,
@@ -695,7 +745,7 @@ impl<W: Write> Player<'_, '_, W> {
             }
         }
         let index = self.report.steps.len() + 1;
-        let mut skipped = StepReport::new(index, step, Some(line.line), Status::Skipped);
+        let mut skipped = self.step_report(index, step, line, Status::Skipped);
         skipped.resolved = resolved;
         self.report.steps.push(skipped);
         Err(Fail { problem: Problem::error("stopped by the debugger"), step: None, stopped: true })
@@ -705,7 +755,7 @@ impl<W: Write> Player<'_, '_, W> {
     /// arguments or a for's list that didn't work out.
     fn failed(&mut self, line: &Line, problem: Problem) -> Fail {
         let index = self.report.steps.len() + 1;
-        let mut step = StepReport::new(index, self.described(&line.item), Some(line.line), problem.status());
+        let mut step = self.step_report(index, self.described(&line.item), line, problem.status());
         step.problem = Some(problem.clone());
         step.resolved = self.names.clone();
         self.reporter.step(&self.test.name, &step);
@@ -755,7 +805,13 @@ impl<W: Write> Player<'_, '_, W> {
             }
         }
         let result = match bound {
-            Ok(()) => self.within(format!("{code} › "), &function.lines),
+            Ok(()) => {
+                // Its lines are its own file's.
+                let caller_file = std::mem::replace(&mut self.from, function.from.clone());
+                let result = self.within(format!("{code} › "), &function.lines);
+                self.from = caller_file;
+                result
+            }
             Err(problem) => {
                 self.scope.swap_vars(caller);
                 return Err(self.failed(line, problem));
@@ -788,15 +844,16 @@ impl<W: Write> Player<'_, '_, W> {
                             return Err(fail);
                         }
                         Err(fail) => self.report.warnings.push(format!(
-                            "line {}: try {attempt} of {tries} failed, so it tried again: {}",
-                            line.line, fail.problem.message
+                            "{}: try {attempt} of {tries} failed, so it tried again: {}",
+                            self.place(line.line),
+                            fail.problem.message
                         )),
                     }
                 }
                 Ok(())
             }
             Flow::Timeout(ms) => {
-                self.deadlines.push((Instant::now() + Duration::from_millis(*ms), line.line, *ms));
+                self.deadlines.push((Instant::now() + Duration::from_millis(*ms), self.place(line.line), *ms));
                 let result = self.lines(lines).map_err(|(_, fail)| fail);
                 self.deadlines.pop();
                 result
@@ -814,8 +871,9 @@ impl<W: Write> Player<'_, '_, W> {
                     Err(fail) if fail.stopped || fail.problem.status() == Status::Error => Err(fail),
                     Err(fail) => {
                         self.report.warnings.push(format!(
-                            "line {}: the precondition's check failed, so its setup ran: {}",
-                            line.line, fail.problem.message
+                            "{}: the precondition's check failed, so its setup ran: {}",
+                            self.place(line.line),
+                            fail.problem.message
                         ));
                         self.within("precondition setup › ".into(), setup)?;
                         self.within("precondition check again › ".into(), check)
@@ -850,9 +908,10 @@ impl<W: Write> Player<'_, '_, W> {
     /// The timeout that ran out, of the blocks the lines playing are in.
     fn overdue(&self) -> Option<Problem> {
         let now = Instant::now();
-        self.deadlines.iter().find(|(at, ..)| now >= *at).map(|(_, line, ms)| {
-            Problem::failure(format!("took longer than the {} timeout on line {line}", seconds(*ms)))
-        })
+        self.deadlines
+            .iter()
+            .find(|(at, ..)| now >= *at)
+            .map(|(_, line, ms)| Problem::failure(format!("took longer than the {} timeout on {line}", seconds(*ms))))
     }
 
     /// The milliseconds left of the timeouts the lines playing are in.
@@ -884,7 +943,7 @@ impl<W: Write> Player<'_, '_, W> {
                 }
             }
             (None, Item::Step(step)) => {
-                let step = capped(&sent(step, &self.test.path), left);
+                let step = capped(&sent(step, self.path()), left);
                 remote::play_step(client, info, &step, dir).map_err(|problem| problem.of_step(&step))
             }
             (None, Item::Record { name, encoding }) => {
@@ -926,7 +985,7 @@ impl<W: Write> Player<'_, '_, W> {
             (result, _) => result,
         };
         let out = self.out;
-        let mut step = StepReport::new(index, described, Some(line.line), Status::Passed);
+        let mut step = self.step_report(index, described, line, Status::Passed);
         step.duration_ms = Some(millis(started.elapsed()));
         step.resolved = self.names.clone();
         let failed = match result {
@@ -943,7 +1002,7 @@ impl<W: Write> Player<'_, '_, W> {
         };
         self.reporter.step(&self.test.name, &step);
         if let Some(walk) = &options.walk {
-            walk.see(client, &format!("after {}:{} {}", self.test.file, line.line, step.step));
+            walk.see(client, &format!("after {}:{} {}", self.file(), line.line, step.step));
         }
         self.report.steps.push(step);
         match failed {
@@ -969,7 +1028,7 @@ fn capped(step: &Step, left: Option<u64>) -> Step {
 }
 
 /// A step as it goes to the server: the files a `drop` names are named from
-/// the test file's folder, wherever the app runs from.
+/// the folder of the file it's written in, wherever the app runs from.
 fn sent(step: &Step, test_file: &Path) -> Step {
     let Step::Drop(drop) = step else {
         return step.clone();
@@ -1331,7 +1390,8 @@ impl Write for Output {
 
 /// `slate check`: reads steps files and `.slate` test files (and every
 /// `.json` and `.slate` in a folder) without an app, and says what's wrong
-/// with each.
+/// with each. A `.slate` file of only definitions, for others to import,
+/// is fine without tests.
 pub fn check(paths: &[PathBuf]) -> Result<Code, Exit> {
     let mut files = Vec::new();
     for path in paths {
@@ -1355,6 +1415,11 @@ pub fn check(paths: &[PathBuf]) -> Result<Code, Exit> {
     }
     let mut problems = 0;
     for file in &files {
+        if let Some(functions) = lang::library(file) {
+            let plural = if functions == 1 { "" } else { "s" };
+            println!("✓ {} (no tests: a file others import, {functions} function{plural})", file.display());
+            continue;
+        }
         match read(file) {
             Ok(tests) => {
                 let plural = |count: usize, what: &str| format!("{count} {what}{}", if count == 1 { "" } else { "s" });
@@ -1687,7 +1752,7 @@ mod tests {
             _ => Reply::json(200, json!({})),
         });
         let text = "test \"t\" {\n  let rows = count(\"Lunch?\") + count(\"Invoice\")\n  type \"rows \" + rows into #send\n  expect rows == 3\n}\n";
-        let test = crate::lang::tests(Path::new("t.slate"), text).unwrap().remove(0);
+        let test = crate::lang::tests(Path::new("t.slate"), text, &mut unexpanded).unwrap().remove(0);
         assert!(test.has_values());
         let (report, _out, told) = played(&fake, &test, Shots::Never);
         let steps: Vec<&str> = report.steps.iter().map(|step| step.step.as_str()).collect();
@@ -1795,6 +1860,12 @@ mod tests {
         assert_eq!(check(&[dir.path().join("a.slate")]).unwrap(), Code::Pass);
         std::fs::remove_file(dir.path().join("bad.json")).unwrap();
         assert_eq!(check(&[dir.path().to_owned()]).unwrap(), Code::Pass);
+        // A file of definitions for others to import is fine without tests.
+        std::fs::write(dir.path().join("helpers.slate"), "fn f() {\n  tap #send\n}\n").unwrap();
+        assert_eq!(check(&[dir.path().to_owned()]).unwrap(), Code::Pass);
+        std::fs::write(dir.path().join("helpers.slate"), "fn f() {\n  wiggle\n}\n").unwrap();
+        assert_eq!(check(&[dir.path().join("helpers.slate")]).unwrap(), Code::Parse);
+        std::fs::remove_file(dir.path().join("helpers.slate")).unwrap();
         assert_eq!(check(&[dir.path().join("none")]).unwrap(), Code::Parse);
         assert_eq!(check(&[dir.path().join("empty-dir-that-is-not-there")]).unwrap(), Code::Parse);
         let empty = tempfile::tempdir().unwrap();

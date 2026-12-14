@@ -151,6 +151,7 @@ test('a missing slate says how to set it', async () => {
 test('only lines with a step take a breakpoint', () => {
   assert.equal(hasStep('  tap #a'), true);
   assert.equal(hasStep('  }'), false);
+  assert.equal(hasStep('import "helpers.slate"'), false);
   assert.equal(hasStep('  // tap'), false);
   assert.equal(hasStep('test "a" {'), false);
   assert.equal(hasStep(''), false);
