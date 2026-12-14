@@ -18,3 +18,7 @@ fn greet(who, greeting = "Hi") {
   type greeting + ", " + who into home.field
   expect text(home.field) == greeting + ", " + who
 }
+
+before each {
+  expect test.file matches /hello\.slate$/
+}

@@ -1,5 +1,5 @@
 // Imported by every .slate file beside slate.toml before its own imports:
-// the names each test uses.
+// the names each test uses, and blocks around everything an app plays.
 
 alias counter = #clicker
 alias rowlist = #rows
@@ -9,4 +9,12 @@ screen home, main = window {
     top = #row-1
     bottom = listitem last
   }
+}
+
+before all {
+  wait for counter within 5s
+}
+
+after all {
+  expect counter is visible
 }

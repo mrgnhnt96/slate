@@ -8,6 +8,14 @@ app {
 
 import "lib/helpers.slate"
 
+before each {
+  wait for home.field within 2s
+}
+
+after each {
+  expect test.status == "passed"
+}
+
 test "baselines" @visual {
   reset()
   wait for text(#status) == "Loaded after open" within 3s

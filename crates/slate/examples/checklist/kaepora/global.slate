@@ -1,4 +1,5 @@
-// Imported by every .slate file beside slate.toml: kaepora's main window.
+// Imported by every .slate file beside slate.toml: kaepora's main window,
+// and a wait for its mail before anything plays.
 
 alias win = window
 alias threads = #conversations
@@ -12,4 +13,8 @@ screen mail = window {
   reading = #reading {
     reply = #reply
   }
+}
+
+before all {
+  wait for listitem in threads within 10s
 }

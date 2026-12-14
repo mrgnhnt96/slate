@@ -5,7 +5,8 @@
 # config, instances, parallel runs, seed replay, secrets, baselines,
 # breakpoints, the id doctor, the language server and the VS Code extension).
 # Both suites take their names from a global.slate beside slate.toml, and
-# hello.slate its functions from lib/helpers.slate.
+# hello.slate its functions from lib/helpers.slate; before and after blocks
+# in all three wrap the tests.
 # Each check writes one line to <out>/results.tsv: item, app, pass|fail, what
 # it saw. Exits 1 when any check fails.
 #
@@ -163,6 +164,10 @@ grep -q ' line [0-9]* of lib/helpers.slate$' "$out/logs/hello-full.log" \
   && grep -q ' → field (line [0-9]* of global.slate)' "$out/logs/hello-full.log" \
   && record "imports, global file" hello pass "functions from an imported file, aliases and screens from global.slate, each told at its own file's line" \
   || record "imports, global file" hello fail "no steps or names from lib/helpers.slate and global.slate"
+python3 "$here/hooks_probe.py" "$out/hello-full/report.json" --each lib/helpers.slate hello.slate \
+  --after-each hello.slate --before-all global.slate --after-all global.slate > "$out/logs/hooks-hello.log" 2>&1 \
+  && record "before and after blocks" hello pass "global.slate's before all first and after all last; every test inside lib/helpers.slate's then hello.slate's before each, and hello.slate's after each seeing test.status passed" \
+  || record "before and after blocks" hello fail "$(head -1 "$out/logs/hooks-hello.log")"
 for file in report.html report.json junit.xml; do
   [ -s "$out/hello-full/$file" ] || missing_report=1
 done
@@ -204,6 +209,9 @@ gifs="$(ls "$out/shots/captures/"*.gif 2>/dev/null | wc -l | tr -d ' ')"
 echo "hello: failures"
 drive fails --steps fails.slate
 [ $rc = 1 ] && record "exit 1: a test failed" hello pass "fails.slate exits 1" || record "exit 1: a test failed" hello fail "exit $rc"
+python3 "$here/hooks_probe.py" "$out/fails/report.json" --after-each fails.slate > "$out/logs/hooks-fails.log" 2>&1 \
+  && record "after each on a failed test" hello pass "fails.slate's after each played after each of its failing tests and saw test.status failed" \
+  || record "after each on a failed test" hello fail "$(head -1 "$out/logs/hooks-fails.log")"
 grep -q 'nearest: Button "Clicked 0 times"' "$out/logs/fails.log" \
   && record "wait-for last reason" hello pass "a timed-out wait names the nearest node" || record "wait-for last reason" hello fail "no nearest"
 grep -q '24 nodes are listitem in #rows' "$out/logs/fails.log" \
@@ -372,6 +380,10 @@ if command -v kaepora-mac > /dev/null; then
     && grep -q ' → field (line [0-9]* of global.slate)' "$out/logs/kae-full.log" \
     && record "global file" kaepora pass "aliases and the mail screen from global.slate" \
     || record "global file" kaepora fail "no names from global.slate"
+  python3 "$here/hooks_probe.py" "$out/kae-full/report.json" --each kaepora.slate \
+    --before-all global.slate --after-all kaepora.slate > "$out/logs/hooks-kae.log" 2>&1 \
+    && record "before and after blocks" kaepora pass "global.slate's before all waits for mail; kaepora.slate's before each finds no filter left from the test before, its after all plays last" \
+    || record "before and after blocks" kaepora fail "$(head -1 "$out/logs/hooks-kae.log")"
   ls -d "$out/home/instances/"kaepora-mac-*.data/no-mail > /dev/null 2>&1 \
     && record "seed data dir" kaepora pass "KAEPORA_HOME seeded empty from seed/no-mail" \
     || record "seed data dir" kaepora fail "no seeded no-mail folder"

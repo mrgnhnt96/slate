@@ -3,6 +3,16 @@
 // keys the sample makes up on each run, so those are picked by label.
 // checklist/prove.sh runs it hidden, with slate.toml and global.slate beside it.
 
+// No filter or folded group carries over from the test before.
+before each {
+  expect #filter-all is checked
+  expect count(listitem in threads) == 9
+}
+
+after all {
+  expect #filter-all is checked
+}
+
 fn opened(subject) {
   wait for text(mail.reading) == subject within 3s
   expect mail.reading.reply is enabled
@@ -25,6 +35,8 @@ test "baselines" @visual {
   // The hidden sidebar's list stays in the tree, so wait for the search
   // field to move over into its place.
   wait for #search[x=64] within 2s
+  // and for the sidebar to finish sliding away
+  wait 400ms
   compare "no-sidebar" tolerance 16 allow 3%
   menu "View > Show Sidebar"
   wait for #search[x=296] within 2s
