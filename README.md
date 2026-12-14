@@ -194,6 +194,96 @@ For the steps to behave as they would for a person, GPUI has to treat the hidden
 
 The same subclass says the window can be seen: its `occlusionState` answers visible. A web view stops drawing in a window macOS reports as covered, as one below the desktop is, so without this every shot after the first shows the web view blank.
 
+## Write tests in .slate files
+
+A `.slate` file says the same steps in fewer words, several tests to a file. `slate drive --steps` and `slate check` take it wherever they take a steps file:
+
+```text
+// Comments run to the end of the line.
+app {
+  run "target/release/examples/hello" "--sample"
+  size 800x500
+}
+
+test "typing and clicking" @smoke @nodes {
+  wait for label "Built in render" within 3s
+  type "Typed by node" into #message
+  tap #clicker
+  expect text(#clicker) == "Clicked 1 times"
+  expect count([id^="row-"] in #rows) >= 20
+  shot "after"
+}
+```
+
+Each `test "name" { … }` block is a test, with its steps one to a line between its braces. Names are unique in a file. `@tags` after the name pick which tests run: `--tag smoke` runs only those tagged `@smoke` (give it again for several, any of them), and `--skip-tag slow` leaves out those tagged `@slow`. A node in a line is a [selector](#selectors) written straight in: `#send`, `button "Send"`, `row in #inbox :has(#unread-dot) first`. A duration says its unit: `300ms`, `3s`, `1.5s`.
+
+| Line | Step |
+| --- | --- |
+| `click #send`, `click #volume at 30%`, `click #card at 10%, 90%`, `click at 120, 40` | `click` on a [place](#places): a node, how far along it or a point in it, or a point in the window |
+| `double click #pad`, `triple click`, `right click`, `middle click`, `… with cmd-shift` | `click` with a `count`, `button` and `modifiers` |
+| `hover #pad`, `unhover #pad`, `move to 10, 20` | `hover`, `unhover`, `move` |
+| `long press #pad`, `long press #pad for 1s` | `long_press` |
+| `tap #clicker` | `press`: the node's own press action |
+| `focus #message`, `clear #message` | `focus`, `clear` |
+| `type "hi"`, `type "hi" into #message` | `type`; with `into`, a `focus` first |
+| `press cmd-k`, `press j j enter` | `key` |
+| `set #volume to 40`, `set #message to "text"` | `set_value` |
+| `choose menuitem "Pear" from #fruit within 2s` | `choose`; without `from`, in a popup already open |
+| `scroll #rows down 2`, `up 2`, `by 0, 120`, `to top` (`bottom`, `left`, `right`) | `scroll` by wheel ticks, points or to an edge |
+| `scroll until #row-20 within 5s`, `scroll #rows until #row-20` | `scroll` with `until` |
+| `drag #chip to #bin`, `drag #chip by 40, 0 over 200ms with alt` | `drag` |
+| `drop "a.md", "b.txt" on #files` | `drop` |
+| `menu "View > Hide Sidebar"`, `menus "bar"`, `resize 1024x700` | `menu`, `menus`, `resize` |
+| `wait 300ms` | `wait` |
+| `wait for <check>`, `wait for <check> within 3s` | `until` |
+| `expect <check>` | `expect` |
+| `shot "name"`, `tree "name"` | `shot`, `tree` |
+| `compare "home" of #card tolerance 8 allow 0.5% mask #clock mask #date` | `compare` ([screenshot baselines](#screenshot-baselines)) |
+| `record "typing" as gif` (or `mp4`), `stop record "typing"` | `record`, `stop_record` ([run reports](#run-reports)) |
+
+A check is a node and what holds of it ([checks](#checks)):
+
+| Check | Holds when |
+| --- | --- |
+| `#send` | A node matches. |
+| `#send is enabled`, `is not focused`, `is visible`, `is hidden`, `is empty` | Its state: `visible`, `hidden`, `enabled`, `disabled`, `focused`, `checked`, `selected`, `empty`, each also after `is not`. |
+| `text(#message) == "Hi"`, `!= "Hi"` | Its text is, or isn't, exactly that. |
+| `text(#message) contains "by"`, `starts with "Hi"`, `matches /^Hi \w+$/i`, `is empty` | A text test, each also after `not`. A regex is between slashes, `\/` for a slash, with flags `i`, `m`, `s` and `x` after it. |
+| `count(row in #inbox) == 3`, `>= 3`, `<= 3`, `> 2`, `< 4`, `between 1 and 3` | How many nodes match. |
+| `number(#volume) == 40`, `> 30`, `< 50`, `between 30 and 50` | Its text is that number. |
+
+A word followed by `(` is one of these; `text "Hello"` without one is a selector, a text node labelled "Hello".
+
+The `app` block, one to a file, says the app the file's tests drive, as a [project file's](#a-project-file-app-instances-and-parallel-runs) `[app]` does, and wins over it; flags win over both. A path in it is read from the `.slate` file's folder:
+
+```text
+app {
+  run "bin/my-app" "--data" "${data}"   // the program, then its arguments
+  size 1280x820
+  port 7600
+  shown false
+  reuse true
+  env MODE "test"
+}
+```
+
+Every problem in a file is found before anything runs, and a file with one stops the whole run (exit 2), naming its line and column and pointing at it:
+
+```text
+✗ tests/inbox.slate:4:3: `wigle` isn't a step: a line is click, double/triple/right/middle click, hover, …
+    wigle #row-3
+    ^
+tests/inbox.slate:5:31: expected how many nodes, not `>`
+    expect count(row in #rows) >> 3
+                                ^
+```
+
+[`hello.nodes.slate`](crates/slate/examples/hello.nodes.slate) is the hello example's node drive as a test file, with [`hello.actions.slate`](crates/slate/examples/hello.actions.slate) and [`hello.checks.slate`](crates/slate/examples/hello.checks.slate) beside it:
+
+```sh
+slate drive --steps crates/slate/examples/hello.nodes.slate --size 800x500 -- target/release/examples/hello
+```
+
 ## Drive an app through its own server
 
 An app with a built-in Slate server (a Flutter app with `slate_flutter`, on a phone or the Mac) is driven without launching it under `slate drive`. [`docs/protocol.md`](docs/protocol.md) is what the server speaks. `slate connect` starts the app with a fresh token, reaches its port and saves the connection under a name (`app` unless you pass `--as`):
@@ -300,7 +390,7 @@ A steps file can record part of a test itself, with two steps slate plays rather
 
 `{"record": "typing"}` starts a recording saved as `<name>.gif` or `.mp4` next to the test's shots (`{"record": {"name": "typing", "format": "gif"}}` picks the kind), and `{"stop_record": "typing"}` stops it. One left running stops at the end of the test. Recordings are made from the shots the app's server draws, about ten a second, so they show what the app drew, not the device's screen. GIFs are scaled to points and at most 800 wide.
 
-`slate check` reads steps files without an app, every `.json` in a folder given, and says what's wrong with each and on which line. It also notes a selector in a step that waits on the server (`until`, a choose's `option`), which a server can't take. It exits 2 when a file doesn't read:
+`slate check` reads steps files and `.slate` files without an app, every `.json` and `.slate` in a folder given, and says what's wrong with each and on which line. It also notes a selector in a step that waits on the server (`until`, a choose's `option`), which a server can't take. It exits 2 when a file doesn't read:
 
 ```sh
 slate check tests/
@@ -345,7 +435,7 @@ secret = true                  # never printed: shown as [secret password]
 env = "TEST_PASSWORD"          # fills it when nothing else does (SLATE_VAR_PASSWORD when left out)
 ```
 
-Each setting comes from the first of: the command's flag, the project file (`--config`, or the nearest `slate.toml` in the current folder or above), a `slate.toml` in a test file's own folder, and, for variables only, the environment, which fills gaps and never overrides. `slate config [tests…]` prints every setting and where it came from, secrets as `[secret]`.
+Each setting comes from the first of: the command's flag, a `.slate` file's [`app` block](#write-tests-in-slate-files), the project file (`--config`, or the nearest `slate.toml` in the current folder or above), a `slate.toml` in a test file's own folder, and, for variables only, the environment, which fills gaps and never overrides. `slate config [tests…]` prints every setting and where it came from, secrets as `[secret]`.
 
 Steps files and the app's arguments and environment take `${name}`: a variable, given with `--var name=value`, a default or its environment variable (`$$` is a `$`). The app's own also take `${data}` (the instance's data folder, also in `$SLATE_DATA`), `${port}` and `${slot}`. A secret's value is swapped for `[secret <name>]` in everything slate prints and saves in the reports, wherever it shows up.
 

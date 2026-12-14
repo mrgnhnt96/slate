@@ -1,0 +1,40 @@
+// hello.actions.json as a test: every pointer and node action.
+
+test "actions" @actions {
+  wait for #pad within 3s
+  tree "start"
+
+  hover #pad
+  wait for "Pad: hovered"
+  double click #pad
+  wait for "Pad: double clicked"
+  right click #pad
+  wait for "Pad: right clicked"
+  long press #pad
+  wait for "Pad: held"
+  unhover #pad
+  wait for "Pad: left"
+
+  click #volume at 30%
+  wait for #volume[value=30]
+  set #volume to 80
+
+  type "to be cleared" into #message
+  clear #message
+  set #message to "Set by node"
+
+  choose menuitem "Pear" from #fruit
+  wait for "Fruit: Pear"
+
+  drag #chip to #bin-b over 200ms
+  wait for "Bin B: chip"
+  drop "files/notes.md", "files/todo.txt" on #files
+  wait for "Dropped: notes.md, todo.txt"
+
+  scroll until #row-20
+  scroll #rows to top
+  scroll #rows down 2
+
+  tree "after"
+  shot "after-actions"
+}

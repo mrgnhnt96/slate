@@ -1,11 +1,12 @@
 //! `slate.toml`: a project's app, timeouts, seed data, run options and
 //! variables, so a run needs no long command line.
 //!
-//! A setting comes from the first of: the command's flag, the project file
-//! (the nearest `slate.toml` above the current folder, or `--config`), the
-//! per-folder file (a `slate.toml` in a test file's own folder), and, for
-//! variables only, an environment variable, which fills gaps and never
-//! overrides. A path in a file is read from that file's folder.
+//! A setting comes from the first of: the command's flag, a `.slate` test
+//! file's `app` block (`lang.rs`), the project file (the nearest
+//! `slate.toml` above the current folder, or `--config`), the per-folder
+//! file (a `slate.toml` in a test file's own folder), and, for variables
+//! only, an environment variable, which fills gaps and never overrides. A
+//! path in a file is read from that file's folder.
 //!
 //! ```toml
 //! [app]
@@ -309,6 +310,8 @@ pub struct Settings {
 
 /// The files and environment a run reads settings from.
 pub struct Sources<'a> {
+    /// A `.slate` test file's app block.
+    pub test: Option<&'a Layer>,
     pub project: Option<&'a Layer>,
     pub folder: Option<&'a Layer>,
     /// Looks an environment variable up.
@@ -317,7 +320,7 @@ pub struct Sources<'a> {
 
 impl Sources<'_> {
     fn layers(&self) -> impl Iterator<Item = &Layer> {
-        self.project.into_iter().chain(self.folder)
+        self.test.into_iter().chain(self.project).chain(self.folder)
     }
 
     /// The flag, else the first file that sets it, else `default`.
@@ -380,7 +383,8 @@ impl Sources<'_> {
             copy: self.pick_in(|file| file.seed.copy).map(|(copy, _)| copy).unwrap_or_default(),
         });
         let mut env = BTreeMap::new();
-        // The project file's entries win over the per-folder file's.
+        // The app block's entries win over the project file's, and those
+        // over the per-folder file's.
         for layer in self.layers().collect::<Vec<_>>().into_iter().rev() {
             env.extend(layer.file.app.env.clone().unwrap_or_default());
         }
@@ -556,15 +560,32 @@ impl Vars {
     }
 }
 
-/// The files a run reads: `--config` or the nearest `slate.toml`, and the
-/// per-folder file beside `test`.
-pub fn layers(explicit: Option<&Path>, test: Option<&Path>) -> Result<(Option<Layer>, Option<Layer>), String> {
-    let project = match explicit {
-        Some(path) => Some(path.to_owned()),
-        None => find_project(&std::env::current_dir().map_err(|error| format!("the current folder: {error}"))?),
-    };
-    let folder = test.and_then(|test| folder_file(test, project.as_deref()));
-    Ok((project.as_deref().map(Layer::read).transpose()?, folder.as_deref().map(Layer::read).transpose()?))
+/// The files a run reads: the app block of `test` when it's a `.slate`
+/// file, `--config` or the nearest `slate.toml`, and the per-folder file
+/// beside `test`.
+pub struct Layers {
+    pub test: Option<Layer>,
+    pub project: Option<Layer>,
+    pub folder: Option<Layer>,
+}
+
+impl Layers {
+    pub fn read(explicit: Option<&Path>, test: Option<&Path>) -> Result<Self, String> {
+        let project = match explicit {
+            Some(path) => Some(path.to_owned()),
+            None => find_project(&std::env::current_dir().map_err(|error| format!("the current folder: {error}"))?),
+        };
+        let folder = test.and_then(|test| folder_file(test, project.as_deref()));
+        Ok(Self {
+            test: test.and_then(crate::lang::app_layer),
+            project: project.as_deref().map(Layer::read).transpose()?,
+            folder: folder.as_deref().map(Layer::read).transpose()?,
+        })
+    }
+
+    pub fn sources<'a>(&'a self, env: &'a dyn Fn(&str) -> Option<String>) -> Sources<'a> {
+        Sources { test: self.test.as_ref(), project: self.project.as_ref(), folder: self.folder.as_ref(), env }
+    }
 }
 
 /// Resolves the settings for a run of `tests` (all of them must agree on
@@ -575,14 +596,13 @@ pub fn settings(explicit: Option<&Path>, tests: &[PathBuf], flags: &Flags) -> Re
     let tests: Vec<Option<&Path>> =
         if tests.is_empty() { vec![None] } else { tests.iter().map(|test| Some(test.as_path())).collect() };
     for test in tests {
-        let (project, folder) = layers(explicit, test)?;
-        let settings = Sources { project: project.as_ref(), folder: folder.as_ref(), env: &env }.resolve(flags)?;
+        let settings = Layers::read(explicit, test)?.sources(&env).resolve(flags)?;
         match &first {
             None => first = Some((settings, test.map(Path::to_owned))),
             Some((settings_first, test_first)) => {
                 if settings_first.app.as_ref().map(|set| &set.value) != settings.app.as_ref().map(|set| &set.value) {
                     return Err(format!(
-                        "{} and {} launch different apps (their folders' slate.toml differ); run them apart",
+                        "{} and {} launch different apps (their app blocks or their folders' slate.toml differ); run them apart",
                         test_first.as_deref().unwrap_or(Path::new("?")).display(),
                         test.unwrap_or(Path::new("?")).display()
                     ));
@@ -596,8 +616,7 @@ pub fn settings(explicit: Option<&Path>, tests: &[PathBuf], flags: &Flags) -> Re
 /// Variables for one test file: its own folder's file may declare more.
 pub fn vars_for(explicit: Option<&Path>, test: &Path, flags: &Flags) -> Result<Vars, String> {
     let env = |name: &str| std::env::var(name).ok();
-    let (project, folder) = layers(explicit, Some(test))?;
-    Sources { project: project.as_ref(), folder: folder.as_ref(), env: &env }.vars(&flags.vars)
+    Layers::read(explicit, Some(test))?.sources(&env).vars(&flags.vars)
 }
 
 /// `name=value`, for `--var`.
@@ -676,7 +695,7 @@ mod tests {
     }
 
     fn resolve(project: Option<&Layer>, folder: Option<&Layer>, flags: &Flags) -> Settings {
-        Sources { project, folder, env: &no_env }.resolve(flags).unwrap()
+        Sources { test: None, project, folder, env: &no_env }.resolve(flags).unwrap()
     }
 
     const PROJECT: &str = r#"
@@ -766,6 +785,34 @@ mod tests {
     }
 
     #[test]
+    fn a_slate_file_s_app_block_wins_over_both_files_and_flags_over_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.slate");
+        let text = "app {\n  run \"bin/app\" \"--sample\"\n  size 800x500\n  env MODE \"block\"\n}\ntest \"t\" {\n}\n";
+        std::fs::write(&path, text).unwrap();
+        let test = crate::lang::app_layer(&path).unwrap();
+        let project = layer("/p/slate.toml", PROJECT);
+        let sources = Sources { test: Some(&test), project: Some(&project), folder: None, env: &no_env };
+        let settings = sources.resolve(&Flags::default()).unwrap();
+        let app = settings.app.unwrap();
+        assert_eq!(app.from, Source::File(path.clone()));
+        assert_eq!(app.value.program, absolute(&dir.path().join("bin/app")).display().to_string());
+        assert_eq!(app.value.args, ["--sample"]);
+        assert_eq!(app.value.size, Some(Size { width: 800., height: 500. }));
+        assert_eq!(app.value.env["MODE"], "block");
+        assert_eq!(settings.launch.value, 9000, "what the block leaves comes from slate.toml");
+        let flags = Flags { app: vec!["other".into()], ..Flags::default() };
+        assert_eq!(sources.resolve(&flags).unwrap().app.unwrap().value.program, "other");
+        // A block without run leaves the app, and its arguments, to slate.toml.
+        std::fs::write(&path, "app {\n  size 10x10\n}\ntest \"t\" {\n}\n").unwrap();
+        let test = crate::lang::app_layer(&path).unwrap();
+        let sources = Sources { test: Some(&test), project: Some(&project), folder: None, env: &no_env };
+        let app = sources.resolve(&Flags::default()).unwrap().app.unwrap().value;
+        assert_eq!((app.program.as_str(), app.args[0].as_str()), ("/p/target/debug/hello", "--data"));
+        assert_eq!(app.size, Some(Size { width: 10., height: 10. }));
+    }
+
+    #[test]
     fn the_folder_file_fills_only_what_the_project_file_leaves() {
         let project = layer("/p/slate.toml", PROJECT);
         let folder = layer(
@@ -807,13 +854,13 @@ mod tests {
             "SLATE_VAR_USER" => Some("env-user".to_owned()),
             _ => None,
         };
-        let sources = Sources { project: Some(&project), folder: Some(&folder), env: &env };
+        let sources = Sources { test: None, project: Some(&project), folder: Some(&folder), env: &env };
         let vars = sources.resolve(&Flags::default()).unwrap().vars;
         assert_eq!(vars.0["user"].value.as_ref().unwrap().value, "ada", "the project default beats the env");
         assert_eq!(vars.0["password"].value.as_ref().unwrap().value, "folder-pw", "env only fills gaps");
         assert_eq!(vars.0["host"].value.as_ref().unwrap().value, "h");
         assert_eq!(vars.0["user"].description.as_deref(), Some("Who signs in"));
-        let alone = Sources { project: Some(&project), folder: None, env: &env };
+        let alone = Sources { test: None, project: Some(&project), folder: None, env: &env };
         let vars = alone.resolve(&Flags::default()).unwrap().vars;
         assert_eq!(vars.0["password"].value.as_ref().unwrap().from, Source::Env("TEST_PASSWORD".into()));
         let flags = Flags { vars: vec![("user".into(), "cy".into())], ..Flags::default() };
@@ -826,7 +873,10 @@ mod tests {
     fn vars() -> Vars {
         let project = layer("/p/slate.toml", PROJECT);
         let env = |name: &str| (name == "TEST_PASSWORD").then(|| "hunter2\"x".to_owned());
-        Sources { project: Some(&project), folder: None, env: &env }.resolve(&Flags::default()).unwrap().vars
+        Sources { test: None, project: Some(&project), folder: None, env: &env }
+            .resolve(&Flags::default())
+            .unwrap()
+            .vars
     }
 
     #[test]
@@ -853,7 +903,9 @@ mod tests {
         assert_eq!(vars.redact("typed hunter2\"x as ada"), "typed [secret password] as ada");
         let project = layer("/p/slate.toml", PROJECT);
         let env = |name: &str| (name == "TEST_PASSWORD").then(|| "hunter2".to_owned());
-        let settings = Sources { project: Some(&project), folder: None, env: &env }.resolve(&Flags::default()).unwrap();
+        let settings = Sources { test: None, project: Some(&project), folder: None, env: &env }
+            .resolve(&Flags::default())
+            .unwrap();
         let text = describe(&settings);
         assert!(!text.contains("hunter2"), "{text}");
         assert!(text.contains("var password = [secret]  ($TEST_PASSWORD)"), "{text}");

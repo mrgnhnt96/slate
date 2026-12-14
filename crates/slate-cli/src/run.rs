@@ -1,5 +1,6 @@
-//! `slate drive` and `slate check`: steps files read as tests, each step
-//! with the line it's on, played and told as a run (`report.rs`).
+//! `slate drive` and `slate check`: steps files and `.slate` test files
+//! (`lang.rs`) read as tests, each step with the line it's on, played and
+//! told as a run (`report.rs`).
 //!
 //! A steps file holds the app's steps (`slate::steps::Step`) and the
 //! runner's own: `{"record": "name"}` starts a recording and
@@ -20,6 +21,7 @@ use crate::DriveArgs;
 use crate::client::Client;
 use crate::config::{self, Set, Vars};
 use crate::drive::Launch;
+use crate::lang;
 use crate::launch::{self, Instances, Want};
 use crate::record::{self, Encoding, Recorder, Video};
 use crate::remote;
@@ -67,16 +69,20 @@ pub struct Line {
     pub line: usize,
 }
 
-/// A steps file read as one test.
+/// A steps file, or a `.slate` file's test block, read as a test.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Test {
-    /// The file's name without `.json`, made unique in the run.
+    /// The steps file's name without `.json`, or the test block's, made
+    /// unique in the run.
     pub name: String,
+    /// A test block's tags, for `--tag` and `--skip-tag`.
+    pub tags: Vec<String>,
     /// The file as given.
     pub file: String,
     pub path: PathBuf,
     pub lines: Vec<Line>,
-    /// The file's text with its `${…}` filled in, when it has any.
+    /// The steps file's text with its `${…}` filled in, when it has any; a
+    /// test block's steps as JSON, always.
     pub expanded: Option<String>,
 }
 
@@ -124,21 +130,24 @@ enum Unread {
     Parse(String),
 }
 
-/// Reads a steps file as a test.
-pub fn read(path: &Path) -> Result<Test, String> {
+/// Reads a steps file as a test, or a `.slate` file as its tests.
+pub fn read(path: &Path) -> Result<Vec<Test>, String> {
     read_with(path, &mut |_, text| Ok(text.to_owned()))
         .map_err(|(Unread::Expand(problem) | Unread::Parse(problem))| problem)
 }
 
-fn read_with(path: &Path, expand: Expand) -> Result<Test, Unread> {
+fn read_with(path: &Path, expand: Expand) -> Result<Vec<Test>, Unread> {
     let text =
         std::fs::read_to_string(path).map_err(|error| Unread::Parse(format!("reading {}: {error}", path.display())))?;
     let file = path.display().to_string();
     let expanded = expand(path, &text).map_err(|problem| Unread::Expand(format!("{file}: {problem}")))?;
+    if lang::is_test_file(path) {
+        return lang::tests(path, &expanded).map_err(Unread::Parse);
+    }
     let lines = parse(&expanded).map_err(|problem| Unread::Parse(format!("{file}:{problem}")))?;
     let name = path.file_stem().map_or_else(|| file.clone(), |stem| stem.to_string_lossy().into_owned());
     let expanded = (expanded != text).then_some(expanded);
-    Ok(Test { name, file, path: path.to_owned(), lines, expanded })
+    Ok(vec![Test { name, tags: Vec::new(), file, path: path.to_owned(), lines, expanded }])
 }
 
 /// Reads the steps files, giving every problem in all of them at once.
@@ -153,7 +162,7 @@ pub fn read_all_with(paths: &[PathBuf], expand: Expand) -> Result<Vec<Test>, Exi
     let (mut unset, mut problems) = (Vec::new(), Vec::new());
     for path in paths {
         match read_with(path, expand) {
-            Ok(test) => tests.push(test),
+            Ok(read) => tests.extend(read),
             Err(Unread::Expand(problem)) => unset.push(problem),
             Err(Unread::Parse(problem)) => problems.push(problem),
         }
@@ -164,7 +173,7 @@ pub fn read_all_with(paths: &[PathBuf], expand: Expand) -> Result<Vec<Test>, Exi
     if !unset.is_empty() {
         return Err(Exit::config(unset.join("\n")));
     }
-    // Two files with one name, from two folders, get a folder each.
+    // Two tests with one name, from two folders or files, get a folder each.
     for index in 0..tests.len() {
         let mut name = tests[index].name.clone();
         let mut count = 1;
@@ -508,9 +517,30 @@ fn choice<T: clap::ValueEnum>(set: &Set<String>, key: &str) -> Result<T, Exit> {
         .map_err(|_| Exit::config(format!("{key} = {:?} ({}) isn't one of its choices", set.value, set.from)))
 }
 
-/// `slate drive`: plays each steps file as a test, through a connection's
-/// server, instances of slate.toml's app or an app it launches for each
-/// test, tells the run and writes the run folder. With `--parallel N` the
+/// The tests `--tag` and `--skip-tag` leave: with tags, those with any of
+/// them; never those with a skipped tag.
+fn tagged(tests: Vec<Test>, tags: &[String], skip: &[String]) -> Result<Vec<Test>, Exit> {
+    let all = tests.len();
+    let has = |test: &Test, tags: &[String]| test.tags.iter().any(|tag| tags.contains(tag));
+    let left: Vec<Test> =
+        tests.into_iter().filter(|test| (tags.is_empty() || has(test, tags)) && !has(test, skip)).collect();
+    if left.is_empty() && all > 0 {
+        let mut said = Vec::new();
+        if !tags.is_empty() {
+            said.push(format!("tagged {}", tags.iter().map(|tag| format!("@{tag}")).collect::<Vec<_>>().join(" or ")));
+        }
+        if !skip.is_empty() {
+            said.push(format!("without {}", skip.iter().map(|tag| format!("@{tag}")).collect::<Vec<_>>().join(" or ")));
+        }
+        return Err(Exit::config(format!("none of the {all} tests is {}", said.join(" and "))));
+    }
+    Ok(left)
+}
+
+/// `slate drive`: plays each steps file, and each test of a `.slate` file,
+/// as a test, through a connection's server, instances of slate.toml's app
+/// or an app it launches for each test, tells the run and writes the run
+/// folder. With `--parallel N` the
 /// tests are shared out from one queue to N instances (or apps launched at
 /// once) and told as one run.
 pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
@@ -518,8 +548,8 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
     let explicit = args.project.config.as_deref();
     // A connection's app is its own: the folders' files can't disagree on it.
     let folders: &[PathBuf] = if args.to.is_some() { &[] } else { &args.steps };
-    let settings = config::settings(explicit, folders, &flags).map_err(Exit::config)?;
     let mut secrets: Vec<Vars> = Vec::new();
+    // Read first: a file that doesn't read stops the run before anything else.
     let tests = read_all_with(&args.steps, &mut |path, text| {
         let vars = config::vars_for(explicit, path, &flags)?;
         let expanded = vars.expand_json(text, &[])?;
@@ -528,6 +558,8 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
         }
         Ok(expanded)
     })?;
+    let tests = tagged(tests, &args.tag, &args.skip_tag)?;
+    let settings = config::settings(explicit, folders, &flags).map_err(Exit::config)?;
     let shots: Shots = choice(&settings.shots, "shots")?;
     let video: Video = choice(&settings.video, "video")?;
     let record = settings.record.value;
@@ -675,8 +707,9 @@ impl Write for Output {
     }
 }
 
-/// `slate check`: reads steps files (and every `.json` in a folder) without
-/// an app, and says what's wrong with each.
+/// `slate check`: reads steps files and `.slate` test files (and every
+/// `.json` and `.slate` in a folder) without an app, and says what's wrong
+/// with each.
 pub fn check(paths: &[PathBuf]) -> Result<Code, Exit> {
     let mut files = Vec::new();
     for path in paths {
@@ -685,7 +718,9 @@ pub fn check(paths: &[PathBuf]) -> Result<Code, Exit> {
                 std::fs::read_dir(path).map_err(|error| Exit::parse(format!("{}: {error}", path.display())))?;
             let mut found: Vec<PathBuf> = entries
                 .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+                .filter(|path| {
+                    path.extension().is_some_and(|extension| extension == "json") || lang::is_test_file(path)
+                })
                 .collect();
             found.sort();
             files.extend(found);
@@ -698,16 +733,16 @@ pub fn check(paths: &[PathBuf]) -> Result<Code, Exit> {
     }
     let mut problems = 0;
     for file in &files {
-        if file.extension().is_some_and(|extension| extension == "slate") {
-            println!("✗ {}: slate doesn't read .slate test files yet; give a steps file (.json)", file.display());
-            problems += 1;
-            continue;
-        }
         match read(file) {
-            Ok(test) => {
-                let steps = test.lines.len();
-                println!("✓ {} ({steps} step{})", file.display(), if steps == 1 { "" } else { "s" });
-                if let Err(problem) = server_ready(&test) {
+            Ok(tests) => {
+                let plural = |count: usize, what: &str| format!("{count} {what}{}", if count == 1 { "" } else { "s" });
+                let steps = plural(tests.iter().map(|test| test.lines.len()).sum(), "step");
+                if lang::is_test_file(file) {
+                    println!("✓ {} ({}, {steps})", file.display(), plural(tests.len(), "test"));
+                } else {
+                    println!("✓ {} ({steps})", file.display());
+                }
+                for problem in tests.iter().filter_map(|test| server_ready(test).err()) {
                     println!(
                         "  note: {problem} (an app slate launches plays it itself, with no step times; not with --to)"
                     );
@@ -756,6 +791,7 @@ mod tests {
     fn test(text: &str) -> Test {
         Test {
             name: "t".into(),
+            tags: Vec::new(),
             file: "t.json".into(),
             path: "t.json".into(),
             lines: parse(text).unwrap(),
@@ -1080,8 +1116,12 @@ mod tests {
         assert_eq!(check(&[dir.path().to_owned()]).unwrap(), Code::Pass);
         std::fs::write(dir.path().join("bad.json"), r#"[{"press": "send"}, {"tap": 1}]"#).unwrap();
         assert_eq!(check(&[dir.path().to_owned()]).unwrap(), Code::Parse);
-        std::fs::write(dir.path().join("a.slate"), "").unwrap();
+        std::fs::write(dir.path().join("a.slate"), "test \"a\" {\n  wiggle\n}\n").unwrap();
         assert_eq!(check(&[dir.path().join("a.slate")]).unwrap(), Code::Parse);
+        std::fs::write(dir.path().join("a.slate"), "test \"a\" {\n  tap #send\n}\n").unwrap();
+        assert_eq!(check(&[dir.path().join("a.slate")]).unwrap(), Code::Pass);
+        std::fs::remove_file(dir.path().join("bad.json")).unwrap();
+        assert_eq!(check(&[dir.path().to_owned()]).unwrap(), Code::Pass);
         assert_eq!(check(&[dir.path().join("none")]).unwrap(), Code::Parse);
         assert_eq!(check(&[dir.path().join("empty-dir-that-is-not-there")]).unwrap(), Code::Parse);
         let empty = tempfile::tempdir().unwrap();
@@ -1089,10 +1129,53 @@ mod tests {
     }
 
     #[test]
+    fn slate_files_are_read_as_a_test_each_block_and_a_bad_one_stops_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let tests = "test \"login\" @smoke {\n  tap #a\n}\ntest \"inbox\" {\n  tap #b\n}\n";
+        std::fs::write(dir.path().join("a.slate"), tests).unwrap();
+        std::fs::write(dir.path().join("login.json"), "[]").unwrap();
+        let read = read_all(&[dir.path().join("a.slate"), dir.path().join("login.json")]).unwrap();
+        let names: Vec<&str> = read.iter().map(|test| test.name.as_str()).collect();
+        assert_eq!(names, ["login", "inbox", "login-2"]);
+        std::fs::write(dir.path().join("b.slate"), "test \"x\" {\n  tap\n}\n").unwrap();
+        let problem = read_all(&[dir.path().join("a.slate"), dir.path().join("b.slate")]).unwrap_err();
+        assert_eq!(problem.code, Code::Parse);
+        assert!(problem.message.contains("b.slate:2:6: expected a selector"), "{}", problem.message);
+    }
+
+    #[test]
+    fn tags_pick_the_tests_that_run() {
+        let test = |name: &str, tags: &[&str]| Test {
+            name: name.into(),
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            ..test("[]")
+        };
+        let tests = vec![test("a", &["smoke"]), test("b", &["slow", "smoke"]), test("c", &[])];
+        let names = |tags: &[&str], skip: &[&str]| {
+            let owned = |tags: &[&str]| tags.iter().map(|tag| (*tag).to_owned()).collect::<Vec<_>>();
+            tagged(tests.clone(), &owned(tags), &owned(skip))
+                .map(|tests| tests.into_iter().map(|test| test.name).collect::<Vec<_>>())
+        };
+        assert_eq!(names(&[], &[]).unwrap(), ["a", "b", "c"]);
+        assert_eq!(names(&["smoke"], &[]).unwrap(), ["a", "b"]);
+        assert_eq!(names(&["smoke"], &["slow"]).unwrap(), ["a"]);
+        assert_eq!(names(&[], &["smoke"]).unwrap(), ["c"]);
+        let none = names(&["nightly"], &[]).unwrap_err();
+        assert_eq!((none.code, none.message.as_str()), (Code::Config, "none of the 3 tests is tagged @nightly"));
+    }
+
+    #[test]
     fn check_finds_selectors_an_app_server_cannot_take() {
         let lines =
             parse(r#"[{"scroll": {"node": "inbox", "until": {"select": "listitem last"}, "dy": 40}}]"#).unwrap();
-        let test = Test { name: "s".into(), file: "s.json".into(), path: "s.json".into(), lines, expanded: None };
+        let test = Test {
+            name: "s".into(),
+            tags: Vec::new(),
+            file: "s.json".into(),
+            path: "s.json".into(),
+            lines,
+            expanded: None,
+        };
         assert!(server_ready(&test).unwrap_err().starts_with("s.json:1: step 1: a selector in until"));
     }
 }

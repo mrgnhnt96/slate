@@ -54,6 +54,7 @@ pub mod menus;
 pub mod protocol;
 pub mod select;
 pub mod steps;
+pub mod test_lang;
 pub mod tree;
 pub mod wire;
 

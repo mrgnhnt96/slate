@@ -319,7 +319,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.json");
         std::fs::write(&path, r#"[{"type": "a"}]"#).unwrap();
-        let test = crate::run::read(&path).unwrap();
+        let test = crate::run::read(&path).unwrap().remove(0);
         let options = Options {
             shots: Shots::Every,
             record: true,
@@ -374,7 +374,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.json");
         std::fs::write(&path, "[{\"shot\": \"a\"},\n {\"press\": \"gone\"},\n {\"type\": \"b\"}]").unwrap();
-        let test = crate::run::read(&path).unwrap();
+        let test = crate::run::read(&path).unwrap().remove(0);
         let mut report = test.report();
         let drive = Drive {
             played: 1,
@@ -403,7 +403,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.json");
         std::fs::write(&path, r#"[{"type": "a"}]"#).unwrap();
-        let test = crate::run::read(&path).unwrap();
+        let test = crate::run::read(&path).unwrap().remove(0);
         let options = Options {
             shots: Shots::Failure,
             record: false,

@@ -9,6 +9,7 @@ mod connect;
 mod drive;
 #[cfg(test)]
 mod fake;
+mod lang;
 mod launch;
 mod record;
 mod remote;
@@ -48,18 +49,22 @@ enum Command {
     Shoot(ShootArgs),
     /// Launch the app hidden, play a steps file in it (keys, typing, clicks,
     /// scrolls, resizes, shots), save each shot as <out>/<name>.png in points
-    /// and quit the app. Each steps file is a test; the run is told on stdout
-    /// and in <out>/report.html, report.json and junit.xml.
+    /// and quit the app. Each steps file, and each test block of a .slate
+    /// file, is a test; the run is told on stdout and in <out>/report.html,
+    /// report.json and junit.xml.
     ///
     /// Example: slate drive --steps open-palette.json --out shots -- target/debug/my-app
+    ///
+    /// Example: slate drive --steps inbox.slate --tag smoke --out run
     ///
     /// With --to, plays them through a connected app's server instead, shoots
     /// the app when a test fails and can record it.
     ///
     /// Example: slate drive --steps login.json checkout.json --out run --to phone --record
     Drive(DriveArgs),
-    /// Read steps files (or every .json in a folder) without an app, and say
-    /// what's wrong with each. Exits 2 when one doesn't read.
+    /// Read steps files and .slate test files (or every .json and .slate in a
+    /// folder) without an app, and say what's wrong with each. Exits 2 when
+    /// one doesn't read.
     ///
     /// Example: slate check tests/
     Check(CheckArgs),
@@ -213,17 +218,27 @@ pub struct ShotArgs {
     pub out: PathBuf,
 }
 
+/// A tag for `--tag`, with or without its `@`.
+fn tag(text: &str) -> Result<String, String> {
+    let tag = text.strip_prefix('@').unwrap_or(text);
+    if tag.is_empty() || !tag.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+        return Err(format!("{text:?} isn't a tag: letters, digits, - and _, like smoke"));
+    }
+    Ok(tag.to_owned())
+}
+
 #[derive(Debug, clap::Args)]
 pub struct CheckArgs {
-    /// Steps files, and folders to check every .json in.
+    /// Steps files and .slate test files, and folders to check every .json and .slate in.
     #[arg(required = true, value_name = "FILE")]
     pub files: Vec<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct DriveArgs {
-    /// The steps files, each a test: a JSON list such as [{"click": {"x": 40, "y": 60}}, {"type": "hi"},
-    /// {"key": "cmd-k"}, {"shot": "palette"}]. See the README for every step.
+    /// The tests: steps files, each a test, a JSON list such as [{"click": {"x": 40, "y": 60}}, {"type": "hi"},
+    /// {"key": "cmd-k"}, {"shot": "palette"}]; and .slate test files, each test block a test. See the README
+    /// for every step. A file that doesn't read stops the run (exit 2).
     #[arg(long, required = true, num_args = 1.., value_name = "FILE")]
     pub steps: Vec<PathBuf>,
     /// The run folder, made if missing: what the steps save (in a folder a test when there's more than one),
@@ -271,6 +286,12 @@ pub struct DriveArgs {
     /// Save the pictures compare steps find new or different as their baselines (with an app's server).
     #[arg(long)]
     pub update_baselines: bool,
+    /// Play only the tests with this tag (@smoke in a .slate file); give it again for any of several.
+    #[arg(long, value_name = "TAG", value_parser = tag)]
+    pub tag: Vec<String>,
+    /// Leave out the tests with this tag, even ones --tag picks; give it again for several.
+    #[arg(long, value_name = "TAG", value_parser = tag)]
+    pub skip_tag: Vec<String>,
     /// The app and its arguments, after `--`: launched for each test, playing the steps itself. Without it,
     /// slate.toml's app runs as instances slate drives through their server.
     #[arg(last = true, conflicts_with = "to", value_name = "APP")]
@@ -349,11 +370,35 @@ mod tests {
     }
 
     #[test]
+    fn drive_takes_tags_with_or_without_their_at() {
+        let args = parse_drive(&[
+            "drive",
+            "--steps",
+            "a.slate",
+            "--out",
+            "o",
+            "--tag",
+            "@smoke",
+            "--tag",
+            "inbox",
+            "--skip-tag",
+            "slow",
+        ])
+        .unwrap();
+        assert_eq!(
+            (args.tag.as_slice(), args.skip_tag.as_slice()),
+            (&["smoke".to_owned(), "inbox".to_owned()][..], &["slow".to_owned()][..])
+        );
+        assert!(parse_drive(&["drive", "--steps", "a.slate", "--out", "o", "--tag", "a b"]).is_err());
+    }
+
+    #[test]
     fn drive_reads_its_steps_out_folder_and_app() {
         let args =
             parse_drive(&["drive", "--steps", "s.json", "--out", "shots", "--size", "800x500", "--", "app", "-v"])
                 .unwrap();
         assert_eq!(args.steps, [PathBuf::from("s.json")]);
+        assert!(args.tag.is_empty() && args.skip_tag.is_empty());
         assert_eq!((args.format, args.shots, args.record, args.video), (Format::Text, None, false, None));
         assert_eq!(args.out, PathBuf::from("shots"));
         assert_eq!(args.size, Some(Size { width: 800., height: 500. }));

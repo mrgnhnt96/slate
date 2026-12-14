@@ -1,0 +1,21 @@
+// hello.nodes.json as a test: drives the hello example by its nodes.
+//
+//   slate drive --steps crates/slate/examples/hello.nodes.slate --size 800x500 -- target/release/examples/hello
+
+test "drive by node" @nodes {
+  wait for label "Built in render" within 3s
+  tree "start"
+
+  type "Typed by node" into #message
+  tap #clicker
+  tap button "Clicked 1 times"
+  wait for "Clicked 2 times"
+
+  focus #rows
+  press j j
+  tap #row-6
+  click #row-8
+
+  tree "after"
+  shot "after-nodes"
+}
