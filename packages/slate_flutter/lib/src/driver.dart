@@ -125,6 +125,18 @@ class SlateDriver {
   Future<Map<String, Object?>> act(Object? body) async {
     final (form, value) = _single(body);
     switch (form) {
+      case 'long_press' when value is Map && value.containsKey('node'):
+        // A steps file's long press, which slate sends with its hold time.
+        // A semantics long press has no hold, so the time is checked and
+        // left unused.
+        final fields = _fields(value, form, required: const {'node'}, optional: const {'duration'});
+        final duration = fields['duration'];
+        if (duration != null && (duration is! int || duration < 1)) {
+          throw const SlateError.badRequest('long_press.duration: should be milliseconds, 1 or more');
+        }
+        return _nodeAction(form, Target.parse(fields['node'], 'long_press.node'));
+      case 'long_press' when value is Map && (value.containsKey('x') || value.containsKey('y')):
+        throw const SlateError.unsupported('this server doesn\'t long press at a point; long press a node');
       case 'press' || 'long_press' || 'focus' || 'show' || 'increase' || 'decrease':
         return _nodeAction(form, Target.parse(value, form));
       case 'set_text':

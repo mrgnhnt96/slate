@@ -54,6 +54,29 @@ void main() {
     driver.dispose();
   });
 
+  testWidgets('long_press takes the node and hold time slate sends from a steps file', (tester) async {
+    var held = 0;
+    final driver = await drive(
+      tester,
+      Semantics(
+        identifier: 'hold',
+        child: OutlinedButton(onPressed: () {}, onLongPress: () => held++, child: const Text('Hold')),
+      ),
+    );
+    final answer = await driver.act({
+      'long_press': {'node': 'hold', 'duration': 800},
+    });
+    expect(held, 1);
+    expect((answer['node']! as Map)['id'], 'hold');
+    await driver.act({
+      'long_press': {
+        'node': {'role': 'button', 'label': 'Hold'},
+      },
+    });
+    expect(held, 2);
+    driver.dispose();
+  });
+
   testWidgets('focus, set_text and type fill a text field', (tester) async {
     final controller = TextEditingController();
     final driver = await drive(
@@ -203,6 +226,30 @@ void main() {
             'at': [1, 2],
             'by': [0, 10],
           },
+        }),
+      ),
+      isSlate(501, 'unsupported'),
+    );
+    expect(
+      await caught(
+        driver.act({
+          'long_press': {'node': 'a', 'duration': 0},
+        }),
+      ),
+      isSlate(400, 'bad_request', 'long_press.duration: should be milliseconds, 1 or more'),
+    );
+    expect(
+      await caught(
+        driver.act({
+          'long_press': {'node': 'a', 'for': 9},
+        }),
+      ),
+      isSlate(400, 'bad_request', 'long_press: unknown field "for"'),
+    );
+    expect(
+      await caught(
+        driver.act({
+          'long_press': {'x': 1, 'y': 2, 'duration': 800},
         }),
       ),
       isSlate(501, 'unsupported'),
