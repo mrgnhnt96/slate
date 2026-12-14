@@ -19,7 +19,8 @@ use gpui_kit::{
 use std::time::{Duration, Instant};
 
 use crate::act;
-use crate::steps::{self, Button, DRAG_FRAME, Drive, DriveShot, NodeValue, SETTLE, Step, Until};
+use crate::check::Check;
+use crate::steps::{self, Button, DRAG_FRAME, Drive, DriveShot, NodeValue, POLL, SETTLE, Step, Until};
 use crate::tree::Tree;
 
 /// Plays the steps once the app has had `wait` to load, then quits the app.
@@ -71,6 +72,7 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
             Step::Press(target) => act::press(handle, target, cx).await,
             Step::Focus(target) => act::focus(handle, target, cx).await,
             Step::Until(until) => wait_for_node(handle, until, cx).await,
+            Step::Expect(check) => expect(handle, check, cx).await,
             Step::Click(click) => act::click(handle, click, cx).await,
             Step::Hover(place) => act::hover(handle, place, cx).await,
             Step::Unhover(target) => act::unhover(handle, target, cx).await,
@@ -125,20 +127,28 @@ async fn save_tree(handle: AnyWindowHandle, out: &Path, name: &str, cx: &mut Asy
     tree.write(&path).map_err(|error| format!("writing {}: {error}", path.display()))
 }
 
-/// Waits until a node is in the tree, drawing a frame before each look.
+/// Waits until what `until` waits for holds: a frame drawn, then a look at
+/// the tree, every [`POLL`]. When it runs out, says what it saw last.
 pub(crate) async fn wait_for_node(handle: AnyWindowHandle, until: &Until, cx: &mut AsyncApp) -> Result<(), String> {
     let start = Instant::now();
     let timeout = Duration::from_millis(until.timeout);
     loop {
         crate::app::present(handle, cx);
-        if read_tree(handle, cx, |tree| Ok(tree.count(&until.node) > 0)).await? {
+        let Err(miss) = read_tree(handle, cx, |tree| Ok(until.evaluate(tree))).await? else {
             return Ok(());
+        };
+        let waited = start.elapsed();
+        if waited >= timeout {
+            return Err(miss.after(until.timeout));
         }
-        if start.elapsed() >= timeout {
-            return Err(format!("no node is {} after {} ms", until.node.describe(), until.timeout));
-        }
-        cx.background_executor().timer(SETTLE).await;
+        cx.background_executor().timer(POLL.min(timeout - waited)).await;
     }
+}
+
+/// Checks a node once, on a frame drawn now.
+async fn expect(handle: AnyWindowHandle, check: &Check, cx: &mut AsyncApp) -> Result<(), String> {
+    crate::app::present(handle, cx);
+    read_tree(handle, cx, |tree| Ok(check.evaluate(tree))).await?.map_err(|miss| miss.to_string())
 }
 
 /// Reads the window's accessibility tree, with GPUI's views and source lines
@@ -349,6 +359,7 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
         | Step::Tree(_)
         | Step::Press(_)
         | Step::Focus(_)
+        | Step::Expect(_)
         | Step::Until(_) => {
             unreachable!("played by `play`")
         }

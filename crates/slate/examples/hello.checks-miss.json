@@ -1,0 +1,4 @@
+[
+  { "until": { "node": "clicker", "timeout": 3000 } },
+  { "until": { "node": "clickr", "is": "enabled", "timeout": 600 } }
+]

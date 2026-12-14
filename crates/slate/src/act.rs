@@ -504,7 +504,7 @@ pub(crate) async fn choose(handle: AnyWindowHandle, choose: &Choose, cx: &mut As
         activate(handle, node, cx).await?;
         pause(handle, SETTLE, cx).await;
     }
-    let until = Until { node: choose.option.clone(), timeout: choose.timeout };
+    let until = Until::exists(choose.option.clone(), choose.timeout);
     wait_for_node(handle, &until, cx).await?;
     activate(handle, &choose.option, cx).await
 }

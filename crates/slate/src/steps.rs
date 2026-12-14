@@ -36,6 +36,9 @@
 //!   { "resize": "1280x820" },
 //!   { "shot": "after-search" },
 //!   { "until": "search-results" },
+//!   { "until": { "node": "send", "is": "enabled", "timeout": 3000 } },
+//!   { "expect": { "node": "search", "text": { "contains": "inbox" } } },
+//!   { "expect": { "node": { "select": "row in #inbox" }, "count": 20 } },
 //!   { "press": { "role": "button", "label": "Send" } },
 //!   { "press": { "select": "row in #inbox :has(#unread-dot) first" } },
 //!   { "focus": "search" },
@@ -69,6 +72,7 @@ use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use crate::check::{Check, Condition, Miss};
 use crate::protocol::{Shot, Size};
 use crate::tree::{Frame, Target};
 
@@ -136,72 +140,71 @@ pub enum Step {
     Press(Target),
     /// Moves the keyboard focus to a node. Fails when it can't take focus.
     Focus(Target),
-    /// Waits until a node is in the tree, drawing a frame each time it looks.
+    /// Checks a node once, the moment the step comes: that it's there,
+    /// enabled, holds some text, and so on ([`crate::check`]). Fails with
+    /// what it saw instead.
+    Expect(Check),
+    /// Waits until a node is in the tree, or until a check on it holds,
+    /// looking every [`POLL`] and drawing a frame before each look.
     Until(Until),
 }
 
-/// An `until` step: the node to wait for, and for how long at most.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(from = "UntilForm", into = "UntilForm")]
+/// An `until` step: the node to wait for, what should hold for it (by
+/// default that it's there), and for how long at most. Written as a check
+/// ([`crate::check`]) with a `timeout` beside it:
+/// `{"until": "send"}`, `{"until": {"node": "send", "is": "enabled",
+/// "timeout": 2000}}`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Until {
     pub node: Target,
+    pub condition: Condition,
     /// Milliseconds to wait at most.
     pub timeout: u64,
 }
 
 /// How long an `until` or `choose` step waits when it doesn't say.
-pub const UNTIL_TIMEOUT: u64 = 5000;
+pub const UNTIL_TIMEOUT: u64 = 10_000;
 
-/// `{"until": "send"}` or `{"until": {"node": "send", "timeout": 2000}}`.
-/// Read by hand rather than untagged, so a node that doesn't read says why
-/// (a selector's column) instead of matching no form.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(untagged)]
-enum UntilForm {
-    Full {
-        node: Target,
-        #[serde(default = "until_timeout")]
-        timeout: u64,
-    },
-    Node(Target),
-}
+/// How often an `until` step looks at the tree again, drawing a frame first.
+pub const POLL: Duration = Duration::from_millis(250);
 
 fn until_timeout() -> u64 {
     UNTIL_TIMEOUT
 }
 
-impl<'de> Deserialize<'de> for UntilForm {
+impl Until {
+    /// Waits for some node to be `node`.
+    pub fn exists(node: Target, timeout: u64) -> Self {
+        Self { node, condition: Condition::Exists, timeout }
+    }
+
+    /// What it waits for, as a check.
+    pub fn check(&self) -> Check {
+        Check { node: self.node.clone(), condition: self.condition.clone() }
+    }
+
+    /// Whether it holds in `tree` yet, and if not, what it saw instead.
+    pub fn evaluate(&self, tree: &crate::tree::Tree) -> Result<(), Miss> {
+        self.condition.evaluate(&self.node, tree)
+    }
+}
+
+impl<'de> Deserialize<'de> for Until {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Full {
-            node: Target,
-            #[serde(default = "until_timeout")]
-            timeout: u64,
-        }
-
-        let value = Value::deserialize(deserializer)?;
-        let full = value.as_object().is_some_and(|form| form.contains_key("node") || form.contains_key("timeout"));
-        if full {
-            let Full { node, timeout } = serde_json::from_value(value).map_err(D::Error::custom)?;
-            Ok(UntilForm::Full { node, timeout })
-        } else {
-            serde_json::from_value(value).map(UntilForm::Node).map_err(D::Error::custom)
-        }
+        let (check, options) =
+            Check::read(Value::deserialize(deserializer)?, &["timeout"]).map_err(D::Error::custom)?;
+        let timeout = match options.get("timeout") {
+            None => UNTIL_TIMEOUT,
+            Some(ms) => ms.as_u64().ok_or_else(|| D::Error::custom(format!("timeout {ms} isn't milliseconds")))?,
+        };
+        Ok(Until { node: check.node, condition: check.condition, timeout })
     }
 }
 
-impl From<UntilForm> for Until {
-    fn from(form: UntilForm) -> Self {
-        match form {
-            UntilForm::Full { node, timeout } => Until { node, timeout },
-            UntilForm::Node(node) => Until { node, timeout: UNTIL_TIMEOUT },
-        }
-    }
-}
-
-impl From<Until> for UntilForm {
-    fn from(until: Until) -> Self {
-        UntilForm::Full { node: until.node, timeout: until.timeout }
+impl Serialize for Until {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let options = Map::from_iter([("timeout".to_owned(), Value::from(self.timeout))]);
+        self.check().write(options).serialize(serializer)
     }
 }
 
@@ -910,7 +913,8 @@ impl Step {
             Step::Tree(name) => format!("tree {name:?}"),
             Step::Press(node) => format!("press {}", node.describe()),
             Step::Focus(node) => format!("focus {}", node.describe()),
-            Step::Until(until) => format!("until {}", until.node.describe()),
+            Step::Expect(check) => format!("expect {}", check.describe()),
+            Step::Until(until) => format!("until {}", until.check().describe()),
         }
     }
 
@@ -1016,6 +1020,7 @@ impl Step {
             }
             Step::Menu(path) => menu_path(path).map(drop),
             Step::Press(node) | Step::Focus(node) | Step::Unhover(node) | Step::Clear(node) => node.check(),
+            Step::Expect(check) => check.check(),
             Step::Until(until) => until.node.check(),
             Step::Shot(name) | Step::Menus(name) | Step::Tree(name) => check_shot_name(name),
             _ => Ok(()),
@@ -1171,16 +1176,65 @@ mod tests {
                     role: Some("text field".into()),
                     label: Some("To".into())
                 })),
-                Step::Until(Until { node: Target::Id("sent".into()), timeout: UNTIL_TIMEOUT }),
-                Step::Until(Until {
-                    node: Target::Match(Query { label: Some("Sent".into()), ..Default::default() }),
-                    timeout: 900
-                }),
+                Step::Until(Until::exists(Target::Id("sent".into()), UNTIL_TIMEOUT)),
+                Step::Until(Until::exists(
+                    Target::Match(Query { label: Some("Sent".into()), ..Default::default() }),
+                    900
+                )),
                 Step::Click(Click { place: Place::node(Target::Id("inbox".into())), count: 2, ..Click::at(0., 0.) }),
                 Step::Press(Target::Select("button \"Send\" in #composer".parse().unwrap())),
-                Step::Until(Until { node: Target::Select("row ~\"sent\"".parse().unwrap()), timeout: 900 }),
+                Step::Until(Until::exists(Target::Select("row ~\"sent\"".parse().unwrap()), 900)),
             ]
         );
+    }
+
+    #[test]
+    fn reads_expects_and_untils_with_a_condition() {
+        use crate::check::{Count, State, TextTest};
+        let id = |id: &str| Target::Id(id.into());
+        let steps = parse(
+            r##"[
+                {"expect": "send"},
+                {"expect": {"node": "send", "is": "not focused"}},
+                {"expect": {"select": "#message", "text": {"contains": "ell"}}},
+                {"until": {"node": "send", "is": "enabled"}},
+                {"until": {"node": {"select": "row"}, "count": {"at_least": 2}, "timeout": 900}}
+            ]"##,
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            [
+                Step::Expect(Check::exists(id("send"))),
+                Step::Expect(Check { node: id("send"), condition: Condition::Is { state: State::Focused, not: true } }),
+                Step::Expect(Check {
+                    node: Target::Select("#message".parse().unwrap()),
+                    condition: Condition::Text { test: TextTest::Contains("ell".into()), not: false },
+                }),
+                Step::Until(Until {
+                    node: id("send"),
+                    condition: Condition::Is { state: State::Enabled, not: false },
+                    timeout: UNTIL_TIMEOUT
+                }),
+                Step::Until(Until {
+                    node: Target::Select("row".parse().unwrap()),
+                    condition: Condition::Count(Count::AtLeast(2)),
+                    timeout: 900
+                }),
+            ]
+        );
+        let described: Vec<String> = steps.iter().map(Step::describe).collect();
+        assert_eq!(
+            described,
+            [
+                r#"expect "send""#,
+                r#"expect "send" is not focused"#,
+                r##"expect #message text contains "ell""##,
+                r#"until "send" is enabled"#,
+                "until count of row is at least 2",
+            ]
+        );
+        assert_eq!(steps[3].duration(), Duration::from_secs(10));
     }
 
     #[test]
@@ -1292,7 +1346,13 @@ mod tests {
             {"scroll": {"until": "row-20", "dy": 40}},
             {"drag": {"from": "chip", "to": {"node": "bin", "at": {"x": 10, "y": 90}}, "duration": 300}},
             {"drop": {"node": "zone", "paths": ["a.txt"]}},
-            {"set_value": {"node": "volume", "value": 4.5}}
+            {"set_value": {"node": "volume", "value": 4.5}},
+            {"until": "sent"},
+            {"until": {"node": "send", "is": "not disabled", "timeout": 900}},
+            {"expect": "send"},
+            {"expect": {"select": "row", "count": {"between": [1, 3]}}},
+            {"expect": {"node": "volume", "value": {"greater": 2}}},
+            {"expect": {"node": "message", "text": {"not_matches": "^\\s*$"}}}
         ]"#;
         let steps = parse(text).unwrap();
         let again = parse(&serde_json::to_string(&steps).unwrap()).unwrap();
@@ -1371,6 +1431,13 @@ mod tests {
             (r#"[{"click": {"node": {"select": "row nth 0"}}}]"#, "(column 9)"),
             (r#"[{"until": {"select": "row,"}}]"#, "(column 5)"),
             (r#"[{"until": {"node": {"select": "row,"}, "timeout": 9}}]"#, "(column 5)"),
+            (r#"[{"until": {"node": "send", "timeout": "soon"}}]"#, "isn't milliseconds"),
+            (r#"[{"until": {"node": "send", "is": "ready"}}]"#, "isn't a state"),
+            (r#"[{"until": {"node": "send", "wait": 9}}]"#, "unknown field \"wait\""),
+            (r#"[{"expect": {"node": "send", "text": {"matches": "("}}}]"#, "isn't a regex"),
+            (r#"[{"expect": {"node": "send", "is": "enabled", "count": 1}}]"#, "one condition"),
+            (r#"[{"expect": {"select": "row,"}}]"#, "(column 5)"),
+            (r#"[{"expect": {}}]"#, "say which node"),
             (r##"[{"press": {"select": "#send", "role": "button"}}]"##, "unknown field"),
             (r#"[{"press": {"lable": "Send"}}]"#, "unknown field `lable`"),
             (r#"[{"press": 7}]"#, "a node is an id"),
@@ -1440,8 +1507,9 @@ mod tests {
     fn duration_counts_waits_and_a_settle_per_step() {
         let steps = [Step::Wait(200), Step::Key("j".into()), Step::Wait(100)];
         assert_eq!(duration(&steps), Duration::from_millis(300) + SETTLE * 3);
-        let until = Step::Until(Until { node: Target::Id("sent".into()), timeout: 900 });
+        let until = Step::Until(Until::exists(Target::Id("sent".into()), 900));
         assert_eq!(until.duration(), Duration::from_millis(900));
+        assert_eq!(Step::Expect(Check::exists(Target::Id("sent".into()))).duration(), Duration::ZERO);
         let scroll =
             Step::Scroll(Scroll { place: None, until: Some(Target::Id("row".into())), ..Scroll::at(0., 0., 0., 0.) });
         assert_eq!(scroll.duration(), Duration::from_millis(SCROLL_TIMEOUT));
