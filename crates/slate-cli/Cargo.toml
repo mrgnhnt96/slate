@@ -16,6 +16,7 @@ image = { workspace = true, features = ["gif"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
+toml = "1"
 # Plain HTTP to a loopback port: no TLS, no gzip.
 ureq = { version = "3", default-features = false }
 

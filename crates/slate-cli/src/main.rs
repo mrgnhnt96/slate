@@ -4,10 +4,12 @@
 //! app) and read and drive it over `docs/protocol.md`.
 
 mod client;
+mod config;
 mod connect;
 mod drive;
 #[cfg(test)]
 mod fake;
+mod launch;
 mod record;
 mod remote;
 mod report;
@@ -68,6 +70,20 @@ enum Command {
     Connect(ConnectArgs),
     /// Drop a connection: remove its port forward and stop the app it launched.
     Disconnect(DisconnectArgs),
+    /// Print the settings slate.toml, the flags and the environment give, and where each came from.
+    /// Secrets are never printed.
+    Config(launch::ConfigArgs),
+    /// Launch the project's app hidden and keep it running, so runs reuse it.
+    ///
+    /// Example: slate up --count 3
+    Up(launch::UpArgs),
+    /// Check that slate's instances, or a connection's app (--to), answer.
+    Health(launch::HealthArgs),
+    /// Quit the app instances slate launched and left running.
+    Cleanup(launch::CleanupArgs),
+    /// Quits a run's instance when the run ends without quitting it.
+    #[command(hide = true)]
+    WatchInstance(launch::WatchArgs),
     /// Print a connected app's accessibility tree as JSON, or the nodes a selector picks.
     ///
     /// Example: slate tree --select 'button in #toolbar'
@@ -256,6 +272,11 @@ fn main() -> ExitCode {
         Command::Check(args) => run::check(&args.files),
         Command::Connect(args) => done(connect::run(&args)),
         Command::Disconnect(args) => done(connect::disconnect(&args.name, args.keep_app)),
+        Command::Config(args) => launch::config_command(&args).map(|()| Code::Pass).map_err(Exit::config),
+        Command::Up(args) => done(launch::up_command(&args)),
+        Command::Health(args) => done(launch::health_command(&args)),
+        Command::Cleanup(args) => done(launch::cleanup_command(&args)),
+        Command::WatchInstance(args) => done(launch::watch(&args.id, args.owner)),
         Command::Tree(args) => remote::tree_command(&args).map(|()| Code::Pass),
         Command::Act(args) => remote::act_command(&args).map(|()| Code::Pass),
         Command::Shot(args) => remote::shot_command(&args).map(|()| Code::Pass),
