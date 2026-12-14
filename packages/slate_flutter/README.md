@@ -1,0 +1,84 @@
+# slate_flutter
+
+A small server inside a Flutter app that lets `slate` read what's on screen and act on it: the app's semantics tree, presses, text, scrolls, waits and screenshots, over HTTP on the device's loopback only. It speaks the protocol in [docs/protocol.md](../../docs/protocol.md).
+
+It reads the tree the way a screen reader does, from the semantics owner, so it needs no Flutter Driver and no change to the app's build. Android and iOS.
+
+> For now the server turns on in debug builds only. Release builds launched with a token come next; a release build never opens a port without one.
+
+## Add it to an app
+
+```yaml
+dependencies:
+  slate_flutter:
+    git:
+      url: https://github.com/mrgnhnt96/slate
+      path: packages/slate_flutter
+```
+
+```dart
+import 'package:slate_flutter/slate_flutter.dart';
+
+void main() {
+  SlateServer.start();
+  runApp(const MyApp());
+}
+```
+
+`SlateServer.start()` never throws, and the app runs the same whether or not it serves. It prints one line saying where it serves, or why it doesn't:
+
+```text
+slate: serving on 127.0.0.1:7528 with token 3f9c…
+slate: not serving: ports 7528-7537 are in use
+```
+
+A debug build launched without `SLATE_TOKEN` makes its own token and prints it; every request needs it either way.
+
+| Platform | Where it listens | How the computer reaches it |
+| --- | --- | --- |
+| iOS simulator | `127.0.0.1`, on `SLATE_PORT` or the first free port from 7528 to 7537 | Directly: the simulator shares the Mac's loopback |
+| iOS device | The same | `iproxy 7528:7528 -u <udid>`, over USB |
+| Android | The abstract Unix socket `@slate_<package>` | `adb forward tcp:0 localabstract:slate_<package>` |
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7528/tree
+curl -H "Authorization: Bearer $TOKEN" -d '{"press": "add"}' http://127.0.0.1:7528/act
+```
+
+## Give widgets ids
+
+A node's `id` is its `Semantics` identifier:
+
+```dart
+Semantics(
+  identifier: 'add',
+  child: ElevatedButton(onPressed: add, child: const Text('Add')),
+)
+```
+
+A `Semantics` that only adds an id makes a node with nothing else in it, and the button's own node sits under it. The id goes down to the first node under it that says something (a role, text, state or action), as long as nothing on the way branches, so `{"press": "add"}` presses the button. A `Semantics` around several nodes keeps its id.
+
+Other things the tree does that are worth knowing:
+
+- A node that merges its children, such as a `ListTile`, has one label made of theirs and no children of its own.
+- A node with no label takes its tooltip as its label.
+- An obscured text field has no `value`.
+- A list builds the rows just past its edge and marks them hidden. An id, role or label skips hidden nodes, as `slate`'s selectors do, and the `404 no_node` answer names them; their `ref` reaches them.
+
+## What it does
+
+`GET /info`, `GET /tree`, `POST /act`, `POST /wait` and `GET /shot`, with the checks the protocol asks for: a loopback `Host`, no `Origin`, the token, and a body of 1 MiB at most. Requests are answered one at a time.
+
+`POST /act` does `press`, `long_press`, `focus`, `set_text`, `scroll` with a node, `show`, `increase`, `decrease` and `type` (which adds to the focused text field's text). Pointer steps (`click`, `move`, `drag`, `scroll` at a point), `key`, `menu`, `menus` and `resize` answer `501 unsupported`. `GET /info` lists what this server does.
+
+`GET /shot` is a PNG of the root layer in device pixels, with the pixels per point in its `Slate-Scale` header.
+
+## Develop
+
+```sh
+flutter test                   # the package's tests
+cd example && flutter run      # the example app, with ids on every widget
+dart run pigeon --input pigeon/messages.dart   # after changing pigeon/messages.dart
+```
+
+The native side only reads the app's id, name, version and build for `GET /info`.
