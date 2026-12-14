@@ -731,11 +731,13 @@ fn read_node(element: Id, content: NSRect, depth: usize, elements: &mut Vec<Id>)
     }
     let role = role.strip_prefix("AX").unwrap_or(&role).to_owned();
     Node {
+        node_ref: None,
         mac_role: role.clone(),
         role,
         id: Some(id).filter(|id| !id.is_empty()),
         label: Some(label).filter(|label| !label.is_empty()),
         value,
+        hint: None,
         checked,
         selected: None,
         expanded: None,

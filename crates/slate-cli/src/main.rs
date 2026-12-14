@@ -1,7 +1,14 @@
 //! `slate`: launch a GPUI app hidden and screenshot or drive it, without its
 //! window ever showing or taking focus. The app must call the `slate` crate.
+//! Or connect to an app's built-in server (a Flutter app on a phone, a Mac
+//! app) and read and drive it over `docs/protocol.md`.
 
+mod client;
+mod connect;
 mod drive;
+#[cfg(test)]
+mod fake;
+mod remote;
 mod shoot;
 
 use std::path::PathBuf;
@@ -32,7 +39,32 @@ enum Command {
     /// and quit the app.
     ///
     /// Example: slate drive --steps open-palette.json --out shots -- target/debug/my-app
+    ///
+    /// With --to, plays them through a connected app's server instead.
+    ///
+    /// Example: slate drive --steps login.json --out shots --to phone
     Drive(DriveArgs),
+    /// Launch an app with a token (or attach to one serving already), reach
+    /// its built-in server and save the connection under a name.
+    ///
+    /// Example: slate connect --android com.example.app --as phone
+    Connect(ConnectArgs),
+    /// Drop a connection: remove its port forward and stop the app it launched.
+    Disconnect(DisconnectArgs),
+    /// Print a connected app's accessibility tree as JSON, or the nodes a selector picks.
+    ///
+    /// Example: slate tree --select 'button in #toolbar'
+    Tree(TreeArgs),
+    /// Do one thing in a connected app: a step such as {"press": "send"} or
+    /// {"type": "hi"}, or a form only the server has, such as
+    /// {"set_text": {"node": "name", "text": "Ada"}}. Prints the answer.
+    ///
+    /// Example: slate act '{"press": {"select": "row in #inbox first"}}'
+    Act(ActArgs),
+    /// Save a PNG of a connected app's window, in points.
+    ///
+    /// Example: slate shot --out now.png --to phone
+    Shot(ShotArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -55,6 +87,100 @@ pub struct ShootArgs {
 }
 
 #[derive(Debug, clap::Args)]
+#[command(group(clap::ArgGroup::new("kind").required(true).args(["android", "simulator", "ios", "mac"])))]
+pub struct ConnectArgs {
+    /// The name to save the connection as, for --to.
+    #[arg(long = "as", value_name = "NAME", default_value = connect::DEFAULT_NAME)]
+    pub name: String,
+    /// An Android app, by its package: launched with `adb shell am start`, reached through `adb forward`.
+    #[arg(long, value_name = "PACKAGE")]
+    pub android: Option<String>,
+    /// The Android device's serial, when adb sees more than one.
+    #[arg(long, requires = "android")]
+    pub serial: Option<String>,
+    /// An app in the iOS simulator, by its bundle id: launched with `xcrun simctl launch`.
+    #[arg(long, value_name = "BUNDLE")]
+    pub simulator: Option<String>,
+    /// The simulator, by its udid or name. The booted one when left out.
+    #[arg(long, requires = "simulator", value_name = "DEVICE")]
+    pub device: Option<String>,
+    /// An app on an iPhone over USB, by its bundle id: launched with `xcrun devicectl`, reached through `iproxy`.
+    #[arg(long, value_name = "BUNDLE", requires = "udid")]
+    pub ios: Option<String>,
+    /// The iPhone's udid.
+    #[arg(long, requires = "ios")]
+    pub udid: Option<String>,
+    /// A Mac app: the app and its arguments after `--` to launch it, or none to attach to one on --port.
+    #[arg(long)]
+    pub mac: bool,
+    /// The server's port: on the Mac for a Mac app or simulator, on the phone for --ios (7528 when left out).
+    /// Picked free when slate launches a Mac app or simulator app.
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// The token to use: the one a debug build printed in its "slate: serving on" line when attaching.
+    /// Made fresh for each launch when left out.
+    #[arg(long)]
+    pub token: Option<String>,
+    /// Don't launch the app: reach one that's serving already.
+    #[arg(long)]
+    pub attach: bool,
+    /// A Mac app's window size in points, WIDTHxHEIGHT.
+    #[arg(long, value_parser = Size::parse, requires = "mac")]
+    pub size: Option<Size>,
+    /// Show a Mac app's window rather than run it hidden under SLATE=1.
+    #[arg(long, requires = "mac")]
+    pub shown: bool,
+    /// Milliseconds to wait for the app's server to answer.
+    #[arg(long, default_value_t = 30_000)]
+    pub timeout: u64,
+    /// The Mac app and its arguments, after `--`.
+    #[arg(last = true, value_name = "APP", conflicts_with_all = ["android", "simulator", "ios"])]
+    pub app: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct DisconnectArgs {
+    /// The connection.
+    #[arg(long = "as", value_name = "NAME", default_value = connect::DEFAULT_NAME)]
+    pub name: String,
+    /// Leave the app running.
+    #[arg(long)]
+    pub keep_app: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct TreeArgs {
+    /// The connection, from slate connect --as.
+    #[arg(long, value_name = "NAME", default_value = connect::DEFAULT_NAME)]
+    pub to: String,
+    /// Print only the nodes this selector picks, one a line with its ref.
+    #[arg(long)]
+    pub select: Option<String>,
+    /// Write the tree to this file instead of printing it.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ActArgs {
+    /// The connection, from slate connect --as.
+    #[arg(long, value_name = "NAME", default_value = connect::DEFAULT_NAME)]
+    pub to: String,
+    /// The act as JSON, such as {"press": "send"}.
+    pub body: String,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ShotArgs {
+    /// The connection, from slate connect --as.
+    #[arg(long, value_name = "NAME", default_value = connect::DEFAULT_NAME)]
+    pub to: String,
+    /// Where to write the PNG, in points.
+    #[arg(long)]
+    pub out: PathBuf,
+}
+
+#[derive(Debug, clap::Args)]
 pub struct DriveArgs {
     /// The steps file: a JSON list such as [{"click": {"x": 40, "y": 60}}, {"type": "hi"}, {"key": "cmd-k"},
     /// {"shot": "palette"}]. See the README for every step.
@@ -64,7 +190,7 @@ pub struct DriveArgs {
     #[arg(long)]
     pub out: PathBuf,
     /// The window size in points, WIDTHxHEIGHT. The app's own size when left out.
-    #[arg(long, value_parser = Size::parse)]
+    #[arg(long, value_parser = Size::parse, conflicts_with = "to")]
     pub size: Option<Size>,
     /// Milliseconds from opening the window to the first step, for the app to load.
     #[arg(long, default_value_t = 1000)]
@@ -72,8 +198,11 @@ pub struct DriveArgs {
     /// Give up when the steps haven't finished this many milliseconds after the wait and their own waits.
     #[arg(long, default_value_t = 30_000)]
     pub timeout: u64,
+    /// Play the steps through this connection's server (from slate connect --as) instead of launching an app.
+    #[arg(long, value_name = "NAME")]
+    pub to: Option<String>,
     /// The app and its arguments, after `--`.
-    #[arg(last = true, required = true, value_name = "APP")]
+    #[arg(last = true, required_unless_present = "to", conflicts_with = "to", value_name = "APP")]
     pub app: Vec<String>,
 }
 
@@ -82,6 +211,11 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Shoot(args) => shoot::run(&args),
         Command::Drive(args) => drive::run(&args),
+        Command::Connect(args) => connect::run(&args),
+        Command::Disconnect(args) => connect::disconnect(&args.name, args.keep_app),
+        Command::Tree(args) => remote::tree_command(&args),
+        Command::Act(args) => remote::act_command(&args),
+        Command::Shot(args) => remote::shot_command(&args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -131,6 +265,23 @@ mod tests {
         assert!(parse_drive(&["drive", "--out", "o", "--", "app"]).is_err());
         assert!(parse_drive(&["drive", "--steps", "s.json", "--", "app"]).is_err());
         assert!(parse_drive(&["drive", "--steps", "s.json", "--out", "o"]).is_err());
+    }
+
+    #[test]
+    fn drive_to_a_connection_takes_no_app() {
+        let args = parse_drive(&["drive", "--steps", "s.json", "--out", "o", "--to", "phone"]).unwrap();
+        assert_eq!((args.to.as_deref(), args.app.len()), (Some("phone"), 0));
+        assert!(parse_drive(&["drive", "--steps", "s.json", "--out", "o", "--to", "phone", "--", "app"]).is_err());
+        assert!(parse_drive(&["drive", "--steps", "s.json", "--out", "o", "--to", "p", "--size", "8x8"]).is_err());
+    }
+
+    #[test]
+    fn tree_act_and_shot_use_the_default_connection() {
+        let Command::Act(act) = command(&["act", r#"{"press": "send"}"#]).unwrap() else { panic!() };
+        assert_eq!((act.to.as_str(), act.body.as_str()), ("app", r#"{"press": "send"}"#));
+        let Command::Tree(tree) = command(&["tree", "--to", "phone", "--select", "button"]).unwrap() else { panic!() };
+        assert_eq!((tree.to.as_str(), tree.select.as_deref()), ("phone", Some("button")));
+        assert!(command(&["shot"]).is_err(), "--out is required");
     }
 
     #[test]

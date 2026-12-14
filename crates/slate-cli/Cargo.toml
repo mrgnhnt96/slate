@@ -1,6 +1,6 @@
 [package]
 name = "slate-cli"
-description = "The slate command: launch a GPUI app hidden and screenshot it"
+description = "The slate command: launch a GPUI app hidden and screenshot it, or drive an app through its in-app server"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -13,7 +13,11 @@ path = "src/main.rs"
 slate.workspace = true
 clap = { version = "4.6", features = ["derive"] }
 image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tempfile = "3"
+# Plain HTTP to a loopback port: no TLS, no gzip.
+ureq = { version = "3", default-features = false }
 
 [lints]
 workspace = true

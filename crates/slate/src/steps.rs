@@ -914,6 +914,33 @@ impl Step {
         }
     }
 
+    /// The `POST /act` form an in-app server plays the step as, by its key
+    /// in `GET /info`'s `act` list (`docs/protocol.md`). None for `wait`,
+    /// `until`, `shot` and `tree`, which have their own endpoints.
+    pub fn act_form(&self) -> Option<&'static str> {
+        Some(match self {
+            Step::Key(_) => "key",
+            Step::Type(_) => "type",
+            Step::Click(_) => "click",
+            Step::Move(_) => "move",
+            Step::Scroll(_) => "scroll",
+            Step::Drag(_) => "drag",
+            Step::Menu(_) => "menu",
+            Step::Menus(_) => "menus",
+            Step::Hover(_) => "hover",
+            Step::Unhover(_) => "unhover",
+            Step::LongPress(_) => "long_press",
+            Step::Clear(_) => "clear",
+            Step::SetValue(_) => "set_value",
+            Step::Choose(_) => "choose",
+            Step::Drop(_) => "drop",
+            Step::Resize(_) => "resize",
+            Step::Press(_) => "press",
+            Step::Focus(_) => "focus",
+            Step::Wait(_) | Step::Shot(_) | Step::Tree(_) | Step::Until(_) => return None,
+        })
+    }
+
     /// Time the step takes on its own, before the settle every step gets.
     /// For a step that waits for something, the longest it waits.
     pub fn duration(&self) -> Duration {
@@ -1291,6 +1318,21 @@ mod tests {
         assert!(!NodeValue::Number(40.).matches(None));
         assert!(NodeValue::Text(String::new()).matches(None));
         assert!(NodeValue::Text("hi".into()).matches(Some("hi")));
+    }
+
+    #[test]
+    fn steps_name_the_act_form_a_server_plays_them_as() {
+        let steps = parse(
+            r#"[{"key": "j"}, {"click": {"node": "send"}}, {"scroll": {"x": 1, "y": 2, "dy": 3}},
+                {"long_press": "pad"}, {"set_value": {"node": "volume", "value": 4}}]"#,
+        );
+        let forms: Vec<_> = steps.unwrap().iter().map(Step::act_form).collect();
+        assert_eq!(forms, [Some("key"), Some("click"), Some("scroll"), Some("long_press"), Some("set_value")]);
+        for step in [Step::Wait(1), Step::Shot("a".into()), Step::Tree("a".into())] {
+            assert_eq!(step.act_form(), None, "{step:?}");
+        }
+        let until = Step::Until(Until { node: Target::Id("sent".into()), timeout: 1 });
+        assert_eq!(until.act_form(), None);
     }
 
     #[test]

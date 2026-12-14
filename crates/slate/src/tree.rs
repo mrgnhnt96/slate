@@ -24,10 +24,16 @@ pub struct Tree {
 /// One element in the accessibility tree.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Node {
+    /// The in-app server's handle for the node, valid for the tree it came
+    /// from (`docs/protocol.md`). None in a tree a drive reads itself.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub node_ref: Option<u64>,
     /// What the element is, as the app named it (`Role::Label` is `Label`),
     /// or as macOS does when Slate can't tell.
     pub role: String,
     /// What macOS calls it, without its `AX`: a `Label` is `StaticText`.
+    /// Empty for a node from an app that isn't on a Mac (Flutter).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mac_role: String,
     /// The element's `.accessibility_id(...)`, which stays the same from run
     /// to run.
@@ -39,6 +45,9 @@ pub struct Node {
     /// Its value: what a text field holds, or a number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// What happens when it's used (Flutter's semantics hint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     /// Whether a checkbox, switch or tab is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<bool>,
