@@ -278,7 +278,7 @@ export function hasStep(line: string | undefined): boolean {
     return false;
   }
   const code = withoutComment(line).trim();
-  return code !== '' && code !== '}' && !/^(test|fn|screen|alias|app)\b/.test(code);
+  return code !== '' && code !== '}' && !/^(test|fn|screen|alias|app|import)\b/.test(code);
 }
 
 function variable(name: Resolved): { name: string; value: string; variablesReference: number } {

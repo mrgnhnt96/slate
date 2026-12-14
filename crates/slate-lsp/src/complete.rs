@@ -15,6 +15,7 @@ const TOP: &[(&str, &str, &str)] = &[
     ("fn", "fn ${1:name}(${2}) {\n\t$0\n}", "a function tests call"),
     ("screen", "screen ${1:name} = ${2:#id} {\n\t${3:field} = ${4:selector}\n}", "a screen's selectors by name"),
     ("alias", "alias ${1:name} = ${2:selector}", "a name for a selector"),
+    ("import", "import \"${1:helpers.slate}\"", "another file's functions, screens and aliases"),
 ];
 
 /// What an app block holds.
@@ -326,7 +327,7 @@ mod tests {
         assert!(labels(7, None).contains(&"click".to_owned()));
         assert!(labels(10, None).contains(&"wait for".to_owned()));
         assert!(labels(10, None).contains(&"send".to_owned()));
-        assert_eq!(labels(17, None), ["test", "app", "fn", "screen", "alias"]);
+        assert_eq!(labels(17, None), ["test", "app", "fn", "screen", "alias", "import"]);
     }
 
     #[test]

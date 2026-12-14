@@ -83,6 +83,7 @@ const WORDS: &[&str] = &[
     "fn",
     "screen",
     "alias",
+    "import",
     "run",
     "size",
     "port",

@@ -249,6 +249,10 @@ pub struct StepReport {
     /// The line of the file it's on, counting from 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
+    /// The file `line` is in, when that's one the test's file imports: a
+    /// step of a function from there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     pub status: Status,
     /// How long it took, when Slate timed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,6 +273,7 @@ impl StepReport {
             index,
             step: step.into(),
             line,
+            file: None,
             status,
             duration_ms: None,
             problem: None,
@@ -358,7 +363,7 @@ impl TestReport {
     /// Where its first problem is, for messages: `checkout.json:12, step 4 (press "pay")`.
     pub fn place(&self) -> Option<String> {
         let step = self.steps.iter().find(|step| Some(step.index) == self.failed_step)?;
-        let at = match (&self.file, step.line) {
+        let at = match (step.file.as_ref().or(self.file.as_ref()), step.line) {
             (Some(file), Some(line)) => format!("{file}:{line}, "),
             _ => String::new(),
         };
@@ -513,7 +518,8 @@ pub fn resolution(name: &Name) -> String {
         NameKind::Function => "function",
     };
     let selector = name.selector.as_ref().map(|selector| format!(": {selector}")).unwrap_or_default();
-    format!("{} → {kind} (line {}){selector}", name.name, name.line)
+    let file = name.file.as_ref().map(|file| format!(" of {file}")).unwrap_or_default();
+    format!("{} → {kind} (line {}{file}){selector}", name.name, name.line)
 }
 
 /// Rewrites text before anyone sees it: swaps secrets out.
@@ -607,7 +613,8 @@ impl<'a, W: Write> Reporter<'a, W> {
             }
             Format::Verbose => {
                 let time = step.duration_ms.map(|ms| format!(" ({})", seconds(ms))).unwrap_or_default();
-                let line = step.line.map(|line| format!("  line {line}")).unwrap_or_default();
+                let file = step.file.as_ref().map(|file| format!(" of {file}")).unwrap_or_default();
+                let line = step.line.map(|line| format!("  line {line}{file}")).unwrap_or_default();
                 let _ = writeln!(self.out, "  {} {}. {}{time}{line}", step.status.mark(), step.index, step.step);
                 for name in &step.resolved {
                     let _ = writeln!(self.out, "      {}", resolution(name));
@@ -755,15 +762,11 @@ pub fn junit(run: &Run) -> String {
 }
 
 fn junit_case(test: &TestReport, suite: &str) -> String {
-    let line = test
-        .steps
-        .iter()
-        .find(|step| Some(step.index) == test.failed_step)
-        .or(test.steps.first())
-        .and_then(|step| step.line)
-        .map(|line| format!(" line=\"{line}\""))
-        .unwrap_or_default();
-    let file = test.file.as_deref().map(|file| format!(" file=\"{}\"", escape(file))).unwrap_or_default();
+    let step = test.steps.iter().find(|step| Some(step.index) == test.failed_step).or(test.steps.first());
+    let line = step.and_then(|step| step.line).map(|line| format!(" line=\"{line}\"")).unwrap_or_default();
+    // A step of an imported function is on that file's line.
+    let file = step.and_then(|step| step.file.as_deref()).or(test.file.as_deref());
+    let file = file.map(|file| format!(" file=\"{}\"", escape(file))).unwrap_or_default();
     let mut xml = format!(
         "    <testcase name=\"{}\" classname=\"{}\" time=\"{}\"{file}{line}>\n",
         escape(&test.name),

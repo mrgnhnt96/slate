@@ -1,12 +1,33 @@
 //! Problems in a file, as `slate check` finds them: the parser's, each
-//! underlined from its column to the end of its line's code.
+//! underlined from its column to the end of its line's code. A file it
+//! imports is read from the folder it's in, and the project's global file
+//! (`global.slate` beside the nearest slate.toml) with it.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 
 use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
+use slate::test_lang::{Loader, Source};
 
 use crate::text;
 
-pub fn diagnose(source: &str) -> Vec<Diagnostic> {
-    let Err(errors) = slate::test_lang::parse(source) else {
+/// The file beside a project's slate.toml that every test file imports.
+const GLOBAL_FILE: &str = "global.slate";
+
+/// The problems in `source`, the text of the file at `path` (None for one
+/// that isn't saved anywhere, which can't import). `open` holds the text of
+/// files the editor has open, which wins over what's on disk.
+pub fn diagnose(source: &str, path: Option<&Path>, open: &HashMap<PathBuf, String>) -> Vec<Diagnostic> {
+    let mut files = Files { open };
+    let read = match path {
+        Some(path) => {
+            let path = clean(path);
+            let global = global(&path).and_then(|global| files.read(&global).ok());
+            slate::test_lang::parse_with(&path.display().to_string(), source, global, &mut files)
+        }
+        None => slate::test_lang::parse(source),
+    };
+    let Err(errors) = read else {
         return Vec::new();
     };
     let lines: Vec<&str> = source.lines().collect();
@@ -28,13 +49,112 @@ pub fn diagnose(source: &str) -> Vec<Diagnostic> {
         .collect()
 }
 
+/// Imported files, from the editor or the disk.
+struct Files<'o> {
+    open: &'o HashMap<PathBuf, String>,
+}
+
+impl Files<'_> {
+    fn read(&self, path: &Path) -> Result<Source, String> {
+        let text = match self.open.get(path) {
+            Some(text) => text.clone(),
+            None => std::fs::read_to_string(path).map_err(|error| format!("reading {}: {error}", path.display()))?,
+        };
+        Ok(Source { name: path.display().to_string(), text })
+    }
+}
+
+impl Loader for Files<'_> {
+    fn load(&mut self, from: &str, path: &str) -> Result<Source, String> {
+        let folder = Path::new(from).parent().unwrap_or(Path::new(""));
+        self.read(&clean(&folder.join(path)))
+    }
+}
+
+/// The global file of the project the file at `path` is in, when there is
+/// one and it isn't `path`.
+fn global(path: &Path) -> Option<PathBuf> {
+    let project = path.parent()?.ancestors().find(|dir| dir.join("slate.toml").is_file())?;
+    let global = project.join(GLOBAL_FILE);
+    (global.is_file() && global != path).then_some(global)
+}
+
+/// `path` with `.` and `..` worked out: one file, one name.
+pub fn clean(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            part => clean.push(part),
+        }
+    }
+    clean
+}
+
+/// The path of a `file://` URI.
+pub fn uri_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let bytes = rest.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = |byte: u8| (byte as char).to_digit(16);
+        match (bytes[at], bytes.get(at + 1).copied().and_then(hex), bytes.get(at + 2).copied().and_then(hex)) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            (byte, ..) => {
+                decoded.push(byte);
+                at += 1;
+            }
+        }
+    }
+    Some(PathBuf::from(String::from_utf8(decoded).ok()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn diagnose(source: &str) -> Vec<Diagnostic> {
+        super::diagnose(source, None, &HashMap::new())
+    }
+
     #[test]
     fn a_file_that_reads_has_no_problems() {
         assert!(diagnose("test \"t\" {\n  tap #send\n}\n").is_empty());
+    }
+
+    #[test]
+    fn imports_are_read_from_the_file_s_folder_the_editor_s_text_first() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("slate.toml"), "").unwrap();
+        std::fs::write(dir.path().join("global.slate"), "alias done = #done\n").unwrap();
+        std::fs::create_dir(dir.path().join("lib")).unwrap();
+        let helpers = dir.path().join("lib/helpers.slate");
+        std::fs::write(&helpers, "fn greet() {\n  tap #hi\n}\n").unwrap();
+        let path = dir.path().join("tests/t.slate");
+        let source = "import \"../lib/helpers.slate\"\ntest \"t\" {\n  greet()\n  tap done\n}\n";
+        let none = HashMap::new();
+        assert!(super::diagnose(source, Some(&path), &none).is_empty());
+        // What's open in the editor wins over the disk.
+        let open = HashMap::from([(helpers.clone(), "fn greet() {\n  wiggle\n}\n".to_owned())]);
+        let found = super::diagnose(source, Some(&path), &open);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].range.start, Position::new(0, 7));
+        assert!(found[0].message.contains("helpers.slate:2:3: `wiggle` isn't a step"), "{found:?}");
+        let found = super::diagnose("import \"gone.slate\"\n", Some(&path), &none);
+        assert!(found[0].message.starts_with("reading "), "{found:?}");
+    }
+
+    #[test]
+    fn a_file_uri_is_a_path() {
+        assert_eq!(uri_path("file:///a/my%20tests/t.slate"), Some(PathBuf::from("/a/my tests/t.slate")));
+        assert_eq!(uri_path("untitled:Untitled-1"), None);
     }
 
     #[test]

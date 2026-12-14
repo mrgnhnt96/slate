@@ -37,6 +37,8 @@ pub(super) struct Ref {
     pub kind: NameKind,
     /// The line that defines it.
     pub line: usize,
+    /// The file that defines it, when that's a file the one read imports.
+    pub file: Option<Rc<str>>,
     pub selector: Selector,
     pub fields: BTreeMap<String, Rc<Ref>>,
 }
@@ -84,6 +86,10 @@ impl Expanded {
 impl Refs {
     pub fn insert(&mut self, name: String, value: Rc<Ref>) {
         self.names.insert(name, value);
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Rc<Ref>> {
+        self.names.get(name)
     }
 
     /// Records that line `line` used `names`, each once.
@@ -154,6 +160,7 @@ impl Refs {
                                 name: word.to_owned(),
                                 kind: found.kind,
                                 line: found.line,
+                                file: found.file.as_deref().map(str::to_owned),
                                 selector: Some(found.selector.as_str().to_owned()),
                             });
                         }
@@ -233,13 +240,34 @@ impl Sig {
     }
 }
 
-/// Everything a file defines.
+/// Everything a file defines, and what the files it imports do.
 #[derive(Debug, Default)]
 pub(super) struct Defs {
     pub refs: Rc<Refs>,
     pub functions: HashMap<String, Sig>,
-    /// Each name claimed: by what, and on which line.
-    claimed: HashMap<String, (&'static str, usize)>,
+    /// Each name claimed: by what, and where.
+    claimed: HashMap<String, Claim>,
+    /// The file being read, when it's one that's imported.
+    pub file: Option<Rc<str>>,
+}
+
+/// What claimed a name, and where.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Claim {
+    pub what: &'static str,
+    pub line: usize,
+    /// The imported file it's in.
+    pub file: Option<Rc<str>>,
+}
+
+impl Claim {
+    /// `line 3`, or `line 3 of helpers.slate`.
+    pub fn place(&self) -> String {
+        match &self.file {
+            Some(file) => format!("line {} of {file}", self.line),
+            None => format!("line {}", self.line),
+        }
+    }
 }
 
 /// Words a name can't be: they say something else where a name goes.
@@ -327,24 +355,63 @@ pub(super) const TAKEN: &[&str] = &[
     "alias",
     "test",
     "app",
+    "import",
 ];
 
 impl Defs {
+    /// Nothing defined yet, in `file` (None for the file asked for).
+    pub fn of(file: Option<Rc<str>>) -> Self {
+        Self { file, ..Self::default() }
+    }
+
     /// Claims `name` for a function, screen or alias (`what`) on `line`.
     pub fn claim(&mut self, name: &str, what: &'static str, line: usize) -> Result<(), String> {
         if TAKEN.contains(&name) {
             return Err(format!("`{name}` is one of the language's own words; call the {what} something else"));
         }
-        if let Some((other, at)) = self.claimed.get(name) {
-            return Err(format!("`{name}` is already {other} on line {at}: a name means one thing"));
+        if let Some(claim) = self.claimed.get(name) {
+            return Err(format!("`{name}` is already {} on {}: a name means one thing", claim.what, claim.place()));
         }
-        self.claimed.insert(name.to_owned(), (article(what), line));
+        self.claimed.insert(name.to_owned(), Claim { what: article(what), line, file: self.file.clone() });
         Ok(())
     }
 
-    /// What claims `name`, for a variable that can't take it.
-    pub fn claimant(&self, name: &str) -> Option<(&'static str, usize)> {
-        self.claimed.get(name).copied()
+    /// What claims `name` and where, for a variable that can't take it.
+    pub fn claimant(&self, name: &str) -> Option<(&'static str, String)> {
+        self.claimed.get(name).map(|claim| (claim.what, claim.place()))
+    }
+
+    /// Takes in what an imported file defines, and what it imports. A name
+    /// two files define is a problem; one file imported twice isn't.
+    pub fn import(&mut self, other: &Defs) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut names: Vec<&String> = other.claimed.keys().collect();
+        names.sort();
+        for name in names {
+            let claim = &other.claimed[name];
+            match self.claimed.get(name) {
+                Some(mine) if mine == claim => continue,
+                Some(mine) => {
+                    problems.push(format!(
+                        "`{name}` is {} on {}, and already {} on {}: a name means one thing",
+                        claim.what,
+                        claim.place(),
+                        mine.what,
+                        mine.place()
+                    ));
+                    continue;
+                }
+                None => {}
+            }
+            self.claimed.insert(name.clone(), claim.clone());
+            if let Some(found) = other.refs.get(name) {
+                Rc::make_mut(&mut self.refs).insert(name.clone(), found.clone());
+            }
+            if let Some(sig) = other.functions.get(name) {
+                self.functions.insert(name.clone(), sig.clone());
+            }
+        }
+        problems
     }
 }
 

@@ -240,7 +240,13 @@ impl Server {
         let Some(source) = self.file(uri) else {
             return Ok(());
         };
-        self.send_diagnostics(uri.clone(), diagnose::diagnose(&source))
+        let open = self
+            .files
+            .values()
+            .filter_map(|(uri, text)| Some((diagnose::clean(&diagnose::uri_path(uri.as_str())?), text.clone())))
+            .collect();
+        let path = diagnose::uri_path(uri.as_str());
+        self.send_diagnostics(uri.clone(), diagnose::diagnose(&source, path.as_deref(), &open))
     }
 
     fn send_diagnostics(

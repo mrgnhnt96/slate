@@ -67,6 +67,12 @@
 //! Selectors are [`crate::select`]'s, written straight into the line. A
 //! problem names its line and column, and every problem in the file is
 //! found at once: a file with any is not run.
+//!
+//! `import "helpers.slate"` takes in another file's functions, screens and
+//! aliases, and the ones it imports: a file of only those, no tests and no
+//! app block. [`parse_with`] reads the files through a [`Loader`], and
+//! takes a global file every test file imports first. An imported
+//! function's lines keep their own file's numbers ([`Function::from`]).
 
 mod condition;
 mod cursor;
@@ -77,6 +83,7 @@ pub mod values;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -108,6 +115,9 @@ pub struct Name {
     pub kind: NameKind,
     /// The line that defines it.
     pub line: usize,
+    /// The file that defines it, when that's one the test's file imports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// The selector it stands for; a function has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector: Option<String>,
@@ -131,6 +141,42 @@ pub struct Function {
     /// The line `fn` is on.
     pub line: usize,
     pub lines: Vec<Line>,
+    /// The file it's in, when that's one the file read imports: its lines'
+    /// numbers are that file's.
+    pub from: Option<Arc<Imported>>,
+}
+
+/// A file another imports, as its functions keep it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Imported {
+    /// The file's name, as the [`Loader`] gave it.
+    pub file: String,
+    /// The screens, fields and aliases its lines name, by line.
+    pub names: BTreeMap<usize, Vec<Name>>,
+}
+
+/// A file `import "path"` names, read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    /// What problems and reports call it, and what tells files apart: one
+    /// name imported twice is read once.
+    pub name: String,
+    pub text: String,
+}
+
+/// Reads the files a `.slate` file imports.
+pub trait Loader {
+    /// The file `import "path"` names, written in the file called `from`.
+    fn load(&mut self, from: &str, path: &str) -> Result<Source, String>;
+}
+
+/// A file read on its own: it imports nothing.
+struct NoImports;
+
+impl Loader for NoImports {
+    fn load(&mut self, _: &str, _: &str) -> Result<Source, String> {
+        Err("this file is read on its own here, so it can't import another".into())
+    }
 }
 
 /// A function's parameter, and the value it takes when a call leaves it out.
@@ -286,16 +332,125 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Reads a `.slate` file's text, giving every problem in it.
+/// Reads a `.slate` file's text, giving every problem in it. It can't
+/// import: [`parse_with`] reads a file that does.
 pub fn parse(text: &str) -> Result<File, Vec<Error>> {
-    // Screens, aliases and functions first, for every test to use.
-    let mut first = Reader::new(text, Defs::default());
+    parse_with("", text, None, &mut NoImports)
+}
+
+/// Reads a `.slate` file's text, called `name`, and the files it imports
+/// through `loader`, giving every problem in it. `global` is a file it
+/// imports before its own: the project's global file. A problem in a file
+/// it imports is told at the line that imports it.
+pub fn parse_with(name: &str, text: &str, global: Option<Source>, loader: &mut dyn Loader) -> Result<File, Vec<Error>> {
+    let mut importer = Importer { loader, read: HashMap::new(), reading: vec![name.to_owned()] };
+    let (file, _, errors) = read(text, None, global, &mut importer);
+    if errors.is_empty() { Ok(file) } else { Err(errors) }
+}
+
+/// What an imported file gives the files that import it.
+struct Library {
+    defs: Defs,
+    functions: Vec<Function>,
+    /// Its problems, each `name:line:column: …`. What it defines still
+    /// counts, so a file that imports it is told of them once, at the import.
+    problems: Vec<String>,
+}
+
+/// Reads the files a file imports, and the files those do, each once.
+struct Importer<'l> {
+    loader: &'l mut dyn Loader,
+    /// Each file read, by name, or its problems.
+    read: HashMap<String, Result<Rc<Library>, Vec<String>>>,
+    /// The files being read, the first the one asked for.
+    reading: Vec<String>,
+}
+
+impl Importer<'_> {
+    /// The file `import "path"` names in the file being read.
+    fn import(&mut self, path: &str) -> Result<Rc<Library>, Vec<String>> {
+        let from = self.reading.last().cloned().unwrap_or_default();
+        let source = self.loader.load(&from, path).map_err(|problem| vec![problem])?;
+        self.library(source)
+    }
+
+    fn library(&mut self, source: Source) -> Result<Rc<Library>, Vec<String>> {
+        let name = source.name;
+        if let Some(at) = self.reading.iter().position(|reading| *reading == name) {
+            let circle: Vec<&str> =
+                self.reading[at..].iter().map(String::as_str).chain(std::iter::once(name.as_str())).collect();
+            return Err(vec![format!(
+                "{name} imports itself ({}): files can't import in a circle",
+                circle.join(" → ")
+            )]);
+        }
+        if let Some(read) = self.read.get(&name) {
+            return read.clone();
+        }
+        self.reading.push(name.clone());
+        let read = read(&source.text, Some(Rc::from(name.as_str())), None, self);
+        self.reading.pop();
+        let (file, defs, errors) = read;
+        let from = Arc::new(Imported { file: name.clone(), names: file.names });
+        let functions = file
+            .functions
+            .into_iter()
+            .map(|function| Function { from: function.from.or_else(|| Some(from.clone())), ..function })
+            .collect();
+        let problems = errors.iter().map(|error| format!("{name}:{error}")).collect();
+        let library = Ok(Rc::new(Library { defs, functions, problems }));
+        self.read.insert(name, library.clone());
+        library
+    }
+}
+
+/// Reads a file: the one asked for, or one it imports (`library`, by name).
+/// Gives what it defines too, for a file that imports it, and its problems.
+fn read(
+    text: &str,
+    library: Option<Rc<str>>,
+    global: Option<Source>,
+    importer: &mut Importer,
+) -> (File, Defs, Vec<Error>) {
+    let mut first = Reader::new(text, Defs::of(library.clone()));
+    let mut imported = Vec::new();
+    if let Some(global) = global {
+        let name = global.name.clone();
+        let problems = match importer.library(global) {
+            Ok(found) => {
+                imported.extend(found.functions.iter().cloned());
+                let mut problems = found.problems.clone();
+                problems.extend(first.defs.import(&found.defs));
+                problems
+            }
+            Err(problems) => problems,
+        };
+        for problem in problems {
+            let error = first.line_error(1, format!("the global file {name}: {problem}"));
+            first.errors.push(Error { column: 1, ..error });
+        }
+    }
+    // What the file imports, then its own screens, aliases and functions,
+    // for every test to use.
+    first.imports(importer, &mut imported);
+    first.lines = text.lines().enumerate().peekable();
     first.definitions();
     let mut reader = Reader::new(text, first.defs);
     reader.errors = first.errors;
     let mut file = File { app: None, tests: Vec::new(), functions: Vec::new(), names: BTreeMap::new() };
     while let Some(mut cursor) = reader.next_line() {
         match cursor.peek_word() {
+            // Read already.
+            Some("import") => {}
+            Some(word @ ("test" | "app")) if library.is_some() => {
+                let what = if word == "test" { "a test" } else { "the app block" };
+                reader.errors.push(cursor.error(format!(
+                    "{what} goes in a file that's run, not one that's imported: this file holds fn, screen, alias and import"
+                )));
+                if cursor.code().ends_with('{') {
+                    reader.skip_block();
+                }
+            }
             // Read already.
             Some("screen") => {
                 if cursor.code().ends_with('{') {
@@ -337,7 +492,7 @@ pub fn parse(text: &str) -> Result<File, Vec<Error>> {
                 let error = if cursor.code() == "}" {
                     cursor.error("this } closes nothing")
                 } else {
-                    cursor.expected("a test (test \"name\" {), the app block (app {), fn, screen or alias")
+                    cursor.expected("a test (test \"name\" {), the app block (app {), fn, screen, alias or import")
                 };
                 reader.errors.push(error);
             }
@@ -346,14 +501,11 @@ pub fn parse(text: &str) -> Result<File, Vec<Error>> {
     for (line, message) in recursion(&file.functions) {
         reader.errors.push(reader.line_error(line, message));
     }
-    if reader.errors.is_empty() {
-        file.names = reader.defs.refs.used();
-        Ok(file)
-    } else {
-        reader.errors.sort_by_key(|error| (error.line, error.column));
-        reader.errors.dedup();
-        Err(reader.errors)
-    }
+    file.functions.extend(imported);
+    file.names = reader.defs.refs.used();
+    reader.errors.sort_by_key(|error| (error.line, error.column));
+    reader.errors.dedup();
+    (file, reader.defs, reader.errors)
 }
 
 /// The calls in `lines`, in blocks too: each function's name and line.
@@ -540,6 +692,54 @@ impl<'a> Reader<'a> {
         Some(Test { name, tags, line, lines })
     }
 
+    /// Before the rest: each `import "path"`, its file read and what it
+    /// defines taken in, its functions put in `functions`.
+    fn imports(&mut self, importer: &mut Importer, functions: &mut Vec<Function>) {
+        while let Some(mut cursor) = self.next_line() {
+            if cursor.peek_word() != Some("import") {
+                if starts_block(cursor.code()) {
+                    self.skip_block();
+                }
+                continue;
+            }
+            cursor.eat("import");
+            let at = cursor.here();
+            let path = cursor.string("the file's path in quotes, like import \"helpers.slate\"").and_then(|path| {
+                cursor.end()?;
+                Ok(path)
+            });
+            let problems = match path {
+                Err(error) => {
+                    self.errors.push(error);
+                    continue;
+                }
+                Ok(path) => match importer.import(&path) {
+                    Ok(found) => {
+                        functions.extend(
+                            found
+                                .functions
+                                .iter()
+                                .filter(|function| {
+                                    !functions
+                                        .iter()
+                                        .any(|had: &Function| had.name == function.name && had.from == function.from)
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                        );
+                        let mut problems = found.problems.clone();
+                        problems.extend(self.defs.import(&found.defs));
+                        problems
+                    }
+                    Err(problems) => problems,
+                },
+            };
+            for problem in problems {
+                self.errors.push(cursor.error_at(at, problem));
+            }
+        }
+    }
+
     /// The first pass: the file's screens, aliases and functions' names and
     /// parameters, so every test and function can use them wherever they
     /// are. Their problems are this pass's; the rest is read after.
@@ -613,6 +813,7 @@ impl<'a> Reader<'a> {
             path: names[0].1.clone(),
             kind: NameKind::Alias,
             line: cursor.line(),
+            file: self.defs.file.clone(),
             selector,
             fields: Default::default(),
         });
@@ -635,7 +836,7 @@ impl<'a> Reader<'a> {
             cursor.end()?;
             Default::default()
         };
-        let found = Rc::new(Ref { path, kind: NameKind::Screen, line, selector, fields });
+        let found = Rc::new(Ref { path, kind: NameKind::Screen, line, file: self.defs.file.clone(), selector, fields });
         self.define(cursor, &names, "screen", &found);
         Ok(())
     }
@@ -683,7 +884,8 @@ impl<'a> Reader<'a> {
                 }
                 Default::default()
             };
-            let found = Rc::new(Ref { path: full, kind: NameKind::Field, line, selector, fields: inner });
+            let file = reader.defs.file.clone();
+            let found = Rc::new(Ref { path: full, kind: NameKind::Field, line, file, selector, fields: inner });
             for (at, name) in names {
                 if let Some(first) = lines.get(&name) {
                     reader
@@ -717,10 +919,12 @@ impl<'a> Reader<'a> {
         let mut names = Names::default();
         for param in &params {
             if let Some((what, at)) = self.defs.claimant(&param.name) {
-                self.errors.push(self.line_error(
-                    line,
-                    format!("parameter `{}` is {what} (line {at}); call it something else", param.name),
-                ));
+                self.errors.push(
+                    self.line_error(
+                        line,
+                        format!("parameter `{}` is {what} ({at}); call it something else", param.name),
+                    ),
+                );
             }
             names.add(&param.name);
         }
@@ -728,7 +932,7 @@ impl<'a> Reader<'a> {
         if let Err((line, message)) = statement::check_names(&lines) {
             self.errors.push(self.line_error(line, message));
         }
-        Some(Function { name, params, line, lines })
+        Some(Function { name, params, line, lines, from: None })
     }
 
     /// A body's lines up to its `}`: statements, calls and blocks.
@@ -794,10 +998,8 @@ impl<'a> Reader<'a> {
                 let name_at = cursor.here();
                 if let Some((what, line)) = cursor.peek_word().and_then(|name| self.defs.claimant(name)) {
                     let name = cursor.peek_word().unwrap_or_default();
-                    return Err(cursor.error_at(
-                        name_at,
-                        format!("`{name}` is {what} (line {line}); call the variable something else"),
-                    ));
+                    return Err(cursor
+                        .error_at(name_at, format!("`{name}` is {what} ({line}); call the variable something else")));
                 }
             } else if cursor.next_is("(") && !defs::TAKEN.contains(&word) {
                 return Ok(vec![self.call(cursor, word, at, &ctx.names)?]);
@@ -813,7 +1015,7 @@ impl<'a> Reader<'a> {
             let mut known: Vec<&str> = self.defs.functions.keys().map(String::as_str).collect();
             known.sort_unstable();
             let known = if known.is_empty() { "none".to_owned() } else { known.join(", ") };
-            return Err(cursor.error_at(at, format!("`{name}` isn't a function (this file's: {known})")));
+            return Err(cursor.error_at(at, format!("`{name}` isn't a function (there are: {known})")));
         };
         cursor.expect_mark("(")?;
         let mut args = Vec::new();
@@ -1015,8 +1217,9 @@ fn block_header(cursor: &mut Cursor, ctx: &mut Ctx, defs: &Defs) -> Result<Flow,
                 );
             }
             if let Some((what, line)) = defs.claimant(&var) {
-                return Err(cursor
-                    .error_at(var_at, format!("`{var}` is {what} (line {line}); call the variable something else")));
+                return Err(
+                    cursor.error_at(var_at, format!("`{var}` is {what} ({line}); call the variable something else"))
+                );
             }
             cursor.expect("in")?;
             let over = if cursor.peek_mark("[") || values::starts_value(cursor, &ctx.names) {
@@ -1133,5 +1336,7 @@ fn app_line(app: &mut App, cursor: &mut Cursor) -> Result<(), Error> {
 
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod import_tests;
 #[cfg(test)]
 mod tests;

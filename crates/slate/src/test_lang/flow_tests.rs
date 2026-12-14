@@ -157,7 +157,7 @@ fn function_problems() {
     let call = |line: &str| first_error(&format!("{defs}test \"t\" {{\n  {line}\n}}\n"));
     assert_eq!(call("go()").message, "go takes 1 to 2 arguments (a, b), not 0");
     assert_eq!(call("go(1, 2, 3)").message, "go takes 1 to 2 arguments (a, b), not 3");
-    assert_eq!(call("gone(1)").message, "`gone` isn't a function (this file's: go)");
+    assert_eq!(call("gone(1)").message, "`gone` isn't a function (there are: go)");
     assert!(call("go(1").message.starts_with("expected `,`"), "{}", call("go(1").message);
     assert!(call("go(nope)").message.starts_with("`nope` isn't a variable here"));
     assert!(first_error("fn go(a = 1, b) {\n}\n").message.contains("without a default can't come after"));

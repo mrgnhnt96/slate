@@ -1,33 +1,115 @@
 //! `.slate` test files (`slate::test_lang`) read into the run's tests: each
 //! `test` block a test, and the `app` block a settings layer above
-//! slate.toml.
+//! slate.toml. A file's `import "path"` is read from its folder, and the
+//! project's global file (`global.slate` beside its slate.toml) is imported
+//! by every test file.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use slate::test_lang::{self, Action, Video};
+use slate::test_lang::{self, Action, Loader, Source, Video};
 
-use crate::config::{AppFile, File, Layer};
+use crate::config::{self, AppFile, File, Layer};
 use crate::record::Encoding;
-use crate::run::{Function, Item, Line, Test};
+use crate::run::{Expand, Function, Item, Line, Test, unexpanded};
 
 /// The extension of a test file.
 pub const EXTENSION: &str = "slate";
+
+/// The file beside a project's slate.toml that every test file imports.
+pub const GLOBAL_FILE: &str = "global.slate";
 
 /// Whether `path` is a `.slate` test file.
 pub fn is_test_file(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == EXTENSION)
 }
 
-/// Reads a `.slate` file's text (its `${…}` filled in) as tests. A problem
-/// names the file, line and column, and shows the line: every problem in
-/// the file at once.
-pub fn tests(path: &Path, text: &str) -> Result<Vec<Test>, String> {
+/// Reads the `.slate` file at `path`, `text` its text, with the files it
+/// imports and the project's global file, each with its `${…}` filled in by
+/// `expand`. A problem names the file, line and column, and shows the line:
+/// every problem in the file at once.
+fn parse(path: &Path, text: &str, expand: Expand) -> Result<test_lang::File, String> {
     let file = path.display().to_string();
-    let parsed = test_lang::parse(text).map_err(|errors| {
+    let global = global(path, &mut *expand).map_err(|problem| format!("{file}: {problem}"))?;
+    let mut disk = Disk { expand };
+    test_lang::parse_with(&named(path).display().to_string(), text, global, &mut disk).map_err(|errors| {
         errors.iter().map(|error| format!("{file}:{}", error.pointed())).collect::<Vec<_>>().join("\n")
-    })?;
+    })
+}
+
+/// Reads imported files from disk, each from the folder of the file that
+/// imports it.
+struct Disk<'e> {
+    expand: &'e mut dyn FnMut(&Path, &str) -> Result<String, String>,
+}
+
+impl Loader for Disk<'_> {
+    fn load(&mut self, from: &str, path: &str) -> Result<Source, String> {
+        let folder = Path::new(from).parent().unwrap_or(Path::new(""));
+        read(&named(&folder.join(path)), &mut *self.expand)
+    }
+}
+
+/// The file at `path` (as [`named`] names it), its `${…}` filled in.
+fn read(path: &Path, expand: &mut dyn FnMut(&Path, &str) -> Result<String, String>) -> Result<Source, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    let text = expand(path, &text).map_err(|problem| format!("{}: {problem}", path.display()))?;
+    Ok(Source { name: path.display().to_string(), text })
+}
+
+/// The global file of the project the file at `path` is in: `global.slate`
+/// beside the nearest slate.toml, when there is one and it isn't `path`.
+fn global(
+    path: &Path,
+    expand: &mut dyn FnMut(&Path, &str) -> Result<String, String>,
+) -> Result<Option<Source>, String> {
+    let Some(project) = std::path::absolute(path).ok().and_then(|path| config::find_project(path.parent()?)) else {
+        return Ok(None);
+    };
+    let global = project.with_file_name(GLOBAL_FILE);
+    let same =
+        std::fs::canonicalize(&global).ok().is_some_and(|global| std::fs::canonicalize(path).ok() == Some(global));
+    if !global.is_file() || same {
+        return Ok(None);
+    }
+    read(&named(&global), expand).map(Some)
+}
+
+/// What files call the file at `path`: `.` and `..` worked out, and from the
+/// current folder when it's in it. One file gets one name.
+fn named(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut clean = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            part => clean.push(part),
+        }
+    }
+    match std::env::current_dir() {
+        Ok(current) => clean.strip_prefix(&current).map(Path::to_owned).unwrap_or(clean),
+        Err(_) => clean,
+    }
+}
+
+/// How many functions the `.slate` file at `path` defines, when it's one
+/// that reads and has no tests: a file others import. None for any other.
+pub fn library(path: &Path) -> Option<usize> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let parsed = parse(path, &text, &mut unexpanded).ok()?;
+    (parsed.tests.is_empty() && parsed.app.is_none())
+        .then(|| parsed.functions.iter().filter(|function| function.from.is_none()).count())
+}
+
+/// Reads a `.slate` file's text (its `${…}` filled in) as tests: see
+/// [`parse`]. `expand` fills in the files it imports.
+pub fn tests(path: &Path, text: &str, expand: Expand) -> Result<Vec<Test>, String> {
+    let file = path.display().to_string();
+    let parsed = parse(path, text, expand)?;
     if parsed.tests.is_empty() {
         return Err(format!("{file}: no tests in it; a test reads test \"name\" {{ with its steps on the lines after"));
     }
@@ -36,7 +118,12 @@ pub fn tests(path: &Path, text: &str) -> Result<Vec<Test>, String> {
             .functions
             .into_iter()
             .map(|function| {
-                let held = Function { params: function.params, line: function.line, lines: lines(function.lines) };
+                let held = Function {
+                    params: function.params,
+                    line: function.line,
+                    lines: lines(function.lines),
+                    from: function.from,
+                };
                 (function.name, held)
             })
             .collect(),
@@ -93,7 +180,8 @@ pub fn app_layer(path: &Path) -> Option<Layer> {
     if !is_test_file(path) {
         return None;
     }
-    let app = test_lang::parse(&std::fs::read_to_string(path).ok()?).ok()?.app?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let app = parse(path, &text, &mut unexpanded).ok()?.app?;
     let (program, args) = app.run.unzip();
     let app = AppFile {
         path: program,
@@ -116,7 +204,7 @@ mod tests {
     #[test]
     fn each_test_block_is_a_test_with_its_tags_lines_and_json_steps() {
         let text = "test \"one\" @smoke {\n  tap #send\n  record \"r\" as mp4\n  stop record \"r\"\n}\n\ntest \"two\" {\n  type \"hi\" into #m\n}\n";
-        let tests = tests(Path::new("dir/a.slate"), text).unwrap();
+        let tests = tests(Path::new("dir/a.slate"), text, &mut unexpanded).unwrap();
         let [one, two] = &tests[..] else { panic!("{tests:?}") };
         assert_eq!(
             (one.name.as_str(), one.tags.as_slice(), one.file.as_str()),
@@ -135,12 +223,12 @@ mod tests {
 
     #[test]
     fn problems_name_the_file_line_and_column() {
-        let said = tests(Path::new("a.slate"), "test \"t\" {\n  wiggle\n  click\n}\n").unwrap_err();
+        let said = tests(Path::new("a.slate"), "test \"t\" {\n  wiggle\n  click\n}\n", &mut unexpanded).unwrap_err();
         let lines: Vec<&str> = said.lines().collect();
         assert!(lines[0].starts_with("a.slate:2:3: `wiggle` isn't a step"), "{said}");
         assert_eq!(lines[1..3], ["    wiggle", "    ^"]);
         assert!(lines[3].starts_with("a.slate:3:8: expected a selector"), "{said}");
-        assert!(tests(Path::new("a.slate"), "// nothing\n").unwrap_err().contains("no tests in it"));
+        assert!(tests(Path::new("a.slate"), "// nothing\n", &mut unexpanded).unwrap_err().contains("no tests in it"));
     }
 
     #[test]
@@ -155,8 +243,45 @@ mod tests {
         assert_eq!(layer.file.app.args, Some(vec!["--sample".to_owned()]));
         assert_eq!(layer.file.app.size.as_deref(), Some("800x500"));
         assert_eq!(layer.file.app.env, Some(BTreeMap::from([("A".to_owned(), "1".to_owned())])));
+        // A file that imports still has its app block read.
+        std::fs::write(dir.path().join("h.slate"), "fn f() {\n  tap #a\n}\n").unwrap();
+        std::fs::write(&path, format!("import \"h.slate\"\n{text}")).unwrap();
+        assert_eq!(app_layer(&path).unwrap().file.app.path.as_deref(), Some("bin/app"));
         std::fs::write(&path, "test \"t\" {\n}\n").unwrap();
         assert_eq!(app_layer(&path), None);
         assert_eq!(app_layer(&dir.path().join("t.json")), None);
+    }
+
+    #[test]
+    fn imports_and_the_global_file_have_their_variables_filled_in() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("slate.toml"), "").unwrap();
+        std::fs::write(dir.path().join(GLOBAL_FILE), "alias who = #${WHO}\n").unwrap();
+        std::fs::create_dir(dir.path().join("t")).unwrap();
+        std::fs::write(dir.path().join("t/h.slate"), "fn greet() {\n  type \"${HI}\"\n}\n").unwrap();
+        let path = dir.path().join("t/a.slate");
+        let text = "import \"./h.slate\"\ntest \"t\" {\n  greet()\n  tap who\n}\n";
+        std::fs::write(&path, text).unwrap();
+        let mut seen = Vec::new();
+        let mut expand = |file: &Path, text: &str| {
+            seen.push(file.file_name().unwrap().to_string_lossy().into_owned());
+            Ok(text.replace("${WHO}", "ann").replace("${HI}", "hello"))
+        };
+        let test = tests(&path, text, &mut expand).unwrap().remove(0);
+        seen.sort();
+        assert_eq!(seen, [GLOBAL_FILE, "h.slate"]);
+        let greet = &test.functions["greet"];
+        assert!(greet.from.as_ref().unwrap().file.ends_with("t/h.slate"), "{greet:?}");
+        assert_eq!(greet.lines[0].item, Item::Step(Step::Type("hello".into())));
+        assert!(format!("{:?}", test.lines[1].item).contains("ann"), "{:?}", test.lines[1]);
+
+        // The global file isn't imported into itself, and a variable it
+        // can't fill in names the file.
+        assert!(library(&dir.path().join(GLOBAL_FILE)) == Some(0));
+        let said = tests(&path, text, &mut |file: &Path, text: &str| {
+            if file.ends_with("h.slate") { Err("HI isn't set".into()) } else { Ok(text.to_owned()) }
+        })
+        .unwrap_err();
+        assert!(said.contains("h.slate: HI isn't set"), "{said}");
     }
 }
