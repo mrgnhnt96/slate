@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 use slate::steps::{self, Compare, NodeValue, SetValue, Step};
 use slate::test_lang::values::{Eval, Expr, Statement};
-use slate::test_lang::{Flow, Imported, Name, NameKind, Over, Param};
+use slate::test_lang::{Flow, Imported, Name, NameKind, Over, Param, When};
 use slate::wire::Info;
 
 use crate::DriveArgs;
@@ -98,6 +98,21 @@ pub struct Function {
     pub from: Option<Arc<Imported>>,
 }
 
+/// A `.slate` file's `before` or `after` block, which plays around its
+/// tests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hook {
+    pub when: When,
+    /// The line `before` or `after` is on.
+    pub line: usize,
+    pub lines: Vec<Line>,
+    /// The file it's in, when that's one the test's file imports: its lines
+    /// are that file's.
+    pub from: Option<Arc<Imported>>,
+    /// The global file's: its `all` blocks go around the app's whole run.
+    pub global: bool,
+}
+
 /// An item and the line of the file it starts on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
@@ -124,6 +139,8 @@ pub struct Test {
     pub functions: Arc<BTreeMap<String, Function>>,
     /// The screens, fields and aliases its `.slate` file's lines name, by line.
     pub names: Arc<BTreeMap<usize, Vec<Name>>>,
+    /// The `before` and `after` blocks it plays in, outermost first.
+    pub hooks: Arc<Vec<Hook>>,
 }
 
 impl Test {
@@ -237,6 +254,7 @@ fn read_with(path: &Path, expand: Expand) -> Result<Vec<Test>, Unread> {
         expanded,
         functions: Default::default(),
         names: Default::default(),
+        hooks: Default::default(),
     }])
 }
 
@@ -424,8 +442,56 @@ pub struct Options {
     pub seed: u64,
 }
 
-/// Plays one test through an app's server. `dir` gets what its steps save,
-/// `out` (the run folder) what Slate saves by itself, in `captures/`.
+/// How much of the app's tests a test starts or ends: which `all` hooks
+/// play around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Span {
+    /// Neither: tests of its file come before it (or after it) on the app.
+    Neither,
+    /// Its file's tests on the app: its file's `all` hooks and its imports'.
+    File,
+    /// The app's whole run: the global file's too.
+    Run,
+}
+
+impl Span {
+    /// Whether `hook`, an `all` one, plays at this edge.
+    fn covers(self, hook: &Hook) -> bool {
+        match self {
+            Span::Neither => false,
+            Span::File => !hook.global,
+            Span::Run => true,
+        }
+    }
+}
+
+/// Where a test is among the tests its app plays, for the `all` hooks.
+pub struct Around<'a> {
+    /// The tests it's the first of: its before all blocks play first.
+    pub first: Span,
+    /// Asked once its test and after each blocks have played: the tests it's
+    /// the last of, whose after all blocks play then.
+    pub last: &'a mut dyn FnMut() -> Span,
+    /// A before all block that failed on the app earlier, which this test
+    /// can't play without: why it doesn't.
+    pub broken: Option<Problem>,
+    /// Set when a before all block fails in this test: whether it's the
+    /// global file's, and why the tests after it don't play.
+    pub broke: Option<(bool, Problem)>,
+    /// Set once the hooks around the test began: the app answered.
+    pub played: bool,
+}
+
+impl Around<'_> {
+    /// A test on an app of its own: the first and last of everything.
+    pub fn alone(last: &mut dyn FnMut() -> Span) -> Around<'_> {
+        Around { first: Span::Run, last, broken: None, broke: None, played: false }
+    }
+}
+
+/// Plays one test through an app's server, inside its hooks. `dir` gets what
+/// its steps save, `out` (the run folder) what Slate saves by itself, in
+/// `captures/`.
 pub fn play<W: Write>(
     client: &Client,
     test: &Test,
@@ -433,6 +499,7 @@ pub fn play<W: Write>(
     out: &Path,
     options: &Options,
     reporter: &mut Reporter<'_, W>,
+    around: &mut Around<'_>,
 ) -> TestReport {
     let started = Instant::now();
     let mut report = test.report();
@@ -442,25 +509,29 @@ pub fn play<W: Write>(
     // Time spent paused at a breakpoint isn't the test's.
     let mut paused = Duration::ZERO;
     match prepare(client, test, dir) {
-        Err((step, problem)) => {
-            if let Some(step) = step.and_then(|index| report.steps.get_mut(index - 1)) {
-                step.status = problem.status();
-                step.problem = Some(problem.clone());
-            }
-            report.fail(problem, step);
-        }
-        Ok(info) => {
+        Err(problem) => report.fail(problem, None),
+        Ok((info, refused)) => {
             report.app = Some(info.describe());
             let baselines = Baselines::of(&test.path, &info, options.update_baselines);
-            if options.record {
+            if options.record && refused.is_none() {
                 let path = captures.join(format!("{}.{}", test.name, options.encoding.extension()));
                 if let Err(problem) = recorder.start(&test.name, path, options.encoding) {
                     report.warnings.push(format!("not recorded: {problem}"));
                 }
             }
             // Steps go in the report as they play: a block's or a function's
-            // lines as many times as they do.
-            report.steps.clear();
+            // lines as many times as they do. A test the app can't play has
+            // them all, skipped but for the one it can't.
+            match &refused {
+                None => report.steps.clear(),
+                Some((index, problem)) => {
+                    if let Some(step) = report.steps.get_mut(index - 1) {
+                        step.status = problem.status();
+                        step.problem = Some(problem.clone());
+                    }
+                    report.fail(problem.clone(), Some(*index));
+                }
+            }
             let mut player = Player {
                 client,
                 info: &info,
@@ -482,19 +553,11 @@ pub fn play<W: Write>(
             if let Some(walk) = &options.walk {
                 walk.see(client, &format!("at the start of {}", test.name));
             }
-            let result = player.lines(&test.lines);
+            let stopped = player.around(around, refused.is_none());
             paused = player.paused;
-            if let Err((index, fail)) = result {
-                if fail.stopped {
-                    report.status = Status::Skipped;
-                    report.warnings.push("stopped by the debugger".into());
-                } else {
-                    report.fail(fail.problem, fail.step);
-                }
-                for line in test.lines[index + 1..].iter().filter(|line| !is_handler(line)) {
-                    let index = report.steps.len() + 1;
-                    report.steps.push(StepReport::new(index, line.item.describe(), Some(line.line), Status::Skipped));
-                }
+            if stopped {
+                report.status = Status::Skipped;
+                report.warnings.push("stopped by the debugger".into());
             }
         }
     }
@@ -516,8 +579,8 @@ pub fn play<W: Write>(
 }
 
 impl Test {
-    /// Whether a line of this test or of a function it can call starts on
-    /// `breakpoint`.
+    /// Whether a line of this test, of a function it can call or of a hook
+    /// it plays in starts on `breakpoint`.
     fn plays(&self, breakpoint: &Breakpoint) -> bool {
         fn has(lines: &[Line], at: usize) -> bool {
             lines
@@ -527,14 +590,32 @@ impl Test {
         let file = |path: &Path| std::fs::canonicalize(path).ok();
         let at = file(&breakpoint.file);
         let here = file(&self.path) == at;
+        let mine = |from: &Option<Arc<Imported>>| match from {
+            Some(from) => file(Path::new(&from.file)) == at,
+            None => here,
+        };
         (here && has(&self.lines, breakpoint.line))
-            || self.functions.values().any(|function| {
-                let mine = match &function.from {
-                    Some(from) => file(Path::new(&from.file)) == at,
-                    None => here,
-                };
-                mine && has(&function.lines, breakpoint.line)
-            })
+            || self.functions.values().any(|function| mine(&function.from) && has(&function.lines, breakpoint.line))
+            || self.hooks.iter().any(|hook| mine(&hook.from) && has(&hook.lines, breakpoint.line))
+    }
+}
+
+/// How a test ended, as its after each blocks see it.
+fn status_text(status: Status) -> &'static str {
+    match status {
+        Status::Passed => "passed",
+        Status::Failed => "failed",
+        Status::Error => "error",
+        Status::Skipped => "skipped",
+    }
+}
+
+/// `the before each block (line 3)`, or `global.slate's before each block
+/// (line 3)` from a file the test's imports.
+fn hook_name(hook: &Hook) -> String {
+    match &hook.from {
+        Some(from) => format!("{}'s {} block (line {})", from.file, hook.when.as_str(), hook.line),
+        None => format!("the {} block (line {})", hook.when.as_str(), hook.line),
     }
 }
 
@@ -649,6 +730,142 @@ impl<W: Write> Player<'_, '_, W> {
             }
         }
         Ok(())
+    }
+
+    /// Plays the test inside its hooks: the before all blocks when it's the
+    /// app's first of their tests, the before each blocks, its lines, the
+    /// after each blocks (whatever happened) and the after all blocks when
+    /// it's the app's last. A failure is the test's; one after another is a
+    /// warning. Whether the debugger stopped it.
+    fn around(&mut self, around: &mut Around<'_>, playable: bool) -> bool {
+        around.played = true;
+        let test = self.test;
+        let hooks = test.hooks.clone();
+        let of = |when: When| hooks.iter().filter(move |hook| hook.when == when);
+        // Whether no before all failed on the app. A test the app can't play
+        // is in the report already: only the all blocks play around it.
+        let mut ready = true;
+        if let Some(problem) = around.broken.clone() {
+            if playable {
+                self.report.fail(problem, None);
+            }
+            ready = false;
+        }
+        if ready {
+            for hook in of(When::BeforeAll).filter(|hook| around.first.covers(hook)) {
+                if let Err(fail) = self.hook(hook) {
+                    if fail.stopped {
+                        return true;
+                    }
+                    let message =
+                        format!("not played: {} failed in {:?}: {}", hook_name(hook), test.name, fail.problem.message);
+                    let problem = match fail.problem.status() {
+                        Status::Failed => Problem::failure(message),
+                        _ => Problem::error(message),
+                    };
+                    around.broke = Some((hook.global, problem));
+                    if playable {
+                        self.report.fail(fail.problem, fail.step);
+                    } else {
+                        self.report.warnings.push(format!("{} failed too: {}", hook_name(hook), fail.problem.message));
+                    }
+                    ready = false;
+                    break;
+                }
+            }
+        }
+        if ready && playable {
+            // Where the test's lines that didn't play start.
+            let mut unplayed = None;
+            for hook in of(When::BeforeEach) {
+                if let Err(fail) = self.hook(hook) {
+                    if fail.stopped {
+                        return true;
+                    }
+                    self.report.fail(fail.problem, fail.step);
+                    unplayed = Some(0);
+                    break;
+                }
+            }
+            if unplayed.is_none()
+                && let Err((index, fail)) = self.lines(&test.lines)
+            {
+                if fail.stopped {
+                    return true;
+                }
+                self.report.fail(fail.problem, fail.step);
+                unplayed = Some(index + 1);
+            }
+            if let Some(from) = unplayed {
+                self.skip(&test.lines[from..]);
+            }
+            let after: Vec<&Hook> = of(When::AfterEach).collect();
+            for hook in after.into_iter().rev() {
+                if self.after(hook) {
+                    return true;
+                }
+            }
+        } else if playable {
+            self.skip(&test.lines);
+        }
+        let last = (around.last)();
+        let after: Vec<&Hook> = of(When::AfterAll).filter(|hook| last.covers(hook)).collect();
+        for hook in after.into_iter().rev() {
+            if self.after(hook) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The test's lines that didn't play, in the report as skipped.
+    fn skip(&mut self, lines: &[Line]) {
+        for line in lines.iter().filter(|line| !is_handler(line)) {
+            let index = self.report.steps.len() + 1;
+            self.report.steps.push(StepReport::new(index, line.item.describe(), Some(line.line), Status::Skipped));
+        }
+    }
+
+    /// Plays an after block: its failure is the test's when the test hadn't
+    /// failed, a warning when it had. Whether the debugger stopped it.
+    fn after(&mut self, hook: &Hook) -> bool {
+        match self.hook(hook) {
+            Ok(()) => false,
+            Err(fail) if fail.stopped => true,
+            Err(fail) => {
+                if self.report.status == Status::Passed {
+                    self.report.fail(fail.problem, fail.step);
+                } else {
+                    self.report.warnings.push(format!("{} failed too: {}", hook_name(hook), fail.problem.message));
+                }
+                false
+            }
+        }
+    }
+
+    /// Plays a hook's lines with variables of their own: an `each` one's
+    /// `test`, the test's name, file and tags, and in an after each how it
+    /// ended, as `status`.
+    fn hook(&mut self, hook: &Hook) -> Result<(), Fail> {
+        let mut vars = std::collections::HashMap::new();
+        if hook.when.each() {
+            let test = self.test;
+            let mut fields = vec![
+                ("name".to_owned(), Held::Text(test.name.clone())),
+                ("file".to_owned(), Held::Text(test.file.clone())),
+                ("tags".to_owned(), Held::List(test.tags.iter().cloned().map(Held::Text).collect())),
+            ];
+            if hook.when == When::AfterEach {
+                fields.push(("status".to_owned(), Held::Text(status_text(self.report.status).to_owned())));
+            }
+            vars.insert("test".to_owned(), Held::Record(fields));
+        }
+        let outer = self.scope.swap_vars(vars);
+        let file = std::mem::replace(&mut self.from, hook.from.clone());
+        let result = self.within(format!("{} › ", hook.when.as_str()), &hook.lines);
+        self.from = file;
+        self.scope.swap_vars(outer);
+        result
     }
 
     /// Plays `lines` with `context` before each of their steps.
@@ -1044,8 +1261,14 @@ fn sent(step: &Step, test_file: &Path) -> Step {
 
 /// Before the steps: the app answers, does every act form the steps need,
 /// and the folder for what they save is there. Gives which app answered.
-fn prepare(client: &Client, test: &Test, dir: &Path) -> Result<Info, (Option<usize>, Problem)> {
-    let info = client.info().map_err(|failure| (None, Problem::from(failure)))?;
+fn prepare(client: &Client, test: &Test, dir: &Path) -> Result<(Info, Option<(usize, Problem)>), Problem> {
+    let info = client.info().map_err(Problem::from)?;
+    std::fs::create_dir_all(dir).map_err(|error| Problem::error(format!("making {}: {error}", dir.display())))?;
+    Ok((info.clone(), refused(&info, test).err()))
+}
+
+/// The first of the test's lines with a step the app can't play, and why.
+fn refused(info: &Info, test: &Test) -> Result<(), (usize, Problem)> {
     for (index, line) in test.lines.iter().enumerate() {
         // A block's or a called function's steps are its line's.
         for item in test.leaves(std::slice::from_ref(line)) {
@@ -1061,13 +1284,11 @@ fn prepare(client: &Client, test: &Test, dir: &Path) -> Result<Info, (Option<usi
                 Item::Step(step) => Some(step),
                 _ => None,
             }) {
-                remote::check_form(&info, step).map_err(|problem| (Some(index + 1), problem))?;
+                remote::check_form(info, step).map_err(|problem| (index + 1, problem))?;
             }
         }
     }
-    std::fs::create_dir_all(dir)
-        .map_err(|error| (None, Problem::error(format!("making {}: {error}", dir.display()))))?;
-    Ok(info)
+    Ok(())
 }
 
 /// The shot Slate takes by itself after a test: when it failed, or after
@@ -1115,9 +1336,11 @@ impl Worker {
         out: &Path,
         options: &Options,
         reporter: &mut Reporter<'_, W>,
+        around: &mut Around<'_>,
     ) -> TestReport {
         match self {
-            Worker::Server { client, .. } => play(client, test, dir, out, options, reporter),
+            Worker::Server { client, .. } => play(client, test, dir, out, options, reporter, around),
+            // Each test has an app of its own.
             Worker::Launch(launch) => crate::drive::play(launch, test, dir, out, options, reporter),
         }
     }
@@ -1317,19 +1540,58 @@ fn play_all<'a>(
                 if let Worker::Server { wait, .. } = worker {
                     std::thread::sleep(Duration::from_millis(*wait));
                 }
-                loop {
-                    let index = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(test) = tests.get(index) else { break };
+                // The file of the app's last test, and a before all that
+                // failed on it: the global file's, or that file's.
+                let mut previous: Option<&str> = None;
+                let mut broken: Option<(bool, Problem)> = None;
+                let mut index = next.fetch_add(1, Ordering::SeqCst);
+                while let Some(test) = tests.get(index) {
+                    let first = match previous {
+                        None => Span::Run,
+                        Some(file) if file != test.file => Span::File,
+                        Some(_) => Span::Neither,
+                    };
+                    if first == Span::File && broken.as_ref().is_some_and(|(global, _)| !global) {
+                        broken = None;
+                    }
+                    // The app's last test of its file is the one before a
+                    // test of another file, so the next test is taken first.
+                    let mut taken = None;
+                    let mut last = || {
+                        let following = next.fetch_add(1, Ordering::SeqCst);
+                        taken = Some(following);
+                        match tests.get(following) {
+                            None => Span::Run,
+                            Some(other) if other.file != test.file => Span::File,
+                            Some(_) => Span::Neither,
+                        }
+                    };
+                    let mut around = Around {
+                        first,
+                        last: &mut last,
+                        broken: broken.as_ref().map(|(_, problem)| problem.clone()),
+                        broke: None,
+                        played: false,
+                    };
                     // One test keeps its files in the run folder; more get a folder each.
                     let dir = if tests.len() == 1 { out.to_owned() } else { out.join(&test.name) };
                     let mut reporter = reporter(if live { told() } else { Output::Held(Vec::new()) });
                     let report = if options.debug.as_ref().is_some_and(Debugger::stopped) {
                         not_played(test, &mut reporter)
                     } else {
-                        worker.play(test, &dir, out, options, &mut reporter)
+                        worker.play(test, &dir, out, options, &mut reporter, &mut around)
                     };
+                    if let Some(broke) = around.broke.take() {
+                        broken = Some(broke);
+                    }
+                    // A test whose app didn't answer began nothing on it.
+                    let played = around.played;
                     reporter.into_inner().release();
                     reports.lock().unwrap_or_else(|poison| poison.into_inner())[index] = Some(report);
+                    if played {
+                        previous = Some(&test.file);
+                    }
+                    index = taken.unwrap_or_else(|| next.fetch_add(1, Ordering::SeqCst));
                 }
             });
         }
@@ -1487,6 +1749,7 @@ mod tests {
             expanded: None,
             functions: Default::default(),
             names: Default::default(),
+            hooks: Default::default(),
         }
     }
 
@@ -1518,7 +1781,15 @@ mod tests {
     fn played(fake: &Fake, test: &Test, shots: Shots) -> (TestReport, tempfile::TempDir, String) {
         let out = tempfile::tempdir().unwrap();
         let mut reporter = Reporter::new(Format::Verbose, Vec::new());
-        let report = play(&Client::new(fake.port, "t"), test, out.path(), out.path(), &options(shots), &mut reporter);
+        let report = play(
+            &Client::new(fake.port, "t"),
+            test,
+            out.path(),
+            out.path(),
+            &options(shots),
+            &mut reporter,
+            &mut Around::alone(&mut || Span::Run),
+        );
         (report, out, String::from_utf8(reporter.into_inner()).unwrap())
     }
 
@@ -1536,12 +1807,28 @@ mod tests {
         let mut reporter = Reporter::new(Format::Verbose, Vec::new());
         let mut options = options(Shots::Never);
         let client = Client::new(fake.port, "t");
-        let report = play(&client, &test, dir.path(), dir.path(), &options, &mut reporter);
+        let report = play(
+            &client,
+            &test,
+            dir.path(),
+            dir.path(),
+            &options,
+            &mut reporter,
+            &mut Around::alone(&mut || Span::Run),
+        );
         assert_eq!(report.status, Status::Failed);
         assert_eq!(report.steps[0].saved, [Saved { kind: SavedKind::Shot, path: "home.png".into() }]);
 
         options.update_baselines = true;
-        let report = play(&client, &test, dir.path(), dir.path(), &options, &mut reporter);
+        let report = play(
+            &client,
+            &test,
+            dir.path(),
+            dir.path(),
+            &options,
+            &mut reporter,
+            &mut Around::alone(&mut || Span::Run),
+        );
         assert_eq!(report.status, Status::Passed);
         assert!(dir.path().join("baselines/flutter-ios/home.png").is_file());
         assert!(report.warnings[0].starts_with("saved the baseline "), "{:?}", report.warnings);
@@ -1713,8 +2000,15 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let redact = |text: &str| vars.redact(text);
         let mut reporter = Reporter::new(Format::Ndjson, Vec::new()).redacting(&redact);
-        let mut report =
-            play(&Client::new(fake.port, "t"), &test, out.path(), out.path(), &options(Shots::Never), &mut reporter);
+        let mut report = play(
+            &Client::new(fake.port, "t"),
+            &test,
+            out.path(),
+            out.path(),
+            &options(Shots::Never),
+            &mut reporter,
+            &mut Around::alone(&mut || Span::Run),
+        );
         let told = String::from_utf8(reporter.into_inner()).unwrap();
         assert!(!told.contains("hunter2"), "{told}");
         assert!(told.contains("***"), "{told}");
@@ -1804,8 +2098,15 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let mut reporter = Reporter::new(Format::Text, Vec::new());
         let client = Client::new(port, "t");
-        let report =
-            play(&client, &test(r#"[{"type": "a"}]"#), out.path(), out.path(), &options(Shots::Failure), &mut reporter);
+        let report = play(
+            &client,
+            &test(r#"[{"type": "a"}]"#),
+            out.path(),
+            out.path(),
+            &options(Shots::Failure),
+            &mut reporter,
+            &mut Around::alone(&mut || Span::Run),
+        );
         assert_eq!(report.problem.unwrap().kind, Kind::Error);
     }
 
@@ -1932,6 +2233,7 @@ mod tests {
             expanded: None,
             functions: Default::default(),
             names: Default::default(),
+            hooks: Default::default(),
         };
         assert!(server_ready(&test).unwrap_err().starts_with("s.json:1: step 1: a selector in until"));
     }
@@ -1939,3 +2241,5 @@ mod tests {
 
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod hook_tests;

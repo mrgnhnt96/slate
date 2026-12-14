@@ -12,7 +12,7 @@ use slate::test_lang::{self, Action, Loader, Source, Video};
 
 use crate::config::{self, AppFile, File, Layer};
 use crate::record::Encoding;
-use crate::run::{Expand, Function, Item, Line, Test, unexpanded};
+use crate::run::{Expand, Function, Hook, Item, Line, Test, unexpanded};
 
 /// The extension of a test file.
 pub const EXTENSION: &str = "slate";
@@ -129,6 +129,19 @@ pub fn tests(path: &Path, text: &str, expand: Expand) -> Result<Vec<Test>, Strin
             .collect(),
     );
     let names = Arc::new(parsed.names);
+    let hooks: Arc<Vec<Hook>> = Arc::new(
+        parsed
+            .hooks
+            .into_iter()
+            .map(|hook| Hook {
+                when: hook.when,
+                line: hook.line,
+                lines: lines(hook.lines),
+                from: hook.from,
+                global: hook.global,
+            })
+            .collect(),
+    );
     parsed
         .tests
         .into_iter()
@@ -142,6 +155,7 @@ pub fn tests(path: &Path, text: &str, expand: Expand) -> Result<Vec<Test>, Strin
                 expanded: None,
                 functions: functions.clone(),
                 names: names.clone(),
+                hooks: hooks.clone(),
             };
             // An app slate launches reads its steps as JSON.
             let steps = serde_json::to_string_pretty(&test.steps()).map_err(|error| format!("{file}: {error}"))?;

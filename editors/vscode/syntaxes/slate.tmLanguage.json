@@ -96,6 +96,17 @@
           }
         },
         {
+          "match": "^\\s*(before|after)\\s+(all|each)\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.other.test.slate"
+            },
+            "2": {
+              "name": "keyword.other.test.slate"
+            }
+          }
+        },
+        {
           "match": "^\\s*(import)\\s+(\"(?:[^\"\\\\]|\\\\.)*\")",
           "captures": {
             "1": {

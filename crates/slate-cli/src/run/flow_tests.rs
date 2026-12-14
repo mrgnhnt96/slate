@@ -10,13 +10,13 @@ use super::*;
 use crate::fake::{self, Fake, Reply};
 use crate::report::Format;
 
-fn test(text: &str) -> Test {
+pub(super) fn test(text: &str) -> Test {
     crate::lang::tests(Path::new("t.slate"), text, &mut crate::run::unexpanded)
         .unwrap_or_else(|problem| panic!("{problem}"))
         .remove(0)
 }
 
-fn played(fake: &Fake, test: &Test) -> (TestReport, String) {
+pub(super) fn played(fake: &Fake, test: &Test) -> (TestReport, String) {
     let out = tempfile::tempdir().unwrap();
     let options = Options {
         shots: Shots::Never,
@@ -29,16 +29,24 @@ fn played(fake: &Fake, test: &Test) -> (TestReport, String) {
         seed: 0,
     };
     let mut reporter = Reporter::new(Format::Verbose, Vec::new());
-    let report = play(&Client::new(fake.port, "t"), test, out.path(), out.path(), &options, &mut reporter);
+    let report = play(
+        &Client::new(fake.port, "t"),
+        test,
+        out.path(),
+        out.path(),
+        &options,
+        &mut reporter,
+        &mut Around::alone(&mut || Span::Run),
+    );
     (report, String::from_utf8(reporter.into_inner()).unwrap())
 }
 
-fn steps(report: &TestReport) -> Vec<(&str, Status)> {
+pub(super) fn steps(report: &TestReport) -> Vec<(&str, Status)> {
     report.steps.iter().map(|step| (step.step.as_str(), step.status)).collect()
 }
 
 /// What the test typed and tapped, in order.
-fn acts(fake: &Fake) -> Vec<String> {
+pub(super) fn acts(fake: &Fake) -> Vec<String> {
     fake.requests()
         .iter()
         .filter(|request| request.line() == "POST /act")
@@ -53,7 +61,7 @@ fn acts(fake: &Fake) -> Vec<String> {
         .collect()
 }
 
-fn server(act: impl Fn(&serde_json::Value) -> Reply + Send + Sync + 'static) -> Fake {
+pub(super) fn server(act: impl Fn(&serde_json::Value) -> Reply + Send + Sync + 'static) -> Fake {
     Fake::start(move |request| match request.line().as_str() {
         "GET /info" => Reply::json(200, fake::info(&["press", "focus", "type", "until"])),
         "GET /tree" => Reply::json(200, fake::tree()),
@@ -284,7 +292,15 @@ fn debugged(fake: &Fake, text: &str, lines: &[usize], commands: &str) -> (TestRe
         seed: 0,
     };
     let mut reporter = Reporter::new(Format::Ndjson, Vec::new());
-    let report = play(&Client::new(fake.port, "t"), &test, out.path(), out.path(), &options, &mut reporter);
+    let report = play(
+        &Client::new(fake.port, "t"),
+        &test,
+        out.path(),
+        out.path(),
+        &options,
+        &mut reporter,
+        &mut Around::alone(&mut || Span::Run),
+    );
     let told = String::from_utf8(reporter.into_inner()).unwrap();
     (report, told.lines().map(|line| serde_json::from_str(line).unwrap()).collect())
 }
@@ -424,7 +440,15 @@ fn a_breakpoint_in_an_imported_file_pauses_there() {
         seed: 0,
     };
     let mut reporter = Reporter::new(Format::Ndjson, Vec::new());
-    let report = play(&Client::new(fake.port, "t"), &test, out.path(), out.path(), &options, &mut reporter);
+    let report = play(
+        &Client::new(fake.port, "t"),
+        &test,
+        out.path(),
+        out.path(),
+        &options,
+        &mut reporter,
+        &mut Around::alone(&mut || Span::Run),
+    );
     assert_eq!(report.status, Status::Passed);
     let told = String::from_utf8(reporter.into_inner()).unwrap();
     let paused: Vec<serde_json::Value> = told

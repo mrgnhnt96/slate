@@ -378,7 +378,7 @@ test "sending" {
 - `fn name(a, b = 2) { … }` holds lines a test plays by calling it, `name(1)` (the parentheses always). Its parameters are its only variables, a test's aren't seen in it; one with a default can be left out of a call, after those without one. A function can call another, but not itself, through others or not.
 - A name means one thing in a file: a function, a screen and an alias can't share one, a variable can't take one, and none can be one of the language's own words (`click`, `in`, `timeout`, …). Functions, screens and aliases can go anywhere in the file, before or after the tests that use them.
 
-Tests in several files can share them. `import "helpers.slate"` takes in another file's functions, screens and aliases, and whatever it imports in turn. The path is read from the importing file's folder (`../lib/helpers.slate` works), and `${…}` is filled in there too. An imported file holds only `fn`, `screen`, `alias` and `import`: no tests, no app block. Imports go at the top level, anywhere in the file:
+Tests in several files can share them. `import "helpers.slate"` takes in another file's functions, screens and aliases, and whatever it imports in turn. The path is read from the importing file's folder (`../lib/helpers.slate` works), and `${…}` is filled in there too. An imported file holds only `fn`, `screen`, `alias`, `import` and before and after blocks: no tests, no app block. Imports go at the top level, anywhere in the file:
 
 ```text
 // tests/inbox.slate
@@ -395,6 +395,33 @@ test "sending" {
 - Files can't import in a circle (`a.slate → b.slate → a.slate`). A problem in an imported file is told at the `import` line, with the imported file's own line and column: `3:8: lib/mail.slate:5:3: …`.
 - A step of an imported function reports its own file's line: `line 6 of lib/mail.slate` in `--format verbose`, and a `file` beside `line` in `ndjson` and `report.json`. Breakpoints set in an imported file stop there.
 - `slate check` takes a file of definitions with no tests as fine: `✓ lib/mail.slate (no tests: a file others import, 2 functions)`.
+
+Before and after blocks play lines around tests. A file has at most one of each kind, at the top level:
+
+```text
+before all {
+  tap #sign-in
+}
+
+before each {
+  tap #home
+}
+
+after each {
+  shot "end"
+}
+
+after all {
+  tap #sign-out
+}
+```
+
+- `before each` plays before every test of the file, `after each` after it, even when the test failed (`shot "end"` above saves each test's last screen in its own folder). Both see the test as `test`: `test.name`, `test.file`, `test.tags`, and in `after each` how it ended, `test.status` (`"passed"`, `"failed"` or `"error"`).
+- `before all` plays on an app before the first of the file's tests it plays, `after all` after the last. With `--parallel 2` each app plays them around its own share of the file's tests; with an app launched for each test, they play around every test.
+- `global.slate`'s `before all` and `after all` play once on each app, around everything it plays.
+- Blocks from `global.slate` and imported files play outside the file's own: the global file's first, then the imports', then the file's own before a test, and the other way round after it.
+- Their steps are in the test's report, as `before each › tap #home`. A failed before block fails the test, and its lines don't play. A failed `before all` also fails the rest of the file's tests on that app without playing them (the global file's: the rest of the run there); `after all` still plays. A failed after block fails a test that passed, and is a warning on one that failed.
+- They need the app's server: an app that plays the steps itself can't play them.
 
 A test's lines (and a function's) can sit in blocks:
 
