@@ -1,0 +1,776 @@
+//! `slate drive` and `slate check`: steps files read as tests, each step
+//! with the line it's on, played and told as a run (`report.rs`).
+//!
+//! A steps file holds the app's steps (`slate::steps::Step`) and the
+//! runner's own: `{"record": "name"}` starts a recording and
+//! `{"stop_record": "name"}` stops it (`record.rs`). The runner's steps never
+//! go to the app.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::Value;
+use slate::steps::{self, Step};
+
+use crate::DriveArgs;
+use crate::client::Client;
+use crate::record::{self, Encoding, Recorder};
+use crate::remote;
+use crate::report::{Code, Exit, Problem, Reporter, Run, Saved, SavedKind, Status, StepReport, TestReport, millis};
+
+/// When Slate shoots the app by itself, `--shots`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Shots {
+    /// After a test that fails, as captures/<test>-failure.png.
+    #[default]
+    Failure,
+    /// After every test, as captures/<test>-end.png (or -failure.png).
+    Every,
+    Never,
+}
+
+/// One line of a steps file.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant, reason = "a steps file has tens of lines, not thousands")]
+pub enum Item {
+    Step(Step),
+    /// Start a recording, saved as `<name>.gif` or `<name>.mp4`.
+    Record {
+        name: String,
+        encoding: Option<Encoding>,
+    },
+    StopRecord(String),
+}
+
+impl Item {
+    pub fn describe(&self) -> String {
+        match self {
+            Item::Step(step) => step.describe(),
+            Item::Record { name, .. } => format!("record {name:?}"),
+            Item::StopRecord(name) => format!("stop_record {name:?}"),
+        }
+    }
+}
+
+/// An item and the line of the file it starts on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub item: Item,
+    pub line: usize,
+}
+
+/// A steps file read as one test.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Test {
+    /// The file's name without `.json`, made unique in the run.
+    pub name: String,
+    /// The file as given.
+    pub file: String,
+    pub path: PathBuf,
+    pub lines: Vec<Line>,
+}
+
+impl Test {
+    /// The app's steps, without the runner's.
+    pub fn steps(&self) -> Vec<Step> {
+        self.lines
+            .iter()
+            .filter_map(|line| match &line.item {
+                Item::Step(step) => Some(step.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn records(&self) -> bool {
+        self.lines.iter().any(|line| !matches!(line.item, Item::Step(_)))
+    }
+
+    /// The report before anything plays: every step skipped.
+    pub fn report(&self) -> TestReport {
+        let mut report = TestReport::new(&self.name, Some(self.file.clone()));
+        report.steps = self
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| StepReport::new(index + 1, line.item.describe(), Some(line.line), Status::Skipped))
+            .collect();
+        report
+    }
+}
+
+/// Reads a steps file as a test.
+pub fn read(path: &Path) -> Result<Test, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    let file = path.display().to_string();
+    let lines = parse(&text).map_err(|problem| format!("{file}:{problem}"))?;
+    let name = path.file_stem().map_or_else(|| file.clone(), |stem| stem.to_string_lossy().into_owned());
+    Ok(Test { name, file, path: path.to_owned(), lines })
+}
+
+/// Reads the steps files, giving every problem in all of them at once.
+pub fn read_all(paths: &[PathBuf]) -> Result<Vec<Test>, Exit> {
+    let mut tests = Vec::new();
+    let mut problems = Vec::new();
+    for path in paths {
+        match read(path) {
+            Ok(test) => tests.push(test),
+            Err(problem) => problems.push(problem),
+        }
+    }
+    if !problems.is_empty() {
+        return Err(Exit::parse(problems.join("\n")));
+    }
+    // Two files with one name, from two folders, get a folder each.
+    for index in 0..tests.len() {
+        let mut name = tests[index].name.clone();
+        let mut count = 1;
+        while tests[..index].iter().any(|test| test.name == name) {
+            count += 1;
+            name = format!("{}-{count}", tests[index].name);
+        }
+        tests[index].name = name;
+    }
+    Ok(tests)
+}
+
+/// Parses a steps file's text. A problem reads `<line>: …` or
+/// `<line>:<column>: …`, for the file's name to go in front.
+pub fn parse(text: &str) -> Result<Vec<Line>, String> {
+    let values: Vec<Value> = serde_json::from_str(text).map_err(|error| {
+        let said = error.to_string();
+        let said = said.rfind(" at line ").map_or(said.as_str(), |at| &said[..at]).to_owned();
+        format!("{}:{}: {said}; a steps file is a JSON list of steps", error.line(), error.column())
+    })?;
+    let starts = starts(text);
+    let mut lines = Vec::new();
+    let mut names: Vec<(String, &str)> = Vec::new();
+    let mut recording: Vec<String> = Vec::new();
+    for (index, value) in values.into_iter().enumerate() {
+        let line = starts.get(index).map_or(1, |start| text[..*start].matches('\n').count() + 1);
+        let problem = |problem: String| format!("{line}: step {}: {problem}", index + 1);
+        let item = item(value).map_err(problem)?;
+        let named = match &item {
+            Item::Step(Step::Shot(name) | Step::Menus(name) | Step::Tree(name)) => {
+                Some((name, "a shot, menus or tree"))
+            }
+            Item::Record { name, .. } => Some((name, "a recording")),
+            _ => None,
+        };
+        if let Some((name, kind)) = named {
+            if let Some((_, other)) = names.iter().find(|(seen, _)| seen == name) {
+                return Err(problem(format!("there's already {other} called {name:?}")));
+            }
+            names.push((name.clone(), kind));
+        }
+        match &item {
+            Item::Record { name, .. } => recording.push(name.clone()),
+            Item::StopRecord(name) => {
+                let Some(at) = recording.iter().position(|running| running == name) else {
+                    return Err(problem(format!("no recording called {name:?} is running")));
+                };
+                recording.remove(at);
+            }
+            Item::Step(_) => {}
+        }
+        lines.push(Line { item, line });
+    }
+    Ok(lines)
+}
+
+fn item(value: Value) -> Result<Item, String> {
+    let runner = value.as_object().filter(|form| form.len() == 1).and_then(|form| {
+        let (key, body) = form.iter().next()?;
+        matches!(key.as_str(), "record" | "stop_record").then(|| (key.clone(), body.clone()))
+    });
+    if let Some((key, body)) = runner {
+        return runner_item(&key, body);
+    }
+    let text = Value::Array(vec![value]).to_string();
+    let step = steps::parse(&text).map_err(|problem| match problem.strip_prefix("step 1 (") {
+        // `steps::parse` names the step `step 1`, in a list of one.
+        Some(rest) => rest.split_once("): ").map_or(problem.clone(), |(_, said)| said.to_owned()),
+        // Where in the one step the JSON went wrong says nothing about the file.
+        None => {
+            let said = problem.strip_prefix("not a list of steps: ").unwrap_or(&problem);
+            said.rfind(" at line ").map_or(said, |at| &said[..at]).to_owned()
+        }
+    })?;
+    Ok(Item::Step(step.into_iter().next().ok_or("no step")?))
+}
+
+fn runner_item(key: &str, body: Value) -> Result<Item, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Record {
+        name: String,
+        format: Option<Encoding>,
+    }
+    let (name, encoding) = match body {
+        Value::String(name) => (name, None),
+        Value::Object(_) if key == "record" => {
+            let record: Record = serde_json::from_value(body).map_err(|error| format!("record: {error}"))?;
+            (record.name, record.format)
+        }
+        _ if key == "record" => {
+            return Err("record takes a name, or {\"name\": …, \"format\": \"gif\" or \"mp4\"}".into());
+        }
+        _ => return Err("stop_record takes the name of the recording".into()),
+    };
+    let fine = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ');
+    if name.is_empty() || name.starts_with('.') || !name.chars().all(fine) {
+        return Err(format!(
+            "{name:?} can't name a recording: use letters, digits, spaces, '-', '_' and '.', not first"
+        ));
+    }
+    Ok(match key {
+        "record" => Item::Record { name, encoding },
+        _ => Item::StopRecord(name),
+    })
+}
+
+/// Where each element of a JSON list starts in `text`, for the line it's on.
+fn starts(text: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let (mut depth, mut in_string, mut escaped, mut expecting) = (0usize, false, false, false);
+    for (at, c) in text.char_indices() {
+        if in_string {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        if c.is_whitespace() {
+            continue;
+        }
+        if expecting && depth == 1 && c != ']' {
+            starts.push(at);
+        }
+        expecting = false;
+        match c {
+            '"' => in_string = true,
+            '[' | '{' => {
+                depth += 1;
+                expecting = depth == 1;
+            }
+            ']' | '}' => depth = depth.saturating_sub(1),
+            ',' => expecting = depth == 1,
+            _ => {}
+        }
+    }
+    starts
+}
+
+/// How a run plays its tests.
+pub struct Options {
+    pub shots: Shots,
+    /// Record each whole test.
+    pub record: bool,
+    /// How to save recordings that don't say.
+    pub encoding: Encoding,
+    pub ffmpeg: Option<PathBuf>,
+}
+
+/// Plays one test through an app's server. `dir` gets what its steps save,
+/// `out` (the run folder) what Slate saves by itself, in `captures/`.
+pub fn play<W: Write>(
+    client: &Client,
+    test: &Test,
+    dir: &Path,
+    out: &Path,
+    options: &Options,
+    reporter: &mut Reporter<W>,
+) -> TestReport {
+    let started = Instant::now();
+    let mut report = test.report();
+    reporter.test_start(&test.name, Some(&test.file));
+    let mut recorder = Recorder::new(client.clone(), options.ffmpeg.clone());
+    let captures = out.join("captures");
+    match prepare(client, test, dir) {
+        Err((step, problem)) => {
+            if let Some(step) = step.and_then(|index| report.steps.get_mut(index - 1)) {
+                step.status = problem.status();
+                step.problem = Some(problem.clone());
+            }
+            report.fail(problem, step);
+        }
+        Ok(app) => {
+            report.app = Some(app);
+            if options.record {
+                let path = captures.join(format!("{}.{}", test.name, options.encoding.extension()));
+                if let Err(problem) = recorder.start(&test.name, path, options.encoding) {
+                    report.warnings.push(format!("not recorded: {problem}"));
+                }
+            }
+            for (index, line) in test.lines.iter().enumerate() {
+                let step_started = Instant::now();
+                let result = match &line.item {
+                    Item::Step(step) => remote::play_step(client, step, dir).map_err(|problem| problem.of_step(step)),
+                    Item::Record { name, encoding } => {
+                        let encoding = encoding.unwrap_or(options.encoding);
+                        let path = dir.join(format!("{name}.{}", encoding.extension()));
+                        recorder.start(name, path, encoding).map(|()| Vec::new())
+                    }
+                    Item::StopRecord(name) => {
+                        recorder.stop(name);
+                        Ok(Vec::new())
+                    }
+                };
+                let step = &mut report.steps[index];
+                step.duration_ms = Some(millis(step_started.elapsed()));
+                let failed = match result {
+                    Ok(saved) => {
+                        step.status = Status::Passed;
+                        step.saved = saved.iter().map(|(kind, path)| Saved::new(*kind, out, path)).collect();
+                        None
+                    }
+                    Err(problem) => {
+                        step.status = problem.status();
+                        step.problem = Some(problem.clone());
+                        Some(problem)
+                    }
+                };
+                reporter.step(&test.name, step);
+                if let Some(problem) = failed {
+                    report.fail(problem, Some(index + 1));
+                    break;
+                }
+            }
+        }
+    }
+    report.duration_ms = millis(started.elapsed());
+    for step in report.steps.iter().filter(|step| step.status == Status::Skipped) {
+        reporter.step(&test.name, step);
+    }
+    capture(client, &mut report, &captures, out, options.shots);
+    if !recorder.is_empty() {
+        for (name, saved) in recorder.finish() {
+            match saved {
+                Ok(path) => report.saved.push(Saved::new(SavedKind::Video, out, &path)),
+                Err(problem) => report.warnings.push(format!("recording {name:?} not saved: {problem}")),
+            }
+        }
+    }
+    reporter.test_end(&report);
+    report
+}
+
+/// Before the steps: the app answers, does every act form the steps need,
+/// and the folder for what they save is there. Gives how the app reads.
+fn prepare(client: &Client, test: &Test, dir: &Path) -> Result<String, (Option<usize>, Problem)> {
+    let info = client.info().map_err(|failure| (None, Problem::from(failure)))?;
+    for (index, line) in test.lines.iter().enumerate() {
+        if let Item::Step(step) = &line.item {
+            remote::check_form(&info, step).map_err(|problem| (Some(index + 1), problem))?;
+        }
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|error| (None, Problem::error(format!("making {}: {error}", dir.display()))))?;
+    Ok(info.describe())
+}
+
+/// The shot Slate takes by itself after a test: when it failed, or after
+/// every test with `--shots every`.
+fn capture(client: &Client, report: &mut TestReport, captures: &Path, out: &Path, shots: Shots) {
+    let failed = report.status != Status::Passed;
+    if shots == Shots::Never || (shots == Shots::Failure && !failed) {
+        return;
+    }
+    let path = captures.join(format!("{}-{}.png", report.name, if failed { "failure" } else { "end" }));
+    let taken = std::fs::create_dir_all(captures)
+        .map_err(|error| format!("making {}: {error}", captures.display()))
+        .and_then(|()| remote::shot(client).map_err(|problem| problem.message))
+        .and_then(|image| {
+            image
+                .save_with_format(&path, image::ImageFormat::Png)
+                .map_err(|error| format!("writing {}: {error}", path.display()))
+        });
+    match taken {
+        Ok(()) => report.saved.push(Saved::new(SavedKind::Shot, out, &path)),
+        // Not worth saying when the app is the problem: the error says that already.
+        Err(_) if report.status == Status::Error => {}
+        Err(problem) => report.warnings.push(format!("no shot after the failure: {problem}")),
+    }
+}
+
+/// `slate drive`: plays each steps file as a test, through a connection's
+/// server or in an app it launches, tells the run and writes the run folder.
+pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
+    let tests = read_all(&args.steps)?;
+    let ffmpeg = record::ffmpeg();
+    let encoding = args.video.encoding(ffmpeg.as_deref()).map_err(Exit::config)?;
+    if args.to.is_none() {
+        let records = tests.iter().find(|test| test.records()).map(|test| test.file.as_str());
+        if let Some(file) = records.or(args.record.then_some("--record")) {
+            return Err(Exit::config(format!(
+                "{file}: recording needs an app's server; connect with slate connect and drive with --to"
+            )));
+        }
+        if args.shots == Shots::Every {
+            return Err(Exit::config("--shots every needs an app's server; drive with --to"));
+        }
+    }
+    let client = args.to.as_deref().map(remote::connection).transpose()?;
+    std::fs::create_dir_all(&args.out)
+        .map_err(|error| Exit::config(format!("making {}: {error}", args.out.display())))?;
+    let options = Options { shots: args.shots, record: args.record, encoding, ffmpeg };
+    let started = (SystemTime::now(), Instant::now());
+    let mut reporter = Reporter::new(args.format, std::io::stdout());
+    reporter.run_start(tests.len(), &args.out);
+    if client.is_some() {
+        std::thread::sleep(Duration::from_millis(args.wait));
+    }
+    let mut reports = Vec::new();
+    for test in &tests {
+        // One test keeps its files in the run folder; more get a folder each.
+        let dir = if tests.len() == 1 { args.out.clone() } else { args.out.join(&test.name) };
+        let report = match &client {
+            Some(client) => play(client, test, &dir, &args.out, &options, &mut reporter),
+            None => {
+                reporter.test_start(&test.name, Some(&test.file));
+                let report = crate::drive::play(args, test, &dir, &args.out);
+                for step in &report.steps {
+                    reporter.step(&test.name, step);
+                }
+                reporter.test_end(&report);
+                report
+            }
+        };
+        reports.push(report);
+    }
+    let run = Run::new(started.0, started.1.elapsed(), &args.out, reports);
+    let code = run.summary.code();
+    match run.write(&args.out) {
+        Ok(html) => {
+            reporter.run_end(&run, Some(&html));
+            Ok(code)
+        }
+        Err(problem) => {
+            reporter.run_end(&run, None);
+            Err(Exit::connect(format!("the run played, but its report wasn't saved: {problem}")))
+        }
+    }
+}
+
+/// `slate check`: reads steps files (and every `.json` in a folder) without
+/// an app, and says what's wrong with each.
+pub fn check(paths: &[PathBuf]) -> Result<Code, Exit> {
+    let mut files = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let entries =
+                std::fs::read_dir(path).map_err(|error| Exit::parse(format!("{}: {error}", path.display())))?;
+            let mut found: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+                .collect();
+            found.sort();
+            files.extend(found);
+        } else {
+            files.push(path.clone());
+        }
+    }
+    if files.is_empty() {
+        return Err(Exit::parse("no steps files to check"));
+    }
+    let mut problems = 0;
+    for file in &files {
+        if file.extension().is_some_and(|extension| extension == "slate") {
+            println!("✗ {}: slate doesn't read .slate test files yet; give a steps file (.json)", file.display());
+            problems += 1;
+            continue;
+        }
+        match read(file) {
+            Ok(test) => {
+                let steps = test.lines.len();
+                println!("✓ {} ({steps} step{})", file.display(), if steps == 1 { "" } else { "s" });
+                if let Err(problem) = server_ready(&test) {
+                    println!("  note: {problem} (fine in an app slate launches, not with --to)");
+                }
+            }
+            Err(problem) => {
+                println!("✗ {problem}");
+                problems += 1;
+            }
+        }
+    }
+    println!("{} files, {} with problems", files.len(), problems);
+    Ok(if problems > 0 { Code::Parse } else { Code::Pass })
+}
+
+/// Whether each step's selectors can go to an app's server as refs (`remote::selectors`).
+fn server_ready(test: &Test) -> Result<(), String> {
+    for (index, line) in test.lines.iter().enumerate() {
+        if let Item::Step(step) = &line.item {
+            let body = serde_json::to_value(step).map_err(|error| error.to_string())?;
+            if step.act_form().is_some() {
+                remote::selectors(&body)
+                    .map_err(|problem| format!("{}:{}: step {}: {problem}", test.file, line.line, index + 1))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{self, Fake, Reply};
+    use crate::report::{Format, Kind};
+    use image::RgbaImage;
+    use serde_json::json;
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let image = RgbaImage::from_pixel(width, height, image::Rgba([1, 2, 3, 255]));
+        image.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        bytes
+    }
+
+    fn test(text: &str) -> Test {
+        Test { name: "t".into(), file: "t.json".into(), path: "t.json".into(), lines: parse(text).unwrap() }
+    }
+
+    fn options(shots: Shots) -> Options {
+        Options { shots, record: false, encoding: Encoding::Gif, ffmpeg: None }
+    }
+
+    fn played(fake: &Fake, test: &Test, shots: Shots) -> (TestReport, tempfile::TempDir, String) {
+        let out = tempfile::tempdir().unwrap();
+        let mut reporter = Reporter::new(Format::Verbose, Vec::new());
+        let report = play(&Client::new(fake.port, "t"), test, out.path(), out.path(), &options(shots), &mut reporter);
+        (report, out, String::from_utf8(reporter.into_inner()).unwrap())
+    }
+
+    #[test]
+    fn each_step_keeps_the_line_it_starts_on() {
+        let text =
+            "[\n  {\"press\": \"send\"},\n\n  {\"type\": \"a,]}\\\"\"},  {\"key\": \"cmd-k\"},\n  {\"wait\":\n 5}\n]";
+        let lines: Vec<usize> = parse(text).unwrap().iter().map(|line| line.line).collect();
+        assert_eq!(lines, [2, 4, 4, 5]);
+        assert_eq!(starts("[]"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn runner_steps_are_read_apart_from_the_app_steps() {
+        let lines = parse(
+            r#"[{"record": "all"}, {"press": "send"}, {"record": {"name": "two", "format": "mp4"}},
+                {"stop_record": "two"}, {"stop_record": "all"}]"#,
+        )
+        .unwrap();
+        let items: Vec<Item> = lines.into_iter().map(|line| line.item).collect();
+        assert_eq!(items[0], Item::Record { name: "all".into(), encoding: None });
+        assert!(matches!(items[1], Item::Step(Step::Press(_))));
+        assert_eq!(items[2], Item::Record { name: "two".into(), encoding: Some(Encoding::Mp4) });
+        assert_eq!(items[3], Item::StopRecord("two".into()));
+        assert_eq!(items[0].describe(), "record \"all\"");
+    }
+
+    #[test]
+    fn a_bad_steps_file_says_where() {
+        let problem = |text: &str| parse(text).unwrap_err();
+        let said = problem("[\n {\"press\": \"a\"},\n {\"tap\": 1}\n]");
+        assert!(said.starts_with("3: step 2: unknown variant `tap`, expected one of `key`"), "{said}");
+        assert!(!said.contains("at line"), "{said}");
+        assert!(problem("[\n {\"press\": \"a\"}\n {\"press\": \"b\"}]").starts_with("3:2: expected `,` or `]`"));
+        assert_eq!(
+            problem("[{\"shot\": \"a\"}, {\"tree\": \"a\"}]"),
+            "1: step 2: there's already a shot, menus or tree called \"a\""
+        );
+        assert_eq!(
+            problem("[{\"record\": \"a\"}, {\"record\": \"a\"}]"),
+            "1: step 2: there's already a recording called \"a\""
+        );
+        assert_eq!(problem("[{\"stop_record\": \"a\"}]"), "1: step 1: no recording called \"a\" is running");
+        assert!(problem("[{\"record\": \"../a\"}]").contains("can't name a recording"));
+        assert!(problem("[{\"record\": {\"name\": \"a\", \"fps\": 3}}]").contains("unknown field `fps`"));
+        assert!(problem("[{\"shot\": \".a\"}]").starts_with("1: step 1: "), "{}", problem("[{\"shot\": \".a\"}]"));
+        assert!(!problem("[{\"shot\": \".a\"}]").contains("step 1 ("), "the inner step number is dropped");
+    }
+
+    #[test]
+    fn files_with_one_name_get_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["a", "b"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+            std::fs::write(dir.path().join(folder).join("login.json"), "[]").unwrap();
+        }
+        let tests = read_all(&[dir.path().join("a/login.json"), dir.path().join("b/login.json")]).unwrap();
+        assert_eq!(tests.iter().map(|test| test.name.as_str()).collect::<Vec<_>>(), ["login", "login-2"]);
+        let problem = read_all(&[dir.path().join("a/login.json"), dir.path().join("gone.json")]).unwrap_err();
+        assert_eq!(problem.code, Code::Parse);
+        assert!(problem.message.contains("gone.json"));
+    }
+
+    #[test]
+    fn play_sends_each_step_where_the_protocol_says_and_saves_what_it_reads() {
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /info" => Reply::json(200, fake::info(&["press", "focus", "click", "type", "menus"])),
+            "GET /tree" => Reply::json(200, fake::tree()),
+            "GET /shot" => {
+                Reply { body: png(4, 2), headers: vec![("Slate-Scale".into(), "2".into())], ..Reply::default() }
+            }
+            "POST /act" if request.json().get("menus").is_some() => {
+                Reply::json(200, json!({"menus": [{"title": "View", "enabled": true}]}))
+            }
+            "POST /act" => Reply::json(200, json!({})),
+            _ => Reply::json(200, json!({"node": {}})),
+        });
+        let test = test(
+            r#"[
+                {"until": "send"},
+                {"press": "send"},
+                {"focus": {"role": "button", "label": "Send"}},
+                {"click": {"node": {"select": "listitem in #inbox last"}}},
+                {"type": "hi"},
+                {"wait": 1},
+                {"shot": "after"},
+                {"tree": "start"},
+                {"menus": "bar"}
+            ]"#,
+        );
+        let (report, out, _) = played(&fake, &test, Shots::Failure);
+        assert_eq!(report.status, Status::Passed, "{:?}", report.problem);
+        assert!(report.steps.iter().all(|step| step.status == Status::Passed && step.duration_ms.is_some()));
+        assert_eq!(report.app.as_deref(), Some("Example (com.example.app) 1.2.0, flutter on ios, release"));
+        assert_eq!(
+            fake.lines(),
+            [
+                "GET /info",
+                r#"POST /wait {"node":"send","timeout":10000}"#,
+                r#"POST /act {"press":"send"}"#,
+                r#"POST /act {"focus":{"label":"Send","role":"button"}}"#,
+                "GET /tree",
+                r#"POST /act {"click":{"button":"left","count":1,"node":{"ref":52}}}"#,
+                r#"POST /act {"type":"hi"}"#,
+                "GET /shot",
+                "GET /tree",
+                r#"POST /act {"menus":"bar"}"#,
+            ]
+        );
+        assert_eq!(image::open(out.path().join("after.png")).unwrap().to_rgba8().dimensions(), (2, 1));
+        let saved: slate::tree::Tree =
+            serde_json::from_str(&std::fs::read_to_string(out.path().join("start.json")).unwrap()).unwrap();
+        assert_eq!(saved.nodes[0].children[0].id.as_deref(), Some("send"));
+        let menus: Value =
+            serde_json::from_str(&std::fs::read_to_string(out.path().join("bar.json")).unwrap()).unwrap();
+        assert_eq!(menus[0]["title"], "View");
+        assert_eq!(report.steps[6].saved, [Saved { kind: SavedKind::Shot, path: "after.png".into() }]);
+        assert_eq!(report.steps[8].saved[0].kind, SavedKind::Menus);
+        assert!(report.saved.is_empty(), "no shot after a test that passed");
+    }
+
+    #[test]
+    fn a_failure_stops_the_test_skips_the_rest_and_shoots_the_app() {
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /info" => Reply::json(200, fake::info(&["press", "type"])),
+            "GET /shot" => Reply { body: png(6, 4), ..Reply::default() },
+            "POST /act" if request.json().get("press").is_some() => Reply::error(404, "no_node", "no node is \"gone\""),
+            _ => Reply::json(200, json!({})),
+        });
+        let test = test("[{\"type\": \"a\"},\n {\"press\": \"gone\"},\n {\"type\": \"b\"}]");
+        let (report, out, told) = played(&fake, &test, Shots::Failure);
+        assert_eq!(report.status, Status::Failed);
+        assert_eq!(report.failed_step, Some(2));
+        assert_eq!(report.problem, Some(Problem::failure("no node is \"gone\" (no_node)")));
+        let statuses: Vec<Status> = report.steps.iter().map(|step| step.status).collect();
+        assert_eq!(statuses, [Status::Passed, Status::Failed, Status::Skipped]);
+        assert_eq!(report.place().as_deref(), Some("t.json:2, step 2 (press \"gone\")"));
+        assert_eq!(report.saved, [Saved { kind: SavedKind::Shot, path: "captures/t-failure.png".into() }]);
+        assert!(out.path().join("captures/t-failure.png").is_file());
+        assert!(!fake.lines().contains(&r#"POST /act {"type":"b"}"#.to_owned()), "step 3 never went");
+        assert!(told.contains("  - 3. type \"b\""), "skipped steps are told too: {told}");
+    }
+
+    #[test]
+    fn every_test_is_shot_with_shots_every_and_none_with_never() {
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /info" => Reply::json(200, fake::info(&["type"])),
+            "GET /shot" => Reply { body: png(6, 4), ..Reply::default() },
+            _ => Reply::json(200, json!({})),
+        });
+        let (report, _out, _) = played(&fake, &test(r#"[{"type": "a"}]"#), Shots::Every);
+        assert_eq!(report.saved, [Saved { kind: SavedKind::Shot, path: "captures/t-end.png".into() }]);
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /info" => Reply::json(200, fake::info(&["type"])),
+            _ => Reply::error(422, "failed", "nope"),
+        });
+        let (report, _out, _) = played(&fake, &test(r#"[{"type": "a"}]"#), Shots::Never);
+        assert_eq!(report.status, Status::Failed);
+        assert!(report.saved.is_empty() && report.warnings.is_empty());
+        assert!(!fake.lines().contains(&"GET /shot".to_owned()));
+    }
+
+    #[test]
+    fn an_app_that_does_not_answer_is_an_error_not_a_failure() {
+        let fake = Fake::start(|_| Reply::error(401, "unauthorized", "bad token"));
+        let (report, _out, _) = played(&fake, &test(r#"[{"type": "a"}]"#), Shots::Failure);
+        assert_eq!(report.status, Status::Error);
+        assert_eq!(report.failed_step, None);
+        assert_eq!(report.steps[0].status, Status::Skipped);
+        assert!(report.warnings.is_empty(), "no warning for the shot an unreachable app couldn't give");
+        let port = { std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() };
+        let out = tempfile::tempdir().unwrap();
+        let mut reporter = Reporter::new(Format::Text, Vec::new());
+        let client = Client::new(port, "t");
+        let report =
+            play(&client, &test(r#"[{"type": "a"}]"#), out.path(), out.path(), &options(Shots::Failure), &mut reporter);
+        assert_eq!(report.problem.unwrap().kind, Kind::Error);
+    }
+
+    #[test]
+    fn a_step_the_server_does_not_do_is_an_error_at_that_step_before_any_plays() {
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /info" => Reply::json(200, fake::info(&["press"])),
+            _ => Reply::json(200, json!({})),
+        });
+        let (report, _out, _) = played(&fake, &test(r#"[{"press": "send"}, {"key": "cmd-k"}]"#), Shots::Never);
+        assert_eq!(report.status, Status::Error);
+        assert_eq!(report.failed_step, Some(2));
+        assert_eq!(report.problem.unwrap().message, "slate_flutter 0.1.0 doesn't do key; it does press");
+        assert_eq!(report.steps[0].status, Status::Skipped);
+        assert_eq!(fake.lines(), ["GET /info"]);
+    }
+
+    #[test]
+    fn record_steps_save_a_video_of_their_stretch() {
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /info" => Reply::json(200, fake::info(&["type"])),
+            "GET /shot" => Reply { body: png(8, 8), ..Reply::default() },
+            _ => Reply::json(200, json!({})),
+        });
+        let test = test(r#"[{"record": "typing"}, {"type": "a"}, {"wait": 150}, {"stop_record": "typing"}]"#);
+        let (report, out, _) = played(&fake, &test, Shots::Never);
+        assert_eq!(report.status, Status::Passed, "{:?}", report.problem);
+        assert_eq!(report.saved, [Saved { kind: SavedKind::Video, path: "typing.gif".into() }]);
+        assert!(out.path().join("typing.gif").is_file());
+    }
+
+    #[test]
+    fn check_reads_files_and_folders_and_says_what_is_wrong() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("good.json"), r#"[{"press": "send"}]"#).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "not a steps file").unwrap();
+        assert_eq!(check(&[dir.path().to_owned()]).unwrap(), Code::Pass);
+        std::fs::write(dir.path().join("bad.json"), r#"[{"press": "send"}, {"tap": 1}]"#).unwrap();
+        assert_eq!(check(&[dir.path().to_owned()]).unwrap(), Code::Parse);
+        std::fs::write(dir.path().join("a.slate"), "").unwrap();
+        assert_eq!(check(&[dir.path().join("a.slate")]).unwrap(), Code::Parse);
+        assert_eq!(check(&[dir.path().join("none")]).unwrap(), Code::Parse);
+        assert_eq!(check(&[dir.path().join("empty-dir-that-is-not-there")]).unwrap(), Code::Parse);
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(check(&[empty.path().to_owned()]).unwrap_err().code, Code::Parse);
+    }
+
+    #[test]
+    fn check_finds_selectors_an_app_server_cannot_take() {
+        let lines =
+            parse(r#"[{"scroll": {"node": "inbox", "until": {"select": "listitem last"}, "dy": 40}}]"#).unwrap();
+        let test = Test { name: "s".into(), file: "s.json".into(), path: "s.json".into(), lines };
+        assert!(server_ready(&test).unwrap_err().starts_with("s.json:1: step 1: a selector in until"));
+    }
+}

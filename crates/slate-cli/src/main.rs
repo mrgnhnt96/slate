@@ -8,7 +8,10 @@ mod connect;
 mod drive;
 #[cfg(test)]
 mod fake;
+mod record;
 mod remote;
+mod report;
+mod run;
 mod shoot;
 
 use std::path::PathBuf;
@@ -17,11 +20,17 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use slate::Size;
 
+use crate::record::Video;
+use crate::report::{Code, Exit, Format};
+use crate::run::Shots;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "slate",
     version,
-    about = "Screenshot and drive a GPUI app without its window showing or taking focus"
+    about = "Screenshot and drive a GPUI app without its window showing or taking focus",
+    after_help = "Exit codes: 0 everything passed, 1 a test failed, 2 a steps file or command line doesn't read, \
+                  3 slate couldn't launch or reach the app, 4 the options or a config aren't right."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -36,14 +45,21 @@ enum Command {
     Shoot(ShootArgs),
     /// Launch the app hidden, play a steps file in it (keys, typing, clicks,
     /// scrolls, resizes, shots), save each shot as <out>/<name>.png in points
-    /// and quit the app.
+    /// and quit the app. Each steps file is a test; the run is told on stdout
+    /// and in <out>/report.html, report.json and junit.xml.
     ///
     /// Example: slate drive --steps open-palette.json --out shots -- target/debug/my-app
     ///
-    /// With --to, plays them through a connected app's server instead.
+    /// With --to, plays them through a connected app's server instead, shoots
+    /// the app when a test fails and can record it.
     ///
-    /// Example: slate drive --steps login.json --out shots --to phone
+    /// Example: slate drive --steps login.json checkout.json --out run --to phone --record
     Drive(DriveArgs),
+    /// Read steps files (or every .json in a folder) without an app, and say
+    /// what's wrong with each. Exits 2 when one doesn't read.
+    ///
+    /// Example: slate check tests/
+    Check(CheckArgs),
     /// Launch an app with a token (or attach to one serving already), reach
     /// its built-in server and save the connection under a name.
     ///
@@ -181,12 +197,20 @@ pub struct ShotArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub struct CheckArgs {
+    /// Steps files, and folders to check every .json in.
+    #[arg(required = true, value_name = "FILE")]
+    pub files: Vec<PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
 pub struct DriveArgs {
-    /// The steps file: a JSON list such as [{"click": {"x": 40, "y": 60}}, {"type": "hi"}, {"key": "cmd-k"},
-    /// {"shot": "palette"}]. See the README for every step.
-    #[arg(long)]
-    pub steps: PathBuf,
-    /// The folder for the shots, made if missing.
+    /// The steps files, each a test: a JSON list such as [{"click": {"x": 40, "y": 60}}, {"type": "hi"},
+    /// {"key": "cmd-k"}, {"shot": "palette"}]. See the README for every step.
+    #[arg(long, required = true, num_args = 1.., value_name = "FILE")]
+    pub steps: Vec<PathBuf>,
+    /// The run folder, made if missing: what the steps save (in a folder a test when there's more than one),
+    /// captures/ and the reports.
     #[arg(long)]
     pub out: PathBuf,
     /// The window size in points, WIDTHxHEIGHT. The app's own size when left out.
@@ -201,6 +225,18 @@ pub struct DriveArgs {
     /// Play the steps through this connection's server (from slate connect --as) instead of launching an app.
     #[arg(long, value_name = "NAME")]
     pub to: Option<String>,
+    /// How to tell the run on stdout.
+    #[arg(long, value_enum, default_value_t)]
+    pub format: Format,
+    /// When to shoot the app by itself, into <out>/captures/ (with --to).
+    #[arg(long, value_enum, default_value_t)]
+    pub shots: Shots,
+    /// Record each test, into <out>/captures/<test>.mp4 or .gif (with --to).
+    #[arg(long)]
+    pub record: bool,
+    /// How to save recordings: MP4 needs ffmpeg on the PATH.
+    #[arg(long, value_enum, default_value_t)]
+    pub video: Video,
     /// The app and its arguments, after `--`.
     #[arg(last = true, required_unless_present = "to", conflicts_with = "to", value_name = "APP")]
     pub app: Vec<String>,
@@ -208,22 +244,26 @@ pub struct DriveArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Launching and reaching an app are what shoot, connect and disconnect do.
+    let done = |result: Result<(), String>| result.map(|()| Code::Pass).map_err(Exit::connect);
     let result = match cli.command {
-        Command::Shoot(args) => shoot::run(&args),
-        Command::Drive(args) => drive::run(&args),
-        Command::Connect(args) => connect::run(&args),
-        Command::Disconnect(args) => connect::disconnect(&args.name, args.keep_app),
-        Command::Tree(args) => remote::tree_command(&args),
-        Command::Act(args) => remote::act_command(&args),
-        Command::Shot(args) => remote::shot_command(&args),
+        Command::Shoot(args) => done(shoot::run(&args)),
+        Command::Drive(args) => run::drive(&args),
+        Command::Check(args) => run::check(&args.files),
+        Command::Connect(args) => done(connect::run(&args)),
+        Command::Disconnect(args) => done(connect::disconnect(&args.name, args.keep_app)),
+        Command::Tree(args) => remote::tree_command(&args).map(|()| Code::Pass),
+        Command::Act(args) => remote::act_command(&args).map(|()| Code::Pass),
+        Command::Shot(args) => remote::shot_command(&args).map(|()| Code::Pass),
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(problem) => {
-            eprintln!("slate: {problem}");
-            ExitCode::FAILURE
+    let code = match result {
+        Ok(code) => code,
+        Err(exit) => {
+            eprintln!("slate: {exit}");
+            exit.code
         }
-    }
+    };
+    ExitCode::from(code as u8)
 }
 
 #[cfg(test)]
@@ -253,7 +293,11 @@ mod tests {
         let args =
             parse_drive(&["drive", "--steps", "s.json", "--out", "shots", "--size", "800x500", "--", "app", "-v"])
                 .unwrap();
-        assert_eq!(args.steps, PathBuf::from("s.json"));
+        assert_eq!(args.steps, [PathBuf::from("s.json")]);
+        assert_eq!(
+            (args.format, args.shots, args.record, args.video),
+            (Format::Text, Shots::Failure, false, Video::Auto)
+        );
         assert_eq!(args.out, PathBuf::from("shots"));
         assert_eq!(args.size, Some(Size { width: 800., height: 500. }));
         assert_eq!((args.wait, args.timeout), (1000, 30_000));
@@ -265,6 +309,25 @@ mod tests {
         assert!(parse_drive(&["drive", "--out", "o", "--", "app"]).is_err());
         assert!(parse_drive(&["drive", "--steps", "s.json", "--", "app"]).is_err());
         assert!(parse_drive(&["drive", "--steps", "s.json", "--out", "o"]).is_err());
+    }
+
+    #[test]
+    fn drive_takes_several_steps_files_and_how_to_report() {
+        let args = parse_drive(&[
+            "drive", "--steps", "a.json", "b.json", "--steps", "c.json", "--out", "run", "--format", "junit",
+            "--shots", "every", "--record", "--video", "gif", "--to", "phone",
+        ])
+        .unwrap();
+        assert_eq!(args.steps, [PathBuf::from("a.json"), "b.json".into(), "c.json".into()]);
+        assert_eq!((args.format, args.shots, args.record, args.video), (Format::Junit, Shots::Every, true, Video::Gif));
+        assert!(parse_drive(&["drive", "--steps", "a.json", "--out", "o", "--format", "xml", "--", "app"]).is_err());
+    }
+
+    #[test]
+    fn check_takes_files() {
+        let Command::Check(check) = command(&["check", "a.json", "tests"]).unwrap() else { panic!() };
+        assert_eq!(check.files, [PathBuf::from("a.json"), "tests".into()]);
+        assert!(command(&["check"]).is_err());
     }
 
     #[test]

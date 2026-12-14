@@ -26,7 +26,7 @@ The command launches the app with `SLATE=1`, waits for the shot, scales it from 
 slate drive --steps steps.json --out shots --size 1280x820 -- path/to/app --its --args
 ```
 
-A hidden window gets no key presses or clicks from macOS, so the app plays them itself from a steps file, saves a PNG for each `shot` step and quits. The command takes the same `--size`, `--wait` (time before the first step) and `--timeout` as `shoot`, checks the steps file before launching, writes each shot as `<out>/<name>.png` in points and fails with the step that went wrong.
+A hidden window gets no key presses or clicks from macOS, so the app plays them itself from a steps file, saves a PNG for each `shot` step and quits. The command takes the same `--size`, `--wait` (time before the first step) and `--timeout` as `shoot`, checks the steps file before launching, writes each shot as `<out>/<name>.png` in points and fails with the step that went wrong. Each steps file is a test, and `--steps` takes several; [Run reports](#run-reports) says what a run prints and leaves in `<out>`.
 
 ```json
 [
@@ -217,6 +217,69 @@ slate disconnect --as phone                             # drops the forward and 
 ```
 
 `slate drive --to` checks first that the server does every step in the file (`GET /info` lists them) and plays none if it doesn't. Selectors never go to the server: slate reads the tree, picks the node and sends its `ref`, and an `until` with a selector watches the tree change until one matches. A node a step waits for on the server, a scroll's `until` or a choose's `option`, has to be given by id or by role and label. Connections live in `~/.slate/connections` (or `$SLATE_HOME/connections`), readable only by you, since each holds its app's token.
+
+## Run reports
+
+```sh
+slate drive --to phone --steps login.json checkout.json --out run --record
+```
+
+```text
+✓ login (1.52s)
+✗ checkout (4.10s)
+    checkout.json:7, step 4 (until "Paid"):
+      no node "Paid" after 5000ms (timeout)
+    saved captures/checkout-failure.png
+    saved captures/checkout.mp4
+1 passed, 1 failed in 5.62s · report: run/report.html
+```
+
+Each steps file is a test, named after the file (`login-2` when two share a name). A test stops at its first failing step and the rest are skipped. `--out` is the run folder: with one test the steps save into it, with several each test saves into `<out>/<test>/`. Every run also writes:
+
+| File | What it holds |
+| --- | --- |
+| `report.html` | The run on one page, nothing to load: tabs for each status with their counts, a search box (`/` to focus it), and each test's steps with their time, the line they start on, expected and actual for a failure, and the shots and video inline. |
+| `report.json` | The same run as JSON: each test's status, time, steps, problem and the files it saved, by path from the run folder. |
+| `junit.xml` | A test suite for each steps file, for CI. A failure is `<failure>`, an infrastructure error `<error>`; saved files are listed in `system-out` as `[[ATTACHMENT\|path]]`. |
+| `captures/` | The shots and recordings slate takes by itself. |
+
+`--format` picks what goes to stdout: `text` (the default, above), `verbose` (each step as it plays, with its time and line), `json` (the whole run at the end), `ndjson` (an event per line as it happens: `run`, `test`, `step`, `test_end`, `run_end`) or `junit`.
+
+A step fails or the run has an error, and they're counted apart. A failure is the app not being as the test said: no node, a timeout, a node that's disabled, out of view or ambiguous, a check that didn't hold. An error is slate not getting to test: the app didn't launch or stopped answering, the server doesn't do a step, a file couldn't be written. When an `expect`, or an `until` with a condition, misses, the report shows the check as expected and what the step saw as actual. Any other failure that says `expected X, got Y` (or `but got`, `but was`, `found`) is shown the same way.
+
+| Exit code | When |
+| --- | --- |
+| `0` | Every test passed. |
+| `1` | A test failed. |
+| `2` | A steps file, or the command line, doesn't read. |
+| `3` | slate couldn't launch, connect to or keep reaching the app; any error in a test. |
+| `4` | The options or a saved connection aren't right, such as `--video mp4` without ffmpeg, or recording without `--to`. |
+
+Through a server (`--to`), slate also captures the app itself. An app slate launches only saves its own `shot` steps, so there `--record`, `--shots every` and recording steps are a config error:
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--shots <when>` | `failure` | `failure` shoots the app when a test fails, as `captures/<test>-failure.png`; `every` shoots it at the end of every test (`<test>-end.png`); `never`. |
+| `--record` | off | Records each test as `captures/<test>.gif` or `.mp4`. |
+| `--video <kind>` | `auto` | `mp4` (needs `ffmpeg` on the PATH), `gif`, or `auto`: MP4 when ffmpeg is there, else GIF. |
+
+A steps file can record part of a test itself, with two steps slate plays rather than the app:
+
+```json
+[
+  { "record": "typing" },
+  { "type": "Hello" },
+  { "stop_record": "typing" }
+]
+```
+
+`{"record": "typing"}` starts a recording saved as `<name>.gif` or `.mp4` next to the test's shots (`{"record": {"name": "typing", "format": "gif"}}` picks the kind), and `{"stop_record": "typing"}` stops it. One left running stops at the end of the test. Recordings are made from the shots the app's server draws, about ten a second, so they show what the app drew, not the device's screen. GIFs are scaled to points and at most 800 wide.
+
+`slate check` reads steps files without an app, every `.json` in a folder given, and says what's wrong with each and on which line. It also notes a selector in a step that waits on the server (`until`, a choose's `option`), which a server can't take. It exits 2 when a file doesn't read:
+
+```sh
+slate check tests/
+```
 
 ## Add Slate to an app
 

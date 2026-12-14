@@ -8,7 +8,7 @@
 //! `until` with a condition reads it each time it changes, checking it on
 //! the Mac ([`slate::check`]).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use image::RgbaImage;
@@ -21,6 +21,7 @@ use slate::wire::Info;
 
 use crate::client::Client;
 use crate::connect::{Connection, connections_dir};
+use crate::report::{Exit, Problem, SavedKind};
 use crate::shoot::to_points;
 use crate::{ActArgs, ShotArgs, TreeArgs};
 
@@ -95,20 +96,27 @@ fn swap_place(value: &mut Value, tree: Option<&Tree>) -> Result<usize, String> {
 }
 
 /// The key of a one-key act body: `press` for `{"press": "send"}`.
-fn form_of(body: &Value) -> Result<&str, String> {
+pub fn form_of(body: &Value) -> Result<&str, String> {
     match body.as_object() {
         Some(form) if form.len() == 1 => Ok(form.keys().next().map(String::as_str).unwrap_or_default()),
         _ => Err("an act is a JSON object with one key, such as {\"press\": \"send\"}".into()),
     }
 }
 
-/// Sends one act, a selector picked against the tree first. A `stale`
-/// answer to a picked `ref` reads the tree and picks once more.
-pub fn act(client: &Client, body: &Value) -> Result<Value, String> {
+/// Whether a body is one act the server can be sent: one key, and not a
+/// step that only the client plays.
+pub fn check_act(body: &Value) -> Result<(), String> {
     let form = form_of(body)?;
     if let Some((_, instead)) = NOT_ACTS.iter().find(|(step, _)| *step == form) {
         return Err(format!("{form} isn't something the app does: {instead}"));
     }
+    Ok(())
+}
+
+/// Sends one act, a selector picked against the tree first. A `stale`
+/// answer to a picked `ref` reads the tree and picks once more.
+pub fn act(client: &Client, body: &Value) -> Result<Value, Problem> {
+    check_act(body)?;
     let picked = selectors(body)? > 0;
     for attempt in 0..2 {
         let mut sent = body.clone();
@@ -117,7 +125,7 @@ pub fn act(client: &Client, body: &Value) -> Result<Value, String> {
         }
         match client.act(&sent) {
             Err(failure) if picked && attempt == 0 && failure.code() == Some("stale") => continue,
-            result => return result.map_err(String::from),
+            result => return result.map_err(Problem::from),
         }
     }
     unreachable!("the second attempt returns")
@@ -127,7 +135,7 @@ pub fn act(client: &Client, body: &Value) -> Result<Value, String> {
 /// waits on the server with `POST /wait`; a selector or a condition is
 /// checked on the Mac against `GET /tree`, again each time the tree changes
 /// and at least every [`POLL`].
-pub fn until(client: &Client, until: &Until) -> Result<(), String> {
+pub fn until(client: &Client, until: &Until) -> Result<(), Problem> {
     if until.condition == Condition::Exists && !matches!(until.node, Target::Select(_)) {
         let body = json!({ "node": until.node, "timeout": until.timeout });
         return match client.wait(&body) {
@@ -136,7 +144,7 @@ pub fn until(client: &Client, until: &Until) -> Result<(), String> {
                 let nearest =
                     client.tree().map(|answer| check::nearest(&until.node, &answer.tree())).unwrap_or_default();
                 let miss = Miss { reason: format!("no node is {}", until.node.describe()), nearest };
-                Err(miss.after(until.timeout))
+                Err(Problem::failure(miss.after(until.timeout)))
             }
             Err(failure) => Err(failure.into()),
         };
@@ -149,7 +157,7 @@ pub fn until(client: &Client, until: &Until) -> Result<(), String> {
         };
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(miss.after(until.timeout));
+            return Err(Problem::failure(miss.after(until.timeout)));
         }
         let look = left.min(POLL).as_millis().max(1) as u64;
         match client.wait(&json!({ "changed": answer.rev, "timeout": look })) {
@@ -161,115 +169,92 @@ pub fn until(client: &Client, until: &Until) -> Result<(), String> {
 }
 
 /// Checks a node once, against the tree as the server reads it now.
-pub fn expect(client: &Client, check: &Check) -> Result<(), String> {
-    check.evaluate(&client.tree()?.tree()).map_err(|miss| miss.to_string())
+pub fn expect(client: &Client, check: &Check) -> Result<(), Problem> {
+    check.evaluate(&client.tree()?.tree()).map_err(|miss| Problem::failure(miss.to_string()))
 }
 
 /// `GET /shot`, scaled from device pixels to points.
-pub fn shot(client: &Client) -> Result<RgbaImage, String> {
+pub fn shot(client: &Client) -> Result<RgbaImage, Problem> {
     let png = client.shot().map_err(|failure| match failure.code() {
-        Some("unsupported") => {
-            format!("{failure}: the app can't take its own shot; a GPUI app needs slate's render feature")
-        }
-        _ => failure.to_string(),
+        Some("unsupported") => Problem::error(format!(
+            "{failure}: the app can't take its own shot; a GPUI app needs slate's render feature"
+        )),
+        _ => Problem::from(failure),
     })?;
-    let image = image::load_from_memory(&png.bytes).map_err(|error| format!("the shot isn't a PNG: {error}"))?;
+    let image = image::load_from_memory(&png.bytes)
+        .map_err(|error| Problem::error(format!("the shot isn't a PNG: {error}")))?;
     let image = image.into_rgba8();
     let scale = png.scale.unwrap_or(1.);
     let points = ((image.width() as f32 / scale).round() as u32, (image.height() as f32 / scale).round() as u32);
     Ok(to_points(image, points))
 }
 
-/// Checks before anything plays that the server does every step's act
-/// form, and that each step's selectors can be sent as refs.
-fn check_forms(info: &Info, steps: &[Step]) -> Result<(), String> {
-    for (index, step) in steps.iter().enumerate() {
-        let problem = |problem: String| format!("step {} ({}): {problem}", index + 1, step.describe());
-        let Some(form) = step.act_form() else {
-            continue;
-        };
-        if !info.does(form) {
-            return Err(problem(format!("{} doesn't do {form}; it does {}", info.server, info.act.join(", "))));
-        }
-        let body = serde_json::to_value(step).map_err(|error| error.to_string())?;
-        selectors(&body).map_err(problem)?;
+/// Checks before anything plays that the server does a step's act form,
+/// and that the step's selectors can be sent as refs. A server that can't
+/// play a step can't run the test: that's an error, not a failure.
+pub fn check_form(info: &Info, step: &Step) -> Result<(), Problem> {
+    let Some(form) = step.act_form() else {
+        return Ok(());
+    };
+    if !info.does(form) {
+        return Err(Problem::error(format!("{} doesn't do {form}; it does {}", info.server, info.act.join(", "))));
     }
+    let body = serde_json::to_value(step).map_err(|error| Problem::error(error.to_string()))?;
+    selectors(&body).map_err(Problem::error)?;
     Ok(())
 }
 
-/// What a drive through a server did.
-#[derive(Debug, Default, PartialEq)]
-pub struct Played {
-    pub played: usize,
-    /// The files written, in order.
-    pub saved: Vec<String>,
-    /// Why it stopped early.
-    pub error: Option<String>,
-}
-
-/// Plays `steps` through the server, saving shots, trees and menu bars in
-/// `out`, after `wait`.
-pub fn play(client: &Client, steps: &[Step], out: &Path, wait: Duration) -> Result<Played, String> {
-    let info = client.info()?;
-    check_forms(&info, steps)?;
-    std::fs::create_dir_all(out).map_err(|error| format!("making {}: {error}", out.display()))?;
-    std::thread::sleep(wait);
-    let mut played = Played::default();
-    for (index, step) in steps.iter().enumerate() {
-        if let Err(problem) = play_step(client, step, out, &mut played.saved) {
-            played.error = Some(format!("step {} ({}): {problem}", index + 1, step.describe()));
-            break;
-        }
-        played.played += 1;
-    }
-    Ok(played)
-}
-
-fn play_step(client: &Client, step: &Step, out: &Path, saved: &mut Vec<String>) -> Result<(), String> {
-    let save = |name: &str, extension: &str, saved: &mut Vec<String>| {
-        let path = out.join(format!("{name}.{extension}"));
-        saved.push(path.display().to_string());
-        path
-    };
+/// Plays one step through the server, saving its shot, tree or menu bar in
+/// `out`. Gives what it saved.
+pub fn play_step(client: &Client, step: &Step, out: &Path) -> Result<Vec<(SavedKind, PathBuf)>, Problem> {
+    let path = |name: &str, extension: &str| out.join(format!("{name}.{extension}"));
     match step {
         Step::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
         Step::Until(wanted) => until(client, wanted)?,
         Step::Expect(check) => expect(client, check)?,
         Step::Shot(name) => {
             let image = shot(client)?;
-            let path = save(name, "png", saved);
-            image
-                .save_with_format(&path, image::ImageFormat::Png)
-                .map_err(|error| format!("writing {}: {error}", path.display()))?;
+            let path = path(name, "png");
+            image.save_with_format(&path, image::ImageFormat::Png).map_err(|error| written(&error, &path))?;
+            return Ok(vec![(SavedKind::Shot, path)]);
         }
         Step::Tree(name) => {
             let tree = client.tree()?.tree();
-            let path = save(name, "json", saved);
-            tree.write(&path).map_err(|error| format!("writing {}: {error}", path.display()))?;
+            let path = path(name, "json");
+            tree.write(&path).map_err(|error| written(&error, &path))?;
+            return Ok(vec![(SavedKind::Tree, path)]);
         }
         Step::Menus(name) => {
             let answer = act(client, &json!({ "menus": name }))?;
-            let path = save(name, "json", saved);
-            let text = serde_json::to_string_pretty(&answer["menus"]).map_err(|error| error.to_string())?;
-            std::fs::write(&path, text + "\n").map_err(|error| format!("writing {}: {error}", path.display()))?;
+            let path = path(name, "json");
+            let text =
+                serde_json::to_string_pretty(&answer["menus"]).map_err(|error| Problem::error(error.to_string()))?;
+            std::fs::write(&path, text + "\n").map_err(|error| written(&error, &path))?;
+            return Ok(vec![(SavedKind::Menus, path)]);
         }
         _ => {
-            let body = serde_json::to_value(step).map_err(|error| error.to_string())?;
+            let body = serde_json::to_value(step).map_err(|error| Problem::error(error.to_string()))?;
             act(client, &body)?;
         }
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
-fn connection(name: &str) -> Result<Client, String> {
-    Ok(Connection::load(&connections_dir()?, name)?.client())
+fn written(error: &dyn std::fmt::Display, path: &Path) -> Problem {
+    Problem::error(format!("writing {}: {error}", path.display()))
+}
+
+/// The client for a saved connection.
+pub fn connection(name: &str) -> Result<Client, Exit> {
+    let dir = connections_dir().map_err(Exit::config)?;
+    Ok(Connection::load(&dir, name).map_err(Exit::connect)?.client())
 }
 
 /// `slate tree`.
-pub fn tree_command(args: &TreeArgs) -> Result<(), String> {
-    let tree = connection(&args.to)?.tree()?.tree();
+pub fn tree_command(args: &TreeArgs) -> Result<(), Exit> {
+    let tree = connection(&args.to)?.tree().map_err(Problem::from)?.tree();
     if let Some(text) = &args.select {
-        let selector = Selector::parse(text).map_err(|error| error.pointed(text))?;
+        let selector = Selector::parse(text).map_err(|error| Exit::parse(error.pointed(text)))?;
         for node in tree.select(&selector) {
             let reference = node.node_ref.map_or("-".into(), |reference| reference.to_string());
             println!("ref {reference}: {}", node.describe());
@@ -278,48 +263,36 @@ pub fn tree_command(args: &TreeArgs) -> Result<(), String> {
     }
     match &args.out {
         Some(path) => {
-            tree.write(path).map_err(|error| format!("writing {}: {error}", path.display()))?;
+            tree.write(path).map_err(|error| Exit::connect(format!("writing {}: {error}", path.display())))?;
             println!("{}", path.display());
         }
-        None => println!("{}", serde_json::to_string_pretty(&tree).map_err(|error| error.to_string())?),
+        None => println!("{}", serde_json::to_string_pretty(&tree).map_err(|error| Exit::connect(error.to_string()))?),
     }
     Ok(())
 }
 
 /// `slate act`.
-pub fn act_command(args: &ActArgs) -> Result<(), String> {
-    let body: Value = serde_json::from_str(&args.body).map_err(|error| format!("the act isn't JSON: {error}"))?;
+pub fn act_command(args: &ActArgs) -> Result<(), Exit> {
+    let body: Value =
+        serde_json::from_str(&args.body).map_err(|error| Exit::parse(format!("the act isn't JSON: {error}")))?;
+    check_act(&body).map_err(Exit::parse)?;
+    selectors(&body).map_err(Exit::parse)?;
     let answer = act(&connection(&args.to)?, &body)?;
     println!("{answer}");
     Ok(())
 }
 
 /// `slate shot`.
-pub fn shot_command(args: &ShotArgs) -> Result<(), String> {
+pub fn shot_command(args: &ShotArgs) -> Result<(), Exit> {
     let image = shot(&connection(&args.to)?)?;
+    let written =
+        |error: &dyn std::fmt::Display, path: &Path| Exit::connect(format!("writing {}: {error}", path.display()));
     if let Some(parent) = args.out.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|error| format!("making {}: {error}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|error| written(&error, parent))?;
     }
-    image
-        .save_with_format(&args.out, image::ImageFormat::Png)
-        .map_err(|error| format!("writing {}: {error}", args.out.display()))?;
+    image.save_with_format(&args.out, image::ImageFormat::Png).map_err(|error| written(&error, &args.out))?;
     println!("{} ({}x{} points)", args.out.display(), image.width(), image.height());
     Ok(())
-}
-
-/// `slate drive --to`: plays a steps file through a connection.
-pub fn drive_command(steps: &[Step], name: &str, out: &Path, wait: Duration) -> Result<(), String> {
-    let played = play(&connection(name)?, steps, out, wait)?;
-    for path in &played.saved {
-        println!("{path}");
-    }
-    match played.error {
-        Some(problem) => Err(format!("played {} of {} steps, then {problem}", played.played, steps.len())),
-        None => {
-            println!("played {} steps", played.played);
-            Ok(())
-        }
-    }
 }
 
 #[cfg(test)]
@@ -424,9 +397,10 @@ mod tests {
     fn act_passes_server_errors_on_and_refuses_steps_that_are_not_acts() {
         let fake = Fake::start(|_| Reply::error(422, "disabled", "Button \"Send\" is disabled"));
         let client = Client::new(fake.port, "t");
-        assert_eq!(act(&client, &json!({"press": "send"})).unwrap_err(), "Button \"Send\" is disabled (disabled)");
-        assert!(act(&client, &json!({"shot": "a"})).unwrap_err().contains("slate shot"));
-        assert!(act(&client, &json!({"press": "a", "focus": "b"})).unwrap_err().contains("one key"));
+        let problem = act(&client, &json!({"press": "send"})).unwrap_err();
+        assert_eq!(problem, Problem::failure("Button \"Send\" is disabled (disabled)"));
+        assert!(act(&client, &json!({"shot": "a"})).unwrap_err().message.contains("slate shot"));
+        assert!(act(&client, &json!({"press": "a", "focus": "b"})).unwrap_err().message.contains("one key"));
         assert_eq!(fake.requests().len(), 1, "nothing sent for a step that isn't an act");
     }
 
@@ -468,7 +442,7 @@ mod tests {
         let client = Client::new(fake.port, "t");
         let wanted = Until::exists(Target::Select("#archive".parse().unwrap()), 100);
         let started = Instant::now();
-        assert_eq!(until(&client, &wanted).unwrap_err(), "no node is #archive after 100 ms");
+        assert_eq!(until(&client, &wanted).unwrap_err(), Problem::failure("no node is #archive after 100 ms"));
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
@@ -480,7 +454,10 @@ mod tests {
         });
         let client = Client::new(fake.port, "t");
         let problem = until(&client, &Until::exists(Target::Id("sned".into()), 100)).unwrap_err();
-        assert_eq!(problem, r#"no node is "sned" after 100 ms; nearest: Button "Send" (id "send") at 10,20"#);
+        assert_eq!(
+            problem,
+            Problem::failure(r#"no node is "sned" after 100 ms; nearest: Button "Send" (id "send") at 10,20"#)
+        );
     }
 
     #[test]
@@ -511,7 +488,7 @@ mod tests {
         let client = Client::new(fake.port, "t");
         let wanted: Until = serde_json::from_value(json!({"node": "send", "is": "disabled", "timeout": 100})).unwrap();
         let problem = until(&client, &wanted).unwrap_err();
-        assert_eq!(problem, r#"Button "Send" (id "send") at 10,20 is enabled after 100 ms"#);
+        assert_eq!(problem, Problem::failure(r#"Button "Send" (id "send") at 10,20 is enabled after 100 ms"#));
     }
 
     #[test]
@@ -522,9 +499,10 @@ mod tests {
         check(json!({"node": "send", "text": "Send"})).unwrap();
         check(json!({"node": {"select": "listitem in #inbox"}, "count": 2})).unwrap();
         let problem = check(json!({"node": {"select": "listitem"}, "count": {"at_least": 3}})).unwrap_err();
-        assert!(problem.starts_with("2 nodes are listitem: ListItem \"Lunch?\""), "{problem}");
+        assert!(problem.message.starts_with("2 nodes are listitem: ListItem \"Lunch?\""), "{problem}");
+        assert_eq!(problem.kind, crate::report::Kind::Failure);
         assert_eq!(fake.lines(), ["GET /tree", "GET /tree", "GET /tree"]);
-        assert!(act(&client, &json!({"expect": "send"})).unwrap_err().contains("expect step"));
+        assert!(check_act(&json!({"expect": "send"})).unwrap_err().contains("expect step"));
     }
 
     #[test]
@@ -538,97 +516,8 @@ mod tests {
         let image = shot(&Client::new(fake.port, "t")).unwrap();
         assert_eq!(image.dimensions(), (10, 20));
         let fake = Fake::start(|_| Reply::error(501, "unsupported", "no render"));
-        assert!(shot(&Client::new(fake.port, "t")).unwrap_err().contains("render feature"));
-    }
-
-    #[test]
-    fn play_sends_each_step_where_the_protocol_says_and_saves_what_it_reads() {
-        let fake = Fake::start(|request| match request.line().as_str() {
-            "GET /info" => Reply::json(200, fake::info(&["press", "focus", "click", "type", "menus"])),
-            "GET /tree" => Reply::json(200, fake::tree()),
-            "GET /shot" => {
-                let mut png = Vec::new();
-                let image = RgbaImage::from_pixel(4, 2, image::Rgba([1, 2, 3, 255]));
-                image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-                Reply { body: png, headers: vec![("Slate-Scale".into(), "2".into())], ..Reply::default() }
-            }
-            "POST /act" if request.json().get("menus").is_some() => {
-                Reply::json(200, json!({"menus": [{"title": "View", "enabled": true}]}))
-            }
-            "POST /act" => Reply::json(200, json!({})),
-            _ => Reply::json(200, json!({"node": {}})),
-        });
-        let steps = slate::steps::parse(
-            r#"[
-                {"until": "send"},
-                {"press": "send"},
-                {"focus": {"role": "button", "label": "Send"}},
-                {"click": {"node": {"select": "listitem in #inbox last"}}},
-                {"type": "hi"},
-                {"wait": 1},
-                {"shot": "after"},
-                {"tree": "start"},
-                {"menus": "bar"}
-            ]"#,
-        )
-        .unwrap();
-        let out = tempfile::tempdir().unwrap();
-        let played = play(&Client::new(fake.port, "t"), &steps, out.path(), Duration::ZERO).unwrap();
-        assert_eq!(played.error, None);
-        assert_eq!(played.played, 9);
-        assert_eq!(
-            fake.lines(),
-            [
-                "GET /info",
-                r#"POST /wait {"node":"send","timeout":10000}"#,
-                r#"POST /act {"press":"send"}"#,
-                r#"POST /act {"focus":{"label":"Send","role":"button"}}"#,
-                "GET /tree",
-                r#"POST /act {"click":{"button":"left","count":1,"node":{"ref":52}}}"#,
-                r#"POST /act {"type":"hi"}"#,
-                "GET /shot",
-                "GET /tree",
-                r#"POST /act {"menus":"bar"}"#,
-            ]
-        );
-        assert_eq!(image::open(out.path().join("after.png")).unwrap().to_rgba8().dimensions(), (2, 1));
-        let saved: Tree =
-            serde_json::from_str(&std::fs::read_to_string(out.path().join("start.json")).unwrap()).unwrap();
-        assert_eq!(saved.nodes[0].children[0].id.as_deref(), Some("send"));
-        let menus: Value =
-            serde_json::from_str(&std::fs::read_to_string(out.path().join("bar.json")).unwrap()).unwrap();
-        assert_eq!(menus[0]["title"], "View");
-        assert_eq!(played.saved.len(), 3);
-    }
-
-    #[test]
-    fn play_stops_at_the_step_that_fails() {
-        let fake = Fake::start(|request| match request.line().as_str() {
-            "GET /info" => Reply::json(200, fake::info(&["press", "type"])),
-            "POST /act" if request.json().get("press").is_some() => Reply::error(404, "no_node", "no node is \"gone\""),
-            _ => Reply::json(200, json!({})),
-        });
-        let steps = slate::steps::parse(r#"[{"type": "a"}, {"press": "gone"}, {"type": "b"}]"#).unwrap();
-        let out = tempfile::tempdir().unwrap();
-        let played = play(&Client::new(fake.port, "t"), &steps, out.path(), Duration::ZERO).unwrap();
-        assert_eq!(played.played, 1);
-        assert_eq!(played.error.as_deref(), Some("step 2 (press \"gone\"): no node is \"gone\" (no_node)"));
-        assert_eq!(fake.requests().len(), 3, "step 3 never went");
-    }
-
-    #[test]
-    fn play_refuses_steps_the_server_does_not_do_before_playing_any() {
-        let fake = server(&["press"]);
-        let steps = slate::steps::parse(r#"[{"press": "send"}, {"key": "cmd-k"}]"#).unwrap();
-        let out = tempfile::tempdir().unwrap();
-        let problem = play(&Client::new(fake.port, "t"), &steps, out.path(), Duration::ZERO).unwrap_err();
-        assert_eq!(problem, "step 2 (key \"cmd-k\"): slate_flutter 0.1.0 doesn't do key; it does press");
-        let fake = server(&["press", "scroll"]);
-        let steps =
-            slate::steps::parse(r#"[{"press": "send"}, {"scroll": {"until": {"select": "listitem last"}, "dy": 40}}]"#)
-                .unwrap();
-        let problem = play(&Client::new(fake.port, "t"), &steps, out.path(), Duration::ZERO).unwrap_err();
-        assert!(problem.starts_with("step 2 (scroll"), "{problem}");
-        assert_eq!(fake.lines(), ["GET /info"]);
+        let problem = shot(&Client::new(fake.port, "t")).unwrap_err();
+        assert_eq!(problem.kind, crate::report::Kind::Error);
+        assert!(problem.message.contains("render feature"), "{problem}");
     }
 }

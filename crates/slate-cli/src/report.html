@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f7f7f8; --panel: #fff; --text: #1d1d1f; --muted: #6b6b73; --line: #e3e3e8;
+  --pass: #1a7f37; --fail: #c62828; --error: #b35c00; --skip: #6b6b73;
+  --pass-bg: #e8f5ec; --fail-bg: #fdecec; --error-bg: #fff3e0; --skip-bg: #f0f0f3;
+  --accent: #3858d6; --code: #f2f2f5;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161618; --panel: #1f1f22; --text: #ececf0; --muted: #9d9da6; --line: #34343a;
+    --pass: #4ac26b; --fail: #ff6b6b; --error: #f0a04b; --skip: #9d9da6;
+    --pass-bg: #17301f; --fail-bg: #3a1b1b; --error-bg: #3a2a15; --skip-bg: #2a2a2e;
+    --accent: #8ea2ff; --code: #2a2a2f;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+main { max-width: 1100px; margin: 0 auto; padding: 24px 20px 64px; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+.meta { color: var(--muted); font-size: 13px; }
+.counts { display: flex; gap: 10px; flex-wrap: wrap; margin: 18px 0; }
+.count { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; min-width: 110px; }
+.count b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+.count span { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+.count.passed b { color: var(--pass); } .count.failed b { color: var(--fail); }
+.count.error b { color: var(--error); } .count.skipped b { color: var(--skip); }
+.bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; position: sticky; top: 0; background: var(--bg); padding: 10px 0; z-index: 2; border-bottom: 1px solid var(--line); }
+.tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+.tabs button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 999px; padding: 4px 12px; cursor: pointer; }
+.tabs button[aria-selected="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.tabs button .n { opacity: .75; margin-left: 4px; font-variant-numeric: tabular-nums; }
+input[type=search] { font: inherit; flex: 1; min-width: 200px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+.empty { color: var(--muted); padding: 32px 0; text-align: center; }
+details.test { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--skip); border-radius: 10px; margin: 10px 0; }
+details.test.passed { border-left-color: var(--pass); } details.test.failed { border-left-color: var(--fail); }
+details.test.error { border-left-color: var(--error); }
+details.test > summary { list-style: none; cursor: pointer; padding: 10px 14px; display: flex; gap: 10px; align-items: baseline; }
+details.test > summary::-webkit-details-marker { display: none; }
+.name { font-weight: 600; } .file { color: var(--muted); font-family: var(--mono); font-size: 12px; }
+.time { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.badge { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; padding: 1px 7px; border-radius: 999px; white-space: nowrap; }
+.badge.passed { color: var(--pass); background: var(--pass-bg); } .badge.failed { color: var(--fail); background: var(--fail-bg); }
+.badge.error { color: var(--error); background: var(--error-bg); } .badge.skipped { color: var(--skip); background: var(--skip-bg); }
+.body { padding: 0 14px 14px; }
+.problem { border-radius: 8px; padding: 10px 12px; margin: 4px 0 12px; background: var(--fail-bg); }
+.problem.error { background: var(--error-bg); }
+.problem .where { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+.problem .msg { font-family: var(--mono); white-space: pre-wrap; word-break: break-word; margin-top: 2px; }
+.diff { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+.diff div { background: var(--panel); border-radius: 6px; padding: 6px 8px; font-family: var(--mono); white-space: pre-wrap; word-break: break-word; }
+.diff div::before { display: block; font: 600 11px/1.6 -apple-system, sans-serif; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.diff .expected::before { content: "Expected"; } .diff .actual::before { content: "Actual"; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+td { padding: 5px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+td.i, td.d, td.l { font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+td.d { text-align: right; }
+td.s { font-family: var(--mono); word-break: break-word; }
+tr.failed td { background: var(--fail-bg); } tr.error td { background: var(--error-bg); }
+tr.skipped td.s { color: var(--muted); }
+.mark { font-weight: 700; } .mark.passed { color: var(--pass); } .mark.failed { color: var(--fail); }
+.mark.error { color: var(--error); } .mark.skipped { color: var(--skip); }
+.step-problem { margin-top: 4px; font-size: 12px; white-space: pre-wrap; }
+.media { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+.media figure { margin: 0; }
+.media figcaption { font-size: 12px; color: var(--muted); font-family: var(--mono); margin-top: 4px; max-width: 320px; word-break: break-all; }
+.media img, .media video { display: block; max-width: 320px; max-height: 360px; border-radius: 6px; border: 1px solid var(--line); background: var(--code); }
+.inline-media { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.inline-media img { max-width: 160px; max-height: 160px; border-radius: 4px; border: 1px solid var(--line); }
+a { color: var(--accent); }
+.warn { color: var(--error); font-size: 12px; margin-top: 8px; }
+.files { font-size: 12px; margin-top: 4px; }
+kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Slate run</h1>
+  <div class="meta" id="meta"></div>
+  <div class="counts" id="counts"></div>
+  <div class="bar">
+    <div class="tabs" role="tablist" id="tabs"></div>
+    <input type="search" id="search" placeholder="Search tests, steps and messages" aria-label="Search">
+    <kbd>/</kbd>
+  </div>
+  <div id="tests"></div>
+  <div class="empty" id="empty" hidden>No tests match.</div>
+</main>
+<script type="application/json" id="run">{{RUN}}</script>
+<script>
+(() => {
+  const run = JSON.parse(document.getElementById("run").textContent);
+  const tests = run.tests || [];
+  const LABEL = { passed: "Passed", failed: "Failed", error: "Error", skipped: "Skipped" };
+  const MARK = { passed: "✓", failed: "✗", error: "!", skipped: "–" };
+
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs || {})) {
+      if (value === undefined || value === null || value === false) continue;
+      if (key === "class") node.className = value;
+      else node.setAttribute(key, value === true ? "" : value);
+    }
+    for (const child of children.flat(Infinity)) {
+      if (child === undefined || child === null || child === false) continue;
+      node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+
+  function time(ms) {
+    if (ms === undefined || ms === null) return "";
+    return ms < 1000 ? ms + "ms" : (ms / 1000).toFixed(2) + "s";
+  }
+
+  // Saved paths are from the run folder, where this page is.
+  function href(path) {
+    return path.split("/").map(encodeURIComponent).join("/");
+  }
+
+  function media(saved, small) {
+    const url = href(saved.path);
+    if (saved.kind === "shot" || (saved.kind === "video" && /\.gif$/i.test(saved.path))) {
+      const img = el("img", { src: url, alt: saved.path, loading: "lazy" });
+      return small ? el("a", { href: url, target: "_blank" }, img)
+        : el("figure", {}, el("a", { href: url, target: "_blank" }, img), el("figcaption", {}, saved.path));
+    }
+    if (saved.kind === "video") {
+      const video = el("video", { src: url, controls: true, preload: "metadata", muted: true, playsinline: true });
+      return el("figure", {}, video, el("figcaption", {}, el("a", { href: url }, saved.path)));
+    }
+    return el("a", { href: url, target: "_blank" }, saved.path);
+  }
+
+  function problemBox(problem, where) {
+    const diff = problem.expected !== undefined && problem.actual !== undefined;
+    // A check's miss is all actual: the diff says it, so the message doesn't again.
+    const said = !(diff && problem.actual === problem.message);
+    const box = el("div", { class: "problem" + (problem.kind === "error" ? " error" : "") },
+      where && el("div", { class: "where" }, where),
+      said && el("div", { class: "msg" }, (problem.kind === "error" ? "Infrastructure error: " : "") + problem.message));
+    if (diff) {
+      box.append(el("div", { class: "diff" },
+        el("div", { class: "expected" }, problem.expected),
+        el("div", { class: "actual" }, problem.actual)));
+    }
+    return box;
+  }
+
+  function place(test) {
+    const step = (test.steps || []).find(s => s.index === test.failed_step);
+    if (!step) return null;
+    const at = test.file && step.line ? test.file + ":" + step.line + " · " : "";
+    return at + "step " + step.index + " (" + step.step + ")";
+  }
+
+  function stepRow(test, step) {
+    const source = step.line ? (test.file ? test.file + ":" : "line ") + step.line : "";
+    const pictures = (step.saved || []).filter(s => s.kind === "shot");
+    const files = (step.saved || []).filter(s => s.kind !== "shot");
+    const cell = el("td", { class: "s" }, step.step,
+      step.problem && step.index !== test.failed_step &&
+        el("div", { class: "step-problem" }, step.problem.message),
+      pictures.length > 0 && el("div", { class: "inline-media" }, pictures.map(s => media(s, true))),
+      files.length > 0 && el("div", { class: "files" }, files.map(s => [media(s, true), " "])));
+    return el("tr", { class: step.status },
+      el("td", { class: "i" }, step.index),
+      el("td", {}, el("span", { class: "mark " + step.status, title: LABEL[step.status] }, MARK[step.status])),
+      cell,
+      el("td", { class: "l" }, source),
+      el("td", { class: "d" }, time(step.duration_ms)));
+  }
+
+  function card(test) {
+    const open = test.status === "failed" || test.status === "error";
+    const body = el("div", { class: "body" });
+    if (test.app) body.append(el("div", { class: "meta" }, test.app));
+    if (test.problem) body.append(problemBox(test.problem, place(test)));
+    if ((test.steps || []).length > 0) {
+      body.append(el("table", {},
+        el("thead", {}, el("tr", {}, el("th", {}, "#"), el("th", {}), el("th", {}, "Step"),
+          el("th", {}, "Source"), el("th", { style: "text-align:right" }, "Time"))),
+        el("tbody", {}, test.steps.map(step => stepRow(test, step)))));
+    }
+    if ((test.saved || []).length > 0) body.append(el("div", { class: "media" }, test.saved.map(s => media(s, false))));
+    for (const warning of test.warnings || []) body.append(el("div", { class: "warn" }, "Warning: " + warning));
+    const details = el("details", { class: "test " + test.status, open },
+      el("summary", {},
+        el("span", { class: "badge " + test.status }, LABEL[test.status]),
+        el("span", { class: "name" }, test.name),
+        test.file && el("span", { class: "file" }, test.file),
+        el("span", { class: "time" }, time(test.duration_ms))),
+      body);
+    details.dataset.status = test.status;
+    details.dataset.text = [test.name, test.file, test.app, test.problem && test.problem.message,
+      ...(test.steps || []).flatMap(s => [s.step, s.problem && s.problem.message])]
+      .filter(Boolean).join("\n").toLowerCase();
+    return details;
+  }
+
+  const summary = run.summary || {};
+  document.getElementById("meta").textContent =
+    [run.started, "took " + time(run.duration_ms), run.slate].filter(Boolean).join(" · ");
+  const counts = [["tests", "Tests", summary.tests], ["passed", "Passed", summary.passed],
+    ["failed", "Failed", summary.failed], ["error", "Errors", summary.errors]];
+  if (summary.skipped) counts.push(["skipped", "Skipped", summary.skipped]);
+  document.getElementById("counts").append(...counts.map(([cls, label, n]) =>
+    el("div", { class: "count " + cls }, el("b", {}, n || 0), el("span", {}, label))));
+
+  const list = document.getElementById("tests");
+  const cards = tests.map(card);
+  list.append(...cards);
+
+  const tabs = [["all", "All", tests.length], ["failed", "Failed", summary.failed],
+    ["error", "Errors", summary.errors], ["passed", "Passed", summary.passed], ["skipped", "Skipped", summary.skipped]]
+    .filter(([key, , n]) => key === "all" || n > 0);
+  const first = (summary.failed || summary.errors) ? (summary.failed ? "failed" : "error") : "all";
+  let current = (location.hash.slice(1) && tabs.some(([key]) => key === location.hash.slice(1)))
+    ? location.hash.slice(1) : first;
+  const tabBar = document.getElementById("tabs");
+  const buttons = tabs.map(([key, label, n]) => {
+    const button = el("button", { role: "tab", "data-tab": key }, label, el("span", { class: "n" }, n || 0));
+    button.addEventListener("click", () => { current = key; history.replaceState(null, "", "#" + key); show(); });
+    return button;
+  });
+  tabBar.append(...buttons);
+
+  const search = document.getElementById("search");
+  search.addEventListener("input", show);
+  document.addEventListener("keydown", event => {
+    if (event.key === "/" && document.activeElement !== search) { event.preventDefault(); search.focus(); }
+    if (event.key === "Escape" && document.activeElement === search) { search.value = ""; show(); search.blur(); }
+  });
+
+  function show() {
+    const words = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+    let shown = 0;
+    for (const node of cards) {
+      const visible = (current === "all" || node.dataset.status === current) &&
+        words.every(word => node.dataset.text.includes(word));
+      node.hidden = !visible;
+      if (visible) shown++;
+    }
+    for (const button of buttons) button.setAttribute("aria-selected", String(button.dataset.tab === current));
+    document.getElementById("empty").hidden = shown > 0;
+  }
+  show();
+})();
+</script>
+</body>
+</html>
