@@ -456,6 +456,7 @@ pub fn play<W: Write>(
             report.steps.clear();
             let mut player = Player {
                 client,
+                info: &info,
                 test,
                 dir,
                 out,
@@ -550,6 +551,8 @@ fn seconds(ms: u64) -> String {
 /// ends.
 struct Player<'p, 'r, W: Write> {
     client: &'p Client,
+    /// What the app's server does, from `GET /info`.
+    info: &'p Info,
     test: &'p Test,
     dir: &'p Path,
     out: &'p Path,
@@ -865,7 +868,7 @@ impl<W: Write> Player<'_, '_, W> {
         let started = Instant::now();
         // What a step that failed saved, for the report to show.
         let mut kept = Vec::new();
-        let (client, dir, options) = (self.client, self.dir, self.options);
+        let (client, info, dir, options) = (self.client, self.info, self.dir, self.options);
         let left = self.left();
         let result = match (self.overdue(), &line.item) {
             (Some(problem), _) => Err(problem),
@@ -882,7 +885,7 @@ impl<W: Write> Player<'_, '_, W> {
             }
             (None, Item::Step(step)) => {
                 let step = capped(&sent(step, &self.test.path), left);
-                remote::play_step(client, &step, dir).map_err(|problem| problem.of_step(&step))
+                remote::play_step(client, info, &step, dir).map_err(|problem| problem.of_step(&step))
             }
             (None, Item::Record { name, encoding }) => {
                 let encoding = encoding.unwrap_or(options.encoding);
@@ -910,7 +913,7 @@ impl<W: Write> Player<'_, '_, W> {
                     }
                     Ok(Done::Play(step, shown)) => {
                         described = format!("{described} → {shown}");
-                        remote::play_step(client, &step, dir)
+                        remote::play_step(client, info, &step, dir)
                     }
                     Err(problem) => Err(problem),
                 }
@@ -1753,6 +1756,15 @@ mod tests {
         assert_eq!(report.problem.unwrap().message, "slate_flutter 0.1.0 doesn't do key; it does press");
         assert_eq!(report.steps[0].status, Status::Skipped);
         assert_eq!(fake.lines(), ["GET /info"]);
+    }
+
+    #[test]
+    fn scroll_steps_play_as_pages_on_a_server_that_scrolls_only_a_node_by_page() {
+        let fake = fake::paged(50);
+        let steps = r#"[{"scroll": {"node": "list", "until": "row-40"}}, {"expect": "row-40"},
+            {"scroll": {"node": "list", "ticks": -2}}, {"scroll": {"node": "list", "to": "top"}}, {"expect": "row-0"}]"#;
+        let (report, _out, _) = played(&fake, &test(steps), Shots::Never);
+        assert_eq!(report.status, Status::Passed, "{:?}", report.problem);
     }
 
     #[test]

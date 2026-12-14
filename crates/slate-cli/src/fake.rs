@@ -198,3 +198,72 @@ pub fn tree() -> Value {
         }]
     })
 }
+
+/// A server like slate_flutter's with a list of `rows` rows 40 points
+/// tall, 200 points of them in view: it scrolls the list only a page at
+/// a time, or `show`s a row, and builds a row past each edge, clipped.
+pub fn paged(rows: u32) -> Fake {
+    let offset = Mutex::new(0u32);
+    let bottom = rows * 40 - 200;
+    Fake::start(move |request| {
+        let mut offset = offset.lock().unwrap();
+        let tree = |offset: u32| {
+            let mut actions = Vec::new();
+            if offset > 0 {
+                actions.push("scroll_up");
+            }
+            if offset < bottom {
+                actions.push("scroll_down");
+            }
+            let shown = (offset / 40).saturating_sub(1)..((offset + 200) / 40 + 1).min(rows);
+            let rows: Vec<Value> = shown
+                .map(|row| {
+                    let y = 100. + (row * 40) as f32 - offset as f32;
+                    json!({
+                        "ref": 100 + row, "role": "Label", "id": format!("row-{row}"),
+                        "frame": {"x": 0.0, "y": y, "width": 300.0, "height": 40.0},
+                        "enabled": true, "focused": false, "actions": ["show"],
+                        "clipped": !(100. ..300.).contains(&(y + 20.))
+                    })
+                })
+                .collect();
+            json!({
+                "rev": offset + 1,
+                "window": {"width": 300.0, "height": 400.0, "scale": 1.0},
+                "nodes": [{
+                    "ref": 1, "role": "GenericContainer",
+                    "frame": {"x": 0.0, "y": 0.0, "width": 300.0, "height": 400.0},
+                    "enabled": true, "focused": false,
+                    "children": [{
+                        "ref": 50, "role": "ScrollView", "id": "list",
+                        "frame": {"x": 0.0, "y": 100.0, "width": 300.0, "height": 200.0},
+                        "enabled": true, "focused": false, "actions": actions, "children": rows
+                    }]
+                }]
+            })
+        };
+        match request.line().as_str() {
+            "GET /info" => Reply::json(200, info(&["press", "scroll_node", "show"])),
+            "GET /tree" => Reply::json(200, tree(*offset)),
+            "POST /act" => {
+                let body = request.json();
+                if let Some(row) = body["show"]["ref"].as_u64() {
+                    *offset = ((row as u32 - 100) * 40).min(bottom);
+                } else {
+                    assert_eq!(body["scroll"]["node"], json!({"ref": 50}), "{body}");
+                    *offset = match body["scroll"]["direction"].as_str() {
+                        Some("down") if *offset < bottom => (*offset + 200).min(bottom),
+                        Some("up") if *offset > 0 => offset.saturating_sub(200),
+                        _ => return Reply::error(422, "no_action", "List can't scroll that way"),
+                    };
+                }
+                Reply::json(200, json!({}))
+            }
+            "POST /wait" if request.json()["changed"] == json!(*offset + 1) => {
+                Reply::error(408, "timeout", "the tree didn't change")
+            }
+            "POST /wait" => Reply::json(200, json!({"rev": *offset + 1})),
+            _ => Reply::error(404, "no_endpoint", "no"),
+        }
+    })
+}

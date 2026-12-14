@@ -7,6 +7,10 @@
 //! tree's `rev`. Checks don't either: an `expect` reads the tree once and an
 //! `until` with a condition reads it each time it changes, checking it on
 //! the Mac ([`slate::check`]).
+//!
+//! A server that scrolls only a node a page at a time (`scroll_node` and
+//! `show` in `GET /info`, as slate_flutter does) gets a scroll step as pages,
+//! played here: see [`scroll_pages`].
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -15,8 +19,8 @@ use image::RgbaImage;
 use serde_json::{Value, json};
 use slate::check::{self, Check, Condition, Miss};
 use slate::select::Selector;
-use slate::steps::{POLL, Step, Until};
-use slate::tree::{Target, Tree};
+use slate::steps::{Edge, POLL, Place, Scroll, Step, Until};
+use slate::tree::{Node, Target, Tree};
 use slate::wire::Info;
 
 use crate::client::Client;
@@ -197,6 +201,18 @@ pub fn check_form(info: &Info, step: &Step) -> Result<(), Problem> {
     let Some(form) = step.act_form() else {
         return Ok(());
     };
+    if let Step::Scroll(scroll) = step {
+        if by_pages(info, scroll) {
+            // Its selectors, `until`'s too, are picked here against the tree.
+            return Ok(());
+        }
+        if !info.does(form) && info.does("scroll_node") {
+            return Err(Problem::error(format!(
+                "{} doesn't scroll at a point; scroll over a node, like scroll #list down 2",
+                info.server
+            )));
+        }
+    }
     if !info.does(form) {
         return Err(Problem::error(format!("{} doesn't do {form}; it does {}", info.server, info.act.join(", "))));
     }
@@ -207,9 +223,10 @@ pub fn check_form(info: &Info, step: &Step) -> Result<(), Problem> {
 
 /// Plays one step through the server, saving its shot, tree or menu bar in
 /// `out`. Gives what it saved.
-pub fn play_step(client: &Client, step: &Step, out: &Path) -> Result<Vec<(SavedKind, PathBuf)>, Problem> {
+pub fn play_step(client: &Client, info: &Info, step: &Step, out: &Path) -> Result<Vec<(SavedKind, PathBuf)>, Problem> {
     let path = |name: &str, extension: &str| out.join(format!("{name}.{extension}"));
     match step {
+        Step::Scroll(scroll) if by_pages(info, scroll) => scroll_pages(client, info, scroll)?,
         Step::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
         Step::Until(wanted) => until(client, wanted)?,
         Step::Expect(check) => expect(client, check)?,
@@ -239,6 +256,272 @@ pub fn play_step(client: &Client, step: &Step, out: &Path) -> Result<Vec<(SavedK
         }
     }
     Ok(Vec::new())
+}
+
+/// Whether a scroll plays here as pages over `scroll_node`: the server
+/// doesn't take a `scroll` step whole, and the scroll is over a node or
+/// until one shows, not at a point.
+pub fn by_pages(info: &Info, scroll: &Scroll) -> bool {
+    !info.does("scroll") && info.does("scroll_node") && !matches!(scroll.place, Some(Place::Point(_)))
+}
+
+/// How long the tree stays the same before a page counts as done: a page
+/// animates past the frame the act draws.
+const STILL: u64 = 250;
+
+/// The longest a page is given to stop moving.
+const SETTLE: Duration = Duration::from_secs(3);
+
+/// A scroll played a page at a time, `{"scroll": {"node": …, "direction": …}}`,
+/// for a server that scrolls no other way. `ticks` scroll that many pages,
+/// `dx` and `dy` the nearest whole number of the node's pages (at least
+/// one), and `to` an edge pages until the node can't scroll that way any
+/// more. A scroll `until` a node pages toward it, back the other way once
+/// it can't go further, and has the server `show` it once it's in the tree
+/// but out of view.
+pub fn scroll_pages(client: &Client, info: &Info, scroll: &Scroll) -> Result<(), Problem> {
+    if let Some(target) = &scroll.until {
+        return scroll_until(client, info, scroll, target);
+    }
+    let Some(Place::Node { node: over, .. }) = &scroll.place else {
+        return Err(Problem::error("a scroll needs a node to scroll over"));
+    };
+    let answer = client.tree()?;
+    let tree = answer.tree();
+    let area = tree.find(over).map_err(Problem::failure)?;
+    let pages = |by: f32, extent: f32| if extent > 0. { (by.abs() / extent).round().max(1.) as u32 } else { 1 };
+    // Each way to go and how many pages; none goes to the edge.
+    let moves: Vec<(Way, Option<u32>)> = match (scroll.to, scroll.ticks) {
+        (Some(edge), _) => vec![(Way::to(edge), None)],
+        (None, Some(ticks)) => vec![(if ticks < 0. { Way::Up } else { Way::Down }, Some(ticks.abs().round() as u32))],
+        (None, None) => {
+            let mut moves = Vec::new();
+            if scroll.dy != 0. {
+                moves.push((
+                    if scroll.dy < 0. { Way::Up } else { Way::Down },
+                    Some(pages(scroll.dy, area.frame.height)),
+                ));
+            }
+            if scroll.dx != 0. {
+                moves.push((
+                    if scroll.dx < 0. { Way::Left } else { Way::Right },
+                    Some(pages(scroll.dx, area.frame.width)),
+                ));
+            }
+            moves
+        }
+    };
+    let started = Instant::now();
+    for (way, count) in moves {
+        let mut done = 0;
+        while count.is_none_or(|count| done < count) {
+            let answer = client.tree()?;
+            let tree = answer.tree();
+            let area = tree.find(over).map_err(Problem::failure)?;
+            // One already at that edge is done; one that doesn't scroll at
+            // all goes to the server, which says what it can do instead.
+            if !area.can(way.action()) && (done > 0 || area.scrolls()) {
+                break;
+            }
+            if count.is_none() && started.elapsed() >= Duration::from_millis(scroll.timeout) {
+                let edge = format!("{:?}", scroll.to.unwrap_or(Edge::Bottom)).to_lowercase();
+                return Err(Problem::failure(format!(
+                    "{} didn't reach its {edge} in {} ms",
+                    area.describe(),
+                    scroll.timeout
+                )));
+            }
+            page(client, area, way, answer.rev)?;
+            done += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Pages until `target` shows: see [`scroll_pages`].
+fn scroll_until(client: &Client, info: &Info, scroll: &Scroll, target: &Target) -> Result<(), Problem> {
+    let started = Instant::now();
+    let ahead = Way::of(scroll);
+    let mut back = false;
+    let mut showed = false;
+    loop {
+        let answer = client.tree()?;
+        let tree = answer.tree();
+        let found = if tree.count(target) == 0 { None } else { Some(tree.find(target).map_err(Problem::failure)?) };
+        if let Some(node) = found {
+            if tree.find_shown(target).is_ok() {
+                return Ok(());
+            }
+            if let (Some(reference), false, true) = (node.node_ref, showed, info.does("show")) {
+                showed = true;
+                client.act(&json!({ "show": { "ref": reference } }))?;
+                settle(client, answer.rev)?;
+                continue;
+            }
+        }
+        let area = match (&scroll.place, found) {
+            (Some(Place::Node { node: over, .. }), _) => tree.find(over).map_err(Problem::failure)?,
+            (_, Some(node)) => area_of(&tree, node).ok_or_else(|| {
+                Problem::failure(format!("{} is out of view and isn't in anything that scrolls", node.describe()))
+            })?,
+            (_, None) => match tree.scroll_areas().as_slice() {
+                [area] => area,
+                areas => {
+                    return Err(Problem::failure(format!(
+                        "no node is {} yet, and the window has {} scroll areas: say which to scroll over",
+                        target.describe(),
+                        areas.len()
+                    )));
+                }
+            },
+        };
+        let way = match found {
+            Some(node) => Way::toward(area, node).unwrap_or(ahead),
+            None if back => ahead.back(),
+            None => ahead,
+        };
+        if !area.can(way.action()) {
+            if found.is_none() && !back {
+                back = true;
+                continue;
+            }
+            return Err(Problem::failure(match found {
+                Some(node) => format!("{} is out of view and scrolling doesn't bring it in", node.describe()),
+                None => format!("scrolled both ways and no node is {}", target.describe()),
+            }));
+        }
+        if started.elapsed() >= Duration::from_millis(scroll.timeout) {
+            return Err(Problem::failure(format!(
+                "{} didn't scroll into view in {} ms",
+                target.describe(),
+                scroll.timeout
+            )));
+        }
+        page(client, area, way, answer.rev)?;
+    }
+}
+
+/// One page of `area` the `way` given, waiting for it to stop moving.
+fn page(client: &Client, area: &Node, way: Way, rev: u64) -> Result<(), Problem> {
+    let reference =
+        area.node_ref.ok_or_else(|| Problem::error(format!("{} has no ref in the server's tree", area.describe())))?;
+    client.act(&json!({ "scroll": { "node": { "ref": reference }, "direction": way.name() } }))?;
+    settle(client, rev)
+}
+
+/// Waits until the tree has stayed the same for [`STILL`], at most
+/// [`SETTLE`].
+fn settle(client: &Client, mut rev: u64) -> Result<(), Problem> {
+    let deadline = Instant::now() + SETTLE;
+    while Instant::now() < deadline {
+        match client.wait(&json!({ "changed": rev, "timeout": STILL })) {
+            Ok(answer) => match answer["rev"].as_u64() {
+                Some(now) => rev = now,
+                None => return Ok(()),
+            },
+            Err(failure) if failure.code() == Some("timeout") => return Ok(()),
+            Err(failure) => return Err(failure.into()),
+        }
+    }
+    Ok(())
+}
+
+/// The innermost node `node` is in that scrolls. Found by address: a
+/// server's tree has no handles for [`Tree::ancestors`].
+fn area_of<'t>(tree: &'t Tree, node: &Node) -> Option<&'t Node> {
+    fn walk<'t>(nodes: &'t [Node], node: &Node, path: &mut Vec<&'t Node>) -> bool {
+        for each in nodes {
+            if std::ptr::eq(each, node) {
+                return true;
+            }
+            path.push(each);
+            if walk(&each.children, node, path) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+    let mut path = Vec::new();
+    walk(&tree.nodes, node, &mut path);
+    path.into_iter().rev().find(|each| each.scrolls())
+}
+
+/// A way a page goes: the content that comes into view, as `scroll_node`
+/// names it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl Way {
+    /// The way a scroll's `dy` or `dx` goes; down when it gives neither.
+    fn of(scroll: &Scroll) -> Self {
+        match (scroll.dy, scroll.dx) {
+            (dy, _) if dy < 0. => Way::Up,
+            (dy, _) if dy > 0. => Way::Down,
+            (_, dx) if dx < 0. => Way::Left,
+            (_, dx) if dx > 0. => Way::Right,
+            _ => Way::Down,
+        }
+    }
+
+    fn to(edge: Edge) -> Self {
+        match edge {
+            Edge::Top => Way::Up,
+            Edge::Bottom => Way::Down,
+            Edge::Left => Way::Left,
+            Edge::Right => Way::Right,
+        }
+    }
+
+    /// The way from `area` to a node outside it, if it is.
+    fn toward(area: &Node, node: &Node) -> Option<Self> {
+        let (x, y) = node.frame.center();
+        let frame = area.frame;
+        if y > frame.y + frame.height {
+            Some(Way::Down)
+        } else if y < frame.y {
+            Some(Way::Up)
+        } else if x > frame.x + frame.width {
+            Some(Way::Right)
+        } else if x < frame.x {
+            Some(Way::Left)
+        } else {
+            None
+        }
+    }
+
+    fn back(self) -> Self {
+        match self {
+            Way::Up => Way::Down,
+            Way::Down => Way::Up,
+            Way::Left => Way::Right,
+            Way::Right => Way::Left,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Way::Up => "up",
+            Way::Down => "down",
+            Way::Left => "left",
+            Way::Right => "right",
+        }
+    }
+
+    /// The node action a page this way needs: `scroll_down`.
+    fn action(self) -> &'static str {
+        match self {
+            Way::Up => "scroll_up",
+            Way::Down => "scroll_down",
+            Way::Left => "scroll_left",
+            Way::Right => "scroll_right",
+        }
+    }
 }
 
 fn written(error: &dyn std::fmt::Display, path: &Path) -> Problem {
@@ -277,8 +560,21 @@ pub fn act_command(args: &ActArgs) -> Result<(), Exit> {
     let body: Value =
         serde_json::from_str(&args.body).map_err(|error| Exit::parse(format!("the act isn't JSON: {error}")))?;
     check_act(&body).map_err(Exit::parse)?;
+    let client = connection(&args.to)?;
+    // A scroll step to a server that scrolls only by page plays here.
+    if form_of(&body) == Ok("scroll") && body["scroll"].get("direction").is_none() {
+        let info = client.info().map_err(Problem::from)?;
+        let step = slate::steps::parse(&format!("[{body}]")).map_err(Exit::parse)?.remove(0);
+        if let Step::Scroll(scroll) = &step
+            && by_pages(&info, scroll)
+        {
+            scroll_pages(&client, &info, scroll)?;
+            println!("{{}}");
+            return Ok(());
+        }
+    }
     selectors(&body).map_err(Exit::parse)?;
-    let answer = act(&connection(&args.to)?, &body)?;
+    let answer = act(&client, &body)?;
     println!("{answer}");
     Ok(())
 }
@@ -520,5 +816,107 @@ mod tests {
         let problem = shot(&Client::new(fake.port, "t")).unwrap_err();
         assert_eq!(problem.kind, crate::report::Kind::Error);
         assert!(problem.message.contains("render feature"), "{problem}");
+    }
+
+    fn scroll(json: Value) -> Step {
+        slate::steps::parse(&format!("[{}]", json!({ "scroll": json }))).unwrap().remove(0)
+    }
+
+    /// The acts a run sent, without the reads and waits between them.
+    fn acts(fake: &Fake) -> Vec<String> {
+        fake.lines()
+            .into_iter()
+            .filter(|line| line.starts_with("POST /act"))
+            .map(|line| line[10..].to_owned())
+            .collect()
+    }
+
+    fn page(way: &str) -> String {
+        json!({"scroll": {"direction": way, "node": {"ref": 50}}}).to_string()
+    }
+
+    #[test]
+    fn a_server_that_scrolls_by_page_gets_a_scroll_as_pages() {
+        let fake = fake::paged(50);
+        let client = Client::new(fake.port, "t");
+        let info = client.info().unwrap();
+        let out = Path::new("unused");
+        play_step(&client, &info, &scroll(json!({"node": "list", "ticks": 2})), out).unwrap();
+        assert_eq!(acts(&fake), [page("down"), page("down")]);
+
+        let fake = fake::paged(50);
+        let client = Client::new(fake.port, "t");
+        play_step(&client, &info, &scroll(json!({"node": "list", "dy": 450})), out).unwrap();
+        assert_eq!(acts(&fake), [page("down"), page("down")], "450 points is two pages of 200, rounded");
+        play_step(&client, &info, &scroll(json!({"node": "list", "dy": -10})), out).unwrap();
+        assert_eq!(acts(&fake)[2..], [page("up")], "at least a page");
+
+        let fake = fake::paged(8);
+        let client = Client::new(fake.port, "t");
+        play_step(&client, &info, &scroll(json!({"node": {"select": "#list"}, "to": "bottom"})), out).unwrap();
+        assert_eq!(acts(&fake), [page("down")], "a page, then the list can't scroll down");
+        play_step(&client, &info, &scroll(json!({"node": "list", "ticks": 3})), out).unwrap();
+        assert_eq!(acts(&fake).len(), 1, "already at the bottom: nothing to send");
+    }
+
+    #[test]
+    fn a_scroll_until_pages_to_the_node_and_shows_it() {
+        let fake = fake::paged(50);
+        let client = Client::new(fake.port, "t");
+        let info = client.info().unwrap();
+        let out = Path::new("unused");
+        play_step(&client, &info, &scroll(json!({"node": "list", "until": "row-15"})), out).unwrap();
+        // Rows 0-4 show, then 5-9, then 10-14 with row 15 built past the edge.
+        assert_eq!(acts(&fake), [page("down"), page("down"), json!({"show": {"ref": 115}}).to_string()]);
+
+        let fake = fake::paged(50);
+        let client = Client::new(fake.port, "t");
+        play_step(&client, &info, &scroll(json!({"until": {"select": "#row-7"}})), out).unwrap();
+        assert_eq!(acts(&fake), [page("down")], "the one scroll area, a selector picked here");
+        // Row 4 is built above the list's edge; a server without show pages
+        // toward it, whatever dy says.
+        let no_show: Info = serde_json::from_value(fake::info(&["scroll_node"])).unwrap();
+        play_step(&client, &no_show, &scroll(json!({"until": "row-4", "dy": 40})), out).unwrap();
+        assert_eq!(acts(&fake)[1..], [page("up")]);
+    }
+
+    #[test]
+    fn a_scroll_until_a_node_never_there_goes_both_ways_then_fails() {
+        let fake = fake::paged(12);
+        let client = Client::new(fake.port, "t");
+        let info = client.info().unwrap();
+        let problem = scroll_pages(
+            &client,
+            &info,
+            &match scroll(json!({"node": "list", "until": "row-99"})) {
+                Step::Scroll(scroll) => scroll,
+                _ => unreachable!(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(problem, Problem::failure(r#"scrolled both ways and no node is "row-99""#));
+        assert_eq!(acts(&fake), [page("down"), page("down"), page("up"), page("up")]);
+    }
+
+    #[test]
+    fn a_scroll_is_checked_against_what_the_server_does() {
+        let flutter: Info = serde_json::from_value(fake::info(&["press", "scroll_node", "show"])).unwrap();
+        let gpui: Info = serde_json::from_value(fake::info(&["press", "scroll"])).unwrap();
+        let until = scroll(json!({"node": "list", "until": {"select": "#row-9"}}));
+        check_form(&flutter, &until).unwrap();
+        check_form(&flutter, &scroll(json!({"node": "list", "to": "top"}))).unwrap();
+        let problem = check_form(&flutter, &scroll(json!({"x": 1, "y": 2, "dy": 40}))).unwrap_err();
+        assert!(problem.message.contains("doesn't scroll at a point; scroll over a node"), "{problem}");
+        check_form(&gpui, &scroll(json!({"x": 1, "y": 2, "dy": 40}))).unwrap();
+        assert!(check_form(&gpui, &until).unwrap_err().message.contains("in until"), "the server waits for it");
+    }
+
+    #[test]
+    fn a_server_that_scrolls_gets_the_step_whole() {
+        let fake = server(&["scroll", "scroll_node"]);
+        let client = Client::new(fake.port, "t");
+        let info = client.info().unwrap();
+        play_step(&client, &info, &scroll(json!({"node": "inbox", "until": "row-9"})), Path::new("unused")).unwrap();
+        assert_eq!(fake.lines()[1..], [r#"POST /act {"scroll":{"node":"inbox","timeout":10000,"until":"row-9"}}"#]);
     }
 }
