@@ -12,6 +12,8 @@ slate = { path = "crates/slate", default-features = false }
 # The GPUI the apps use (kaepora, midna, taskboard).
 gpui-kit = { version = "0.7", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Selector regexes. Already in the apps' lock files through GPUI.
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

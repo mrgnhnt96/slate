@@ -6956,6 +6956,7 @@ dependencies = [
  "image",
  "objc",
  "raw-window-handle",
+ "regex",
  "serde",
  "serde_json",
  "wry",

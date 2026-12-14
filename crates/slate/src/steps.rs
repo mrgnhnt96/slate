@@ -22,6 +22,7 @@
 //!   { "shot": "after-search" },
 //!   { "until": "search-results" },
 //!   { "press": { "role": "button", "label": "Send" } },
+//!   { "press": { "select": "row in #inbox :has(#unread-dot) first" } },
 //!   { "focus": "search" },
 //!   { "click": { "node": "inbox-row-1" } },
 //!   { "tree": "after-send" }
@@ -29,8 +30,10 @@
 //! ```
 //!
 //! `press`, `focus`, `until` and a `click` with a `node` pick a node from the
-//! window's accessibility tree ([`crate::tree`]) by its accessibility id, or
-//! by its role and label, so they keep working when the layout moves.
+//! window's accessibility tree ([`crate::tree`]) by its accessibility id, by
+//! its role and label, or by a selector ([`crate::select`]), so they keep
+//! working when the layout moves. A selector that doesn't read stops the
+//! file before the app starts, with the column it went wrong at.
 //!
 //! Clicks, drags and scrolls over a native view the app laid over its GPUI
 //! view (a `wry` WKWebView) go to that view as AppKit events, and keys and
@@ -109,7 +112,9 @@ pub struct Until {
 pub const UNTIL_TIMEOUT: u64 = 5000;
 
 /// `{"until": "send"}` or `{"until": {"node": "send", "timeout": 2000}}`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Read by hand rather than untagged, so a node that doesn't read says why
+/// (a selector's column) instead of matching no form.
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 enum UntilForm {
     Full {
@@ -122,6 +127,27 @@ enum UntilForm {
 
 fn until_timeout() -> u64 {
     UNTIL_TIMEOUT
+}
+
+impl<'de> Deserialize<'de> for UntilForm {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Full {
+            node: Target,
+            #[serde(default = "until_timeout")]
+            timeout: u64,
+        }
+
+        use serde::de::Error;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let full = value.as_object().is_some_and(|form| form.contains_key("node") || form.contains_key("timeout"));
+        if full {
+            let Full { node, timeout } = serde_json::from_value(value).map_err(D::Error::custom)?;
+            Ok(UntilForm::Full { node, timeout })
+        } else {
+            serde_json::from_value(value).map(UntilForm::Node).map_err(D::Error::custom)
+        }
+    }
 }
 
 impl From<UntilForm> for Until {
@@ -465,7 +491,9 @@ mod tests {
                 {"focus": {"role": "text field", "label": "To"}},
                 {"until": "sent"},
                 {"until": {"node": {"label": "Sent"}, "timeout": 900}},
-                {"click": {"node": "inbox", "count": 2}}
+                {"click": {"node": "inbox", "count": 2}},
+                {"press": {"select": "button \"Send\" in #composer"}},
+                {"until": {"node": {"select": "row ~\"sent\""}, "timeout": 900}}
             ]"#,
         )
         .unwrap();
@@ -521,6 +549,8 @@ mod tests {
                     count: 2,
                     ..Click::at(0., 0.)
                 }),
+                Step::Press(Target::Select("button \"Send\" in #composer".parse().unwrap())),
+                Step::Until(Until { node: Target::Select("row ~\"sent\"".parse().unwrap()), timeout: 900 }),
             ]
         );
     }
@@ -552,6 +582,14 @@ mod tests {
             (r#"[{"press": ""}]"#, "id is empty"),
             (r#"[{"focus": {}}]"#, "say which node"),
             (r#"[{"until": {"node": {}}}]"#, "say which node"),
+            (r#"[{"press": {"select": "button \"Send"}}]"#, "no closing quote (column 8)"),
+            (r#"[{"focus": {"select": "[colour]"}}]"#, "no property `colour`"),
+            (r#"[{"click": {"node": {"select": "row nth 0"}}}]"#, "(column 9)"),
+            (r#"[{"until": {"select": "row,"}}]"#, "(column 5)"),
+            (r#"[{"until": {"node": {"select": "row,"}, "timeout": 9}}]"#, "(column 5)"),
+            (r##"[{"press": {"select": "#send", "role": "button"}}]"##, "unknown field"),
+            (r#"[{"press": {"lable": "Send"}}]"#, "unknown field `lable`"),
+            (r#"[{"press": 7}]"#, "a node is an id"),
             (r#"[{"tree": "a"}, {"shot": "a"}]"#, "step 2: there's already"),
             (r#"[{"tree": "../a"}]"#, "shot name"),
             (r#"[{"click": {"x": 1, "y": 2, "z": 3}}]"#, "unknown field"),

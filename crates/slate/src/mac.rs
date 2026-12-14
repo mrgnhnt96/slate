@@ -626,8 +626,9 @@ pub fn accessibility(window: &impl HasWindowHandle) -> Result<Accessibility, Str
         msg_send![ns_window, contentRectForFrameRect: frame]
     };
     let mut elements = Vec::new();
-    let nodes = read_children(root, content, 0, &mut elements);
-    Ok(Accessibility { tree: Tree { nodes }, elements })
+    let mut tree = Tree { nodes: read_children(root, content, 0, &mut elements) };
+    tree.mark_clipped();
+    Ok(Accessibility { tree, elements })
 }
 
 impl Accessibility {
@@ -714,9 +715,13 @@ fn read_node(element: Id, content: NSRect, depth: usize, elements: &mut Vec<Id>)
         label: Some(label).filter(|label| !label.is_empty()),
         value,
         checked,
+        selected: None,
+        expanded: None,
         frame: window_frame(frame, content),
         enabled,
         focused,
+        hidden: false,
+        clipped: false,
         actions,
         view: None,
         source: None,
