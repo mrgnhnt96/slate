@@ -1,0 +1,26 @@
+// Tests that must fail, for checklist/prove.sh: a run of this file exits 1,
+// and each failure says what it saw.
+
+app {
+  size 800x500
+}
+
+test "wait names the nearest" @fails {
+  wait for #clickr within 600ms
+}
+
+test "strict: one node or none" @fails {
+  tap listitem in #rows
+}
+
+test "on error plays its lines" @fails {
+  on error {
+    shot "on-error"
+  }
+  expect text(#clicker) == "Clicked 999 times"
+}
+
+test "baseline differs" @fails {
+  scroll #rows to bottom
+  compare "window"
+}
