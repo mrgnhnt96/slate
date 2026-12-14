@@ -1,0 +1,29 @@
+// Drives the example app by its nodes through its slate_flutter server, the
+// same on an Android phone and an iOS simulator or iPhone:
+//
+//   slate connect --android dev.slate.slate_flutter_example --as phone
+//   slate drive --to phone --steps packages/slate_flutter/example/example.slate --out run
+
+test "tap, type and switch by node" @phone {
+  wait for #add within 10s
+  tree "start"
+  expect text(#count) == "Count: 0"
+  expect #disabled is disabled
+
+  tap #add
+  tap button "Add"
+  wait for text(#count) == "Count: 2" within 3s
+
+  type "Ada" into #name
+  wait for text(#name) == "Ada" within 3s
+  expect #name is focused
+
+  tap #dark
+  wait for #dark is checked within 3s
+
+  expect count(#row-40) == 0
+  expect #row-0 is visible
+
+  tree "after"
+  shot "end"
+}

@@ -517,7 +517,10 @@ cargo test --workspace
 scripts/prove.sh            # writes target/slate-proof/{render,screencapture}.png and drive*/
 cargo test -p slate-cli --test shoot -- --ignored   # opens a hidden window
 cargo test -p slate-cli --test web -- --ignored     # the web view example; one test needs Screen Recording
+scripts/prove-servers.sh    # apps' own servers: an Android device, the booted simulator, a GPUI release build
 ```
+
+`scripts/prove-servers.sh` drives apps through their own servers, writing to `target/slate-proof/servers`. It builds the `slate_flutter` example in debug and release for the only adb device (`--android <serial>` to pick one) and in debug for the booted simulator (`--simulator <udid>`): Flutter builds no release apps for the simulator. It needs `flutter` on `PATH` or in `$FLUTTER`. For each build it launches the app the way a person would and checks that a release build opens no socket and prints nothing. Then it connects with `slate connect` and plays [`example.slate`](packages/slate_flutter/example/example.slate) over `slate drive --to`: waits, expects, taps, typing into a field and switching a switch. On a fresh launch it presses, long-presses, scrolls the list a page, focuses and types with `slate act` and checks the tree shows each one. Last it takes a shot and checks that a request with a wrong token, a malformed one and none gets `401`. `--mac` does the same for `crates/slate/examples/hello.rs` built for release, and plays `hello.nodes.slate`, `hello.actions.slate` and `hello.checks.slate` over the server.
 
 `crates/slate/examples/web.rs` hosts a transparent `wry` web view over a yellow GPUI box, with a purple block over the page's top half that turns teal when clicked. The `web` tests shoot and drive it with `render` and check the block's colour and GPUI's yellow through the rest of the page, then compare the app's render of the web view's box with `screencapture -l` of the same window, converted to sRGB.
 
