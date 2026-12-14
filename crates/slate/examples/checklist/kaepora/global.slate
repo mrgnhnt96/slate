@@ -1,0 +1,20 @@
+// Imported by every .slate file beside slate.toml: kaepora's main window,
+// and a wait for its mail before anything plays.
+
+alias win = window
+alias threads = #conversations
+
+screen mail = window {
+  sidebar = #mailboxes
+  search = #search
+  list = #conversations {
+    first = listitem first
+  }
+  reading = #reading {
+    reply = #reply
+  }
+}
+
+before all {
+  wait for listitem in threads within 10s
+}

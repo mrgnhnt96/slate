@@ -1,9 +1,10 @@
 """Drives slate-lsp over stdio with a .slate file: diagnostics clean, then
-after breaking a line, then go to definition and completion. For prove.sh."""
+after breaking a line, then go to definition of the function called on the
+first line that holds `call`, and completion. For prove.sh."""
 import json, subprocess, sys
-lsp, path = sys.argv[1], sys.argv[2]
+lsp, path, call = sys.argv[1], sys.argv[2], sys.argv[3]
 text = open(path).read()
-broken = text.replace("expect count([value]) == 1", "expect count([value] ==", 1)
+broken = text + 'test "broken" {\n  expect count([value] ==\n}\n'
 p = subprocess.Popen([lsp], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 def send(msg):
     b = json.dumps(msg).encode()
@@ -30,10 +31,10 @@ send({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
 clean = wait(lambda m: m.get("method") == "textDocument/publishDiagnostics")
 send({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":broken}]}})
 bad = wait(lambda m: m.get("method") == "textDocument/publishDiagnostics")
-line = next(i for i, l in enumerate(text.splitlines()) if "greet(\"breakpoint\")" in l)
+line, col = next((i, l.index(call) + 1) for i, l in enumerate(text.splitlines()) if call in l and not l.lstrip().startswith("fn "))
 send({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":text}]}})
 wait(lambda m: m.get("method") == "textDocument/publishDiagnostics")
-send({"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":uri},"position":{"line":line,"character":3}}})
+send({"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":uri},"position":{"line":line,"character":col}}})
 d = wait(lambda m: m.get("id") == 2)
 send({"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":uri},"position":{"line":line,"character":0}}})
 c = wait(lambda m: m.get("id") == 3)
