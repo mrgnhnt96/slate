@@ -11,13 +11,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
-use slate::steps::{self, Step};
+use slate::steps::{self, Compare, Step};
+use slate::wire::Info;
 
 use crate::DriveArgs;
 use crate::client::Client;
 use crate::record::{self, Encoding, Recorder};
 use crate::remote;
 use crate::report::{Code, Exit, Problem, Reporter, Run, Saved, SavedKind, Status, StepReport, TestReport, millis};
+use crate::visual::{self, Baselines};
 
 /// When Slate shoots the app by itself, `--shots`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -81,6 +83,11 @@ impl Test {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Whether a step compares a picture, which `--to` alone can do.
+    pub fn compares(&self) -> bool {
+        self.lines.iter().any(|line| matches!(line.item, Item::Step(Step::Compare(_))))
     }
 
     pub fn records(&self) -> bool {
@@ -152,9 +159,9 @@ pub fn parse(text: &str) -> Result<Vec<Line>, String> {
         let problem = |problem: String| format!("{line}: step {}: {problem}", index + 1);
         let item = item(value).map_err(problem)?;
         let named = match &item {
-            Item::Step(Step::Shot(name) | Step::Menus(name) | Step::Tree(name)) => {
-                Some((name, "a shot, menus or tree"))
-            }
+            Item::Step(
+                Step::Shot(name) | Step::Menus(name) | Step::Tree(name) | Step::Compare(Compare { name, .. }),
+            ) => Some((name, "a shot, menus, tree or compare")),
             Item::Record { name, .. } => Some((name, "a recording")),
             _ => None,
         };
@@ -273,6 +280,8 @@ pub struct Options {
     /// How to save recordings that don't say.
     pub encoding: Encoding,
     pub ffmpeg: Option<PathBuf>,
+    /// Save the pictures `compare` steps find new or different.
+    pub update_baselines: bool,
 }
 
 /// Plays one test through an app's server. `dir` gets what its steps save,
@@ -298,8 +307,9 @@ pub fn play<W: Write>(
             }
             report.fail(problem, step);
         }
-        Ok(app) => {
-            report.app = Some(app);
+        Ok(info) => {
+            report.app = Some(info.describe());
+            let baselines = Baselines::of(&test.path, &info, options.update_baselines);
             if options.record {
                 let path = captures.join(format!("{}.{}", test.name, options.encoding.extension()));
                 if let Err(problem) = recorder.start(&test.name, path, options.encoding) {
@@ -308,7 +318,20 @@ pub fn play<W: Write>(
             }
             for (index, line) in test.lines.iter().enumerate() {
                 let step_started = Instant::now();
+                // What a step that failed saved, for the report to show.
+                let mut kept = Vec::new();
                 let result = match &line.item {
+                    Item::Step(Step::Compare(compare)) => {
+                        let done = visual::compare(client, compare, &baselines, dir);
+                        report.warnings.extend(done.note);
+                        match done.problem {
+                            None => Ok(done.saved),
+                            Some(problem) => {
+                                kept = done.saved;
+                                Err(problem)
+                            }
+                        }
+                    }
                     Item::Step(step) => remote::play_step(client, step, dir).map_err(|problem| problem.of_step(step)),
                     Item::Record { name, encoding } => {
                         let encoding = encoding.unwrap_or(options.encoding);
@@ -329,6 +352,7 @@ pub fn play<W: Write>(
                         None
                     }
                     Err(problem) => {
+                        step.saved = kept.iter().map(|(kind, path)| Saved::new(*kind, out, path)).collect();
                         step.status = problem.status();
                         step.problem = Some(problem.clone());
                         Some(problem)
@@ -360,8 +384,8 @@ pub fn play<W: Write>(
 }
 
 /// Before the steps: the app answers, does every act form the steps need,
-/// and the folder for what they save is there. Gives how the app reads.
-fn prepare(client: &Client, test: &Test, dir: &Path) -> Result<String, (Option<usize>, Problem)> {
+/// and the folder for what they save is there. Gives which app answered.
+fn prepare(client: &Client, test: &Test, dir: &Path) -> Result<Info, (Option<usize>, Problem)> {
     let info = client.info().map_err(|failure| (None, Problem::from(failure)))?;
     for (index, line) in test.lines.iter().enumerate() {
         if let Item::Step(step) = &line.item {
@@ -370,7 +394,7 @@ fn prepare(client: &Client, test: &Test, dir: &Path) -> Result<String, (Option<u
     }
     std::fs::create_dir_all(dir)
         .map_err(|error| (None, Problem::error(format!("making {}: {error}", dir.display()))))?;
-    Ok(info.describe())
+    Ok(info)
 }
 
 /// The shot Slate takes by itself after a test: when it failed, or after
@@ -410,6 +434,12 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
                 "{file}: recording needs an app's server; connect with slate connect and drive with --to"
             )));
         }
+        if let Some(test) = tests.iter().find(|test| test.compares()) {
+            return Err(Exit::config(format!(
+                "{}: comparing needs an app's server; connect with slate connect and drive with --to",
+                test.file
+            )));
+        }
         if args.shots == Shots::Every {
             return Err(Exit::config("--shots every needs an app's server; drive with --to"));
         }
@@ -417,7 +447,8 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
     let client = args.to.as_deref().map(remote::connection).transpose()?;
     std::fs::create_dir_all(&args.out)
         .map_err(|error| Exit::config(format!("making {}: {error}", args.out.display())))?;
-    let options = Options { shots: args.shots, record: args.record, encoding, ffmpeg };
+    let update_baselines = args.update_baselines;
+    let options = Options { shots: args.shots, record: args.record, encoding, ffmpeg, update_baselines };
     let started = (SystemTime::now(), Instant::now());
     let mut reporter = Reporter::new(args.format, std::io::stdout());
     reporter.run_start(tests.len(), &args.out);
@@ -521,6 +552,7 @@ mod tests {
     use super::*;
     use crate::fake::{self, Fake, Reply};
     use crate::report::{Format, Kind};
+    use crate::report::{Saved, SavedKind};
     use image::RgbaImage;
     use serde_json::json;
 
@@ -536,7 +568,7 @@ mod tests {
     }
 
     fn options(shots: Shots) -> Options {
-        Options { shots, record: false, encoding: Encoding::Gif, ffmpeg: None }
+        Options { shots, record: false, encoding: Encoding::Gif, ffmpeg: None, update_baselines: false }
     }
 
     fn played(fake: &Fake, test: &Test, shots: Shots) -> (TestReport, tempfile::TempDir, String) {
@@ -544,6 +576,31 @@ mod tests {
         let mut reporter = Reporter::new(Format::Verbose, Vec::new());
         let report = play(&Client::new(fake.port, "t"), test, out.path(), out.path(), &options(shots), &mut reporter);
         (report, out, String::from_utf8(reporter.into_inner()).unwrap())
+    }
+
+    #[test]
+    fn a_compare_that_fails_still_reports_its_pictures() {
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /info" => Reply::json(200, fake::info(&[])),
+            "GET /tree" => Reply::json(200, fake::tree()),
+            _ => Reply { body: png(393, 852), ..Reply::default() },
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut test = test(r#"[{"compare": "home"}]"#);
+        test.path = dir.path().join("t.json");
+        assert!(test.compares());
+        let mut reporter = Reporter::new(Format::Verbose, Vec::new());
+        let mut options = options(Shots::Never);
+        let client = Client::new(fake.port, "t");
+        let report = play(&client, &test, dir.path(), dir.path(), &options, &mut reporter);
+        assert_eq!(report.status, Status::Failed);
+        assert_eq!(report.steps[0].saved, [Saved { kind: SavedKind::Shot, path: "home.png".into() }]);
+
+        options.update_baselines = true;
+        let report = play(&client, &test, dir.path(), dir.path(), &options, &mut reporter);
+        assert_eq!(report.status, Status::Passed);
+        assert!(dir.path().join("baselines/flutter-ios/home.png").is_file());
+        assert!(report.warnings[0].starts_with("saved the baseline "), "{:?}", report.warnings);
     }
 
     #[test]
@@ -579,7 +636,7 @@ mod tests {
         assert!(problem("[\n {\"press\": \"a\"}\n {\"press\": \"b\"}]").starts_with("3:2: expected `,` or `]`"));
         assert_eq!(
             problem("[{\"shot\": \"a\"}, {\"tree\": \"a\"}]"),
-            "1: step 2: there's already a shot, menus or tree called \"a\""
+            "1: step 2: there's already a shot, menus, tree or compare called \"a\""
         );
         assert_eq!(
             problem("[{\"record\": \"a\"}, {\"record\": \"a\"}]"),

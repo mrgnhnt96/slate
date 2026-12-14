@@ -191,6 +191,7 @@ mod tests {
             shots: crate::run::Shots::Failure,
             record: false,
             video: crate::record::Video::Auto,
+            update_baselines: false,
             app: vec![app.into()],
         }
     }

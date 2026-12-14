@@ -73,6 +73,7 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
             Step::Focus(target) => act::focus(handle, target, cx).await,
             Step::Until(until) => wait_for_node(handle, until, cx).await,
             Step::Expect(check) => expect(handle, check, cx).await,
+            Step::Compare(_) => Err("compare needs the app's server: drive with --to".into()),
             Step::Click(click) => act::click(handle, click, cx).await,
             Step::Hover(place) => act::hover(handle, place, cx).await,
             Step::Unhover(target) => act::unhover(handle, target, cx).await,
@@ -357,6 +358,7 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
         | Step::Menu(_)
         | Step::Menus(_)
         | Step::Tree(_)
+        | Step::Compare(_)
         | Step::Press(_)
         | Step::Focus(_)
         | Step::Expect(_)

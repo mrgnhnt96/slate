@@ -13,6 +13,7 @@ mod remote;
 mod report;
 mod run;
 mod shoot;
+mod visual;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -237,6 +238,9 @@ pub struct DriveArgs {
     /// How to save recordings: MP4 needs ffmpeg on the PATH.
     #[arg(long, value_enum, default_value_t)]
     pub video: Video,
+    /// Save the pictures compare steps find new or different as their baselines (with --to).
+    #[arg(long, requires = "to")]
+    pub update_baselines: bool,
     /// The app and its arguments, after `--`.
     #[arg(last = true, required_unless_present = "to", conflicts_with = "to", value_name = "APP")]
     pub app: Vec<String>,
