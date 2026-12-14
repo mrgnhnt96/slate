@@ -55,7 +55,8 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | `{"wait": 500}` | Waits, in milliseconds, for animations or loading. |
 | `{"resize": "1024x700"}` | Resizes the window, in points. It stops at the app's own minimum size, as a person dragging its corner would. |
 | `{"shot": "name"}` | Saves the window as `<out>/<name>.png`. Names are unique, with letters, digits, `-`, `_`, `.` and spaces. |
-| `{"tree": "name"}` | Saves the window's accessibility tree as `<out>/<name>.json`. Shot, menus and tree names are unique among them all. |
+| `{"tree": "name"}` | Saves the window's accessibility tree as `<out>/<name>.json`. Shot, menus, tree and compare names are unique among them all. |
+| `{"compare": "home"}` | Compares the window, or one node, with its saved picture ([screenshot baselines](#screenshot-baselines)). Only with `--to`. |
 | `{"press": "send"}` | Presses a node the way VoiceOver does, so its click handler runs. Fails when the node can't be pressed or is out of the window's view. |
 | `{"focus": "search"}` | Moves the keyboard focus to a node. Fails when it can't take focus. |
 | `{"clear": "search"}` | Empties a text field, as `set_value` with `""` does. |
@@ -217,6 +218,30 @@ slate disconnect --as phone                             # drops the forward and 
 ```
 
 `slate drive --to` checks first that the server does every step in the file (`GET /info` lists them) and plays none if it doesn't. Selectors never go to the server: slate reads the tree, picks the node and sends its `ref`, and an `until` with a selector watches the tree change until one matches. A node a step waits for on the server, a scroll's `until` or a choose's `option`, has to be given by id or by role and label. Connections live in `~/.slate/connections` (or `$SLATE_HOME/connections`), readable only by you, since each holds its app's token.
+
+### Screenshot baselines
+
+A `compare` step checks what the app draws against a picture saved earlier. It takes the app's server, so it needs `--to`.
+
+```json
+[
+  { "compare": "home" },
+  { "compare": { "name": "profile-card", "node": "profile", "tolerance": 12, "allow_percent": 0.5,
+                 "mask": ["clock", { "select": "image" }] } }
+]
+```
+
+| Field | Default | What it does |
+| --- | --- | --- |
+| `name` | required | Names the baseline and the shot. `{"compare": "home"}` is short for this alone. |
+| `node` | the window | Compares only this node's frame. It has to be in the window's view. |
+| `tolerance` | `8` | How far a pixel's red, green, blue or alpha may be from the baseline's, of 255, before it counts as different. |
+| `allow_percent` | `0` | How many of the pixels, in percent, may be different. |
+| `mask` | none | Nodes left out, such as a clock or an avatar: every node each one matches. |
+
+Baselines are kept beside the steps file, one folder for each kind of app, as `baselines/<framework>-<platform>/<name>.png` (`baselines/flutter-ios/home.png`). Pictures are in points, so a device with another window size fails with both sizes.
+
+A step fails when there's no baseline yet, the size differs or too many pixels differ. The run folder then holds `<name>.png` and, when there is a baseline, `<name>-baseline.png` and `<name>-diff.png` (different pixels in red, masked ones in blue); the HTML report shows them under the step. To accept the new pictures, run again with `--update-baselines`: it writes the missing ones and replaces those that don't match, and leaves matching ones as they are.
 
 ## Run reports
 

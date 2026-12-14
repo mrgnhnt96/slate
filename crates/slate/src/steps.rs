@@ -135,6 +135,9 @@ pub enum Step {
     Shot(String),
     /// The window's accessibility tree as it is now, saved as `<name>.json`.
     Tree(String),
+    /// The window, or one node in it, against its saved picture. The `slate`
+    /// command does the comparing, over the app's server.
+    Compare(Compare),
     /// Presses a node the way VoiceOver does (its click handler runs). Fails
     /// when the node can't be pressed.
     Press(Target),
@@ -147,6 +150,78 @@ pub enum Step {
     /// Waits until a node is in the tree, or until a check on it holds,
     /// looking every [`POLL`] and drawing a frame before each look.
     Until(Until),
+}
+
+/// A `compare` step: `{"compare": "home"}`, or `{"compare": {"name": "card",
+/// "node": "profile", "tolerance": 8, "allow_percent": 0.5, "mask": ["clock"]}}`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Compare {
+    /// The baseline's name, and the name of the shot it saves.
+    pub name: String,
+    /// Compares only this node's frame, instead of the whole window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<Target>,
+    /// How far a pixel's red, green, blue or alpha may be from the
+    /// baseline's, of 255, before the pixel counts as different.
+    pub tolerance: u8,
+    /// How many of the pixels, in percent, may be different.
+    pub allow_percent: f32,
+    /// Nodes left out of the comparison (a clock, an avatar): every node
+    /// each one matches.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mask: Vec<Target>,
+}
+
+/// The `tolerance` of a `compare` step that doesn't say: enough for the
+/// noise of scaling a shot from device pixels to points.
+pub const TOLERANCE: u8 = 8;
+
+fn tolerance() -> u8 {
+    TOLERANCE
+}
+
+impl Compare {
+    /// Compares the whole window with the baseline called `name`.
+    pub fn window(name: impl Into<String>) -> Self {
+        Self { name: name.into(), node: None, tolerance: TOLERANCE, allow_percent: 0., mask: Vec::new() }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        check_shot_name(&self.name)?;
+        self.node.iter().chain(&self.mask).try_for_each(Target::check)?;
+        if !(0.0..=100.).contains(&self.allow_percent) {
+            return Err(format!("allow_percent {} should be 0 to 100", self.allow_percent));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for Compare {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Form {
+            name: String,
+            #[serde(default)]
+            node: Option<Target>,
+            #[serde(default = "tolerance")]
+            tolerance: u8,
+            #[serde(default)]
+            allow_percent: f32,
+            #[serde(default)]
+            mask: Vec<Target>,
+        }
+
+        match Value::deserialize(deserializer)? {
+            Value::String(name) => Ok(Compare::window(name)),
+            value @ Value::Object(_) => {
+                let Form { name, node, tolerance, allow_percent, mask } =
+                    serde_json::from_value(value).map_err(D::Error::custom)?;
+                Ok(Compare { name, node, tolerance, allow_percent, mask })
+            }
+            _ => Err(D::Error::custom("compare takes a name, or {\"name\": …, \"node\": …, \"mask\": […]}")),
+        }
+    }
 }
 
 /// An `until` step: the node to wait for, what should hold for it (by
@@ -911,6 +986,10 @@ impl Step {
             Step::Resize(size) => format!("resize to {size}"),
             Step::Shot(name) => format!("shot {name:?}"),
             Step::Tree(name) => format!("tree {name:?}"),
+            Step::Compare(Compare { name, node: None, .. }) => format!("compare {name:?}"),
+            Step::Compare(Compare { name, node: Some(node), .. }) => {
+                format!("compare {} with {name:?}", node.describe())
+            }
             Step::Press(node) => format!("press {}", node.describe()),
             Step::Focus(node) => format!("focus {}", node.describe()),
             Step::Expect(check) => format!("expect {}", check.describe()),
@@ -920,7 +999,7 @@ impl Step {
 
     /// The `POST /act` form an in-app server plays the step as, by its key
     /// in `GET /info`'s `act` list (`docs/protocol.md`). None for `wait`,
-    /// `until`, `expect`, `shot` and `tree`, which have their own endpoints.
+    /// `until`, `expect`, `shot`, `tree` and `compare`, which don't go to it.
     pub fn act_form(&self) -> Option<&'static str> {
         Some(match self {
             Step::Key(_) => "key",
@@ -941,7 +1020,9 @@ impl Step {
             Step::Resize(_) => "resize",
             Step::Press(_) => "press",
             Step::Focus(_) => "focus",
-            Step::Wait(_) | Step::Shot(_) | Step::Tree(_) | Step::Until(_) | Step::Expect(_) => return None,
+            Step::Wait(_) | Step::Shot(_) | Step::Tree(_) | Step::Compare(_) | Step::Until(_) | Step::Expect(_) => {
+                return None;
+            }
         })
     }
 
@@ -1023,6 +1104,7 @@ impl Step {
             Step::Expect(check) => check.check(),
             Step::Until(until) => until.node.check(),
             Step::Shot(name) | Step::Menus(name) | Step::Tree(name) => check_shot_name(name),
+            Step::Compare(compare) => compare.check(),
             _ => Ok(()),
         }
     }
@@ -1046,10 +1128,10 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
     let mut names = HashSet::new();
     for (index, step) in steps.iter().enumerate() {
         step.check().map_err(|problem| format!("step {} ({}): {problem}", index + 1, step.describe()))?;
-        if let Step::Shot(name) | Step::Menus(name) | Step::Tree(name) = step
+        if let Step::Shot(name) | Step::Menus(name) | Step::Tree(name) | Step::Compare(Compare { name, .. }) = step
             && !names.insert(name.as_str())
         {
-            return Err(format!("step {}: there's already a shot, menus or tree called {name:?}", index + 1));
+            return Err(format!("step {}: there's already a shot, menus, tree or compare called {name:?}", index + 1));
         }
     }
     Ok(steps)
@@ -1394,6 +1476,35 @@ mod tests {
         let until = Step::Until(Until::exists(Target::Id("sent".into()), 1));
         assert_eq!(until.act_form(), None);
         assert_eq!(Step::Expect(Check::exists(Target::Id("sent".into()))).act_form(), None);
+    }
+
+    #[test]
+    fn a_compare_reads_a_name_or_its_options() {
+        let steps = parse(
+            r#"[{"compare": "home"}, {"compare": {"name": "card", "node": "profile", "tolerance": 0,
+                "allow_percent": 0.5, "mask": ["clock", {"select": "image"}]}}]"#,
+        )
+        .unwrap();
+        assert_eq!(steps[0], Step::Compare(Compare::window("home")));
+        let Step::Compare(card) = &steps[1] else { panic!("{steps:?}") };
+        assert_eq!((card.tolerance, card.allow_percent, card.mask.len()), (0, 0.5, 2));
+        assert_eq!(
+            (steps[0].describe(), steps[1].describe()),
+            ("compare \"home\"".to_owned(), "compare \"profile\" with \"card\"".to_owned())
+        );
+        assert_eq!(steps[1].act_form(), None);
+        let text = serde_json::to_string(&steps).unwrap();
+        assert_eq!(parse(&text).unwrap(), steps);
+        for (bad, said) in [
+            (r#"[{"compare": "a/b"}]"#, "shot name"),
+            (r#"[{"compare": {"name": "a", "allow_percent": 101}}]"#, "0 to 100"),
+            (r#"[{"compare": {"name": "a", "tolerance": 256}}]"#, "256"),
+            (r#"[{"compare": {"name": "a", "masks": []}}]"#, "unknown field `masks`"),
+            (r#"[{"shot": "a"}, {"compare": "a"}]"#, "already a shot"),
+        ] {
+            let problem = parse(bad).unwrap_err();
+            assert!(problem.contains(said), "{problem}");
+        }
     }
 
     #[test]

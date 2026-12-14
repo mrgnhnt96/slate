@@ -26,12 +26,13 @@ use crate::shoot::to_points;
 use crate::{ActArgs, ShotArgs, TreeArgs};
 
 /// The steps that aren't act forms, and the command or step to use instead.
-const NOT_ACTS: [(&str, &str); 5] = [
+const NOT_ACTS: [(&str, &str); 6] = [
     ("wait", "a wait is the client's own sleep; put it in a steps file for slate drive --to"),
     ("until", "use an until step in a steps file for slate drive --to"),
     ("expect", "use an expect step in a steps file for slate drive --to, or check slate tree"),
     ("shot", "use slate shot"),
     ("tree", "use slate tree"),
+    ("compare", "use a compare step in a steps file for slate drive --to"),
 ];
 
 /// Swaps each selector target in an act body for the `ref` of the node it
