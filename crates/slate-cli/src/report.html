@@ -208,7 +208,8 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line); 
 
   const summary = run.summary || {};
   document.getElementById("meta").textContent =
-    [run.started, "took " + time(run.duration_ms), run.slate].filter(Boolean).join(" · ");
+    [run.started, "took " + time(run.duration_ms), run.seed != null ? "seed " + run.seed : "", run.slate]
+      .filter(Boolean).join(" · ");
   const counts = [["tests", "Tests", summary.tests], ["passed", "Passed", summary.passed],
     ["failed", "Failed", summary.failed], ["error", "Errors", summary.errors]];
   if (summary.skipped) counts.push(["skipped", "Skipped", summary.skipped]);

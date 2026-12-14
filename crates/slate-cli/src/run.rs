@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
-use slate::steps::{self, Compare, Step};
+use slate::steps::{self, Compare, NodeValue, SetValue, Step};
+use slate::test_lang::values::{Eval, Statement};
 use slate::wire::Info;
 
 use crate::DriveArgs;
@@ -26,6 +27,7 @@ use crate::launch::{self, Instances, Want};
 use crate::record::{self, Encoding, Recorder, Video};
 use crate::remote;
 use crate::report::{Code, Exit, Problem, Reporter, Run, Saved, SavedKind, Status, StepReport, TestReport, millis};
+use crate::values::{self, Done, Scope};
 use crate::visual::{self, Baselines};
 
 /// When Slate shoots the app by itself, `--shots`.
@@ -50,6 +52,8 @@ pub enum Item {
         encoding: Option<Encoding>,
     },
     StopRecord(String),
+    /// A `.slate` line with values in it, worked out as the test plays.
+    Value(Eval),
 }
 
 impl Item {
@@ -58,6 +62,7 @@ impl Item {
             Item::Step(step) => step.describe(),
             Item::Record { name, .. } => format!("record {name:?}"),
             Item::StopRecord(name) => format!("stop_record {name:?}"),
+            Item::Value(eval) => eval.code.clone(),
         }
     }
 }
@@ -103,8 +108,14 @@ impl Test {
         self.lines.iter().any(|line| matches!(line.item, Item::Step(Step::Compare(_))))
     }
 
+    /// Whether a line is the runner's own: a recording, or a value line.
     pub fn records(&self) -> bool {
         self.lines.iter().any(|line| !matches!(line.item, Item::Step(_)))
+    }
+
+    /// Whether a line has values in it, which only the runner works out.
+    pub fn has_values(&self) -> bool {
+        self.lines.iter().any(|line| matches!(line.item, Item::Value(_)))
     }
 
     /// The report before anything plays: every step skipped.
@@ -223,7 +234,7 @@ pub fn parse(text: &str) -> Result<Vec<Line>, String> {
                 };
                 recording.remove(at);
             }
-            Item::Step(_) => {}
+            Item::Step(_) | Item::Value(_) => {}
         }
         lines.push(Line { item, line });
     }
@@ -326,6 +337,8 @@ pub struct Options {
     pub ffmpeg: Option<PathBuf>,
     /// Save the pictures `compare` steps find new or different.
     pub update_baselines: bool,
+    /// What random picks start from: `--seed`, or one made for the run.
+    pub seed: u64,
 }
 
 /// Plays one test through an app's server. `dir` gets what its steps save,
@@ -360,6 +373,7 @@ pub fn play<W: Write>(
                     report.warnings.push(format!("not recorded: {problem}"));
                 }
             }
+            let mut scope = Scope::new(options.seed, &test.name, &test.path);
             for (index, line) in test.lines.iter().enumerate() {
                 let step_started = Instant::now();
                 // What a step that failed saved, for the report to show.
@@ -387,6 +401,22 @@ pub fn play<W: Write>(
                     Item::StopRecord(name) => {
                         recorder.stop(name);
                         Ok(Vec::new())
+                    }
+                    Item::Value(eval) => {
+                        let mut tree = || Ok(client.tree()?.tree());
+                        match scope.run(&eval.statement, &eval.code, &mut tree) {
+                            Ok(Done::Shown(shown)) => {
+                                if let Some(shown) = shown {
+                                    report.steps[index].step = format!("{} → {shown}", eval.code);
+                                }
+                                Ok(Vec::new())
+                            }
+                            Ok(Done::Play(step, shown)) => {
+                                report.steps[index].step = format!("{} → {shown}", eval.code);
+                                remote::play_step(client, &step, dir)
+                            }
+                            Err(problem) => Err(problem),
+                        }
                     }
                 };
                 let step = &mut report.steps[index];
@@ -449,7 +479,18 @@ fn sent(step: &Step, test_file: &Path) -> Step {
 fn prepare(client: &Client, test: &Test, dir: &Path) -> Result<Info, (Option<usize>, Problem)> {
     let info = client.info().map_err(|failure| (None, Problem::from(failure)))?;
     for (index, line) in test.lines.iter().enumerate() {
-        if let Item::Step(step) = &line.item {
+        // A value line plays as the step it says, with a value made up here.
+        let placeholder = match &line.item {
+            Item::Value(Eval { statement: Statement::Type(_), .. }) => Some(Step::Type(String::new())),
+            Item::Value(Eval { statement: Statement::Set { node, .. }, .. }) => {
+                Some(Step::SetValue(SetValue { node: node.clone(), value: NodeValue::Number(0.) }))
+            }
+            _ => None,
+        };
+        if let Some(step) = placeholder.as_ref().or(match &line.item {
+            Item::Step(step) => Some(step),
+            _ => None,
+        }) {
             remote::check_form(&info, step).map_err(|problem| (Some(index + 1), problem))?;
         }
     }
@@ -607,14 +648,15 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
     };
     std::fs::create_dir_all(&args.out)
         .map_err(|error| Exit::config(format!("making {}: {error}", args.out.display())))?;
-    let options = Options { shots, record, encoding, ffmpeg, update_baselines: args.update_baselines };
+    let seed = args.seed.unwrap_or_else(values::new_seed);
+    let options = Options { shots, record, encoding, ffmpeg, update_baselines: args.update_baselines, seed };
     let redact = |text: &str| secrets.iter().fold(text.to_owned(), |text, vars| vars.redact(&text));
     let reporter = |out| {
         let reporter = Reporter::new(args.format, out);
         if secrets.is_empty() { reporter } else { reporter.redacting(&redact) }
     };
     let started = (SystemTime::now(), Instant::now());
-    reporter(Output::Live).run_start(tests.len(), &args.out);
+    reporter(Output::Live).run_start(tests.len(), &args.out, seed);
     let mut reports = play_all(&workers, &tests, &args.out, &options, &reporter);
     drop(leases);
     if !secrets.is_empty() {
@@ -622,7 +664,8 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
             report.redact(&redact);
         }
     }
-    let run = Run::new(started.0, started.1.elapsed(), &args.out, reports);
+    let mut run = Run::new(started.0, started.1.elapsed(), &args.out, reports);
+    run.seed = Some(seed);
     let code = run.summary.code();
     let mut reporter = reporter(Output::Live);
     match run.write(&args.out) {
@@ -812,7 +855,7 @@ mod tests {
     }
 
     fn options(shots: Shots) -> Options {
-        Options { shots, record: false, encoding: Encoding::Gif, ffmpeg: None, update_baselines: false }
+        Options { shots, record: false, encoding: Encoding::Gif, ffmpeg: None, update_baselines: false, seed: 0 }
     }
 
     fn played(fake: &Fake, test: &Test, shots: Shots) -> (TestReport, tempfile::TempDir, String) {
@@ -1017,7 +1060,7 @@ mod tests {
             play(&Client::new(fake.port, "t"), &test, out.path(), out.path(), &options(Shots::Never), &mut reporter);
         let told = String::from_utf8(reporter.into_inner()).unwrap();
         assert!(!told.contains("hunter2"), "{told}");
-        assert!(told.contains("[secret password]"), "{told}");
+        assert!(told.contains("***"), "{told}");
         report.redact(&redact);
         assert!(!serde_json::to_string(&report).unwrap().contains("hunter2"));
     }
@@ -1042,6 +1085,35 @@ mod tests {
         assert!(out.path().join("captures/t-failure.png").is_file());
         assert!(!fake.lines().contains(&r#"POST /act {"type":"b"}"#.to_owned()), "step 3 never went");
         assert!(told.contains("  - 3. type \"b\""), "skipped steps are told too: {told}");
+    }
+
+    #[test]
+    fn value_lines_read_the_tree_and_play_what_they_work_out() {
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /info" => Reply::json(200, fake::info(&["type", "focus"])),
+            "GET /tree" => Reply::json(200, fake::tree()),
+            _ => Reply::json(200, json!({})),
+        });
+        let text = "test \"t\" {\n  let rows = count(\"Lunch?\") + count(\"Invoice\")\n  type \"rows \" + rows into #send\n  expect rows == 3\n}\n";
+        let test = crate::lang::tests(Path::new("t.slate"), text).unwrap().remove(0);
+        assert!(test.has_values());
+        let (report, _out, told) = played(&fake, &test, Shots::Never);
+        let steps: Vec<&str> = report.steps.iter().map(|step| step.step.as_str()).collect();
+        assert_eq!(
+            steps,
+            [
+                r#"let rows = count("Lunch?") + count("Invoice") → 2"#,
+                r#"focus "send""#,
+                r#"type "rows " + rows into #send → "rows 2""#,
+                "expect rows == 3"
+            ]
+        );
+        assert!(fake.lines().contains(&r#"POST /act {"type":"rows 2"}"#.to_owned()), "{:?}", fake.lines());
+        assert_eq!(report.failed_step, Some(4));
+        let problem = report.problem.unwrap();
+        assert_eq!(problem.kind, Kind::Failure);
+        assert_eq!((problem.expected.as_deref(), problem.actual.as_deref()), (Some("== 3"), Some("2")));
+        assert!(told.contains("→ 2"), "{told}");
     }
 
     #[test]

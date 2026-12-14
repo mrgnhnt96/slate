@@ -43,13 +43,14 @@ use crate::steps::{
 
 use super::condition::check;
 use super::cursor::Cursor;
+use super::values::{self, Eval, Names, Statement};
 use super::{Action, Error, Line, Video};
 
 /// Reads a line of a test: its actions, each checked as a steps file's
-/// step is.
-pub(super) fn statement(cursor: &mut Cursor) -> Result<Vec<Action>, Error> {
+/// step is. `names` are the variables the lines before it `let`.
+pub(super) fn statement(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error> {
     let start = cursor.here();
-    let actions = actions(cursor)?;
+    let actions = actions(cursor, names)?;
     cursor.end()?;
     for action in &actions {
         if let Action::Step(step) = action {
@@ -59,11 +60,13 @@ pub(super) fn statement(cursor: &mut Cursor) -> Result<Vec<Action>, Error> {
     Ok(actions)
 }
 
-fn actions(cursor: &mut Cursor) -> Result<Vec<Action>, Error> {
+fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error> {
     let at = cursor.here();
     let word = cursor.word("a step, like click #send")?;
     let step = |step| Ok(vec![Action::Step(step)]);
+    let eval = |cursor: &Cursor, statement| Action::Value(Eval { statement, code: cursor.code().to_owned() });
     match word {
+        "let" => Ok(vec![Action::Value(values::let_line(cursor, names)?)]),
         "click" => step(click(cursor, Button::Left, 1)?),
         "double" | "triple" | "right" | "middle" => {
             cursor.expect("click")?;
@@ -89,12 +92,22 @@ fn actions(cursor: &mut Cursor) -> Result<Vec<Action>, Error> {
         "tap" => step(Step::Press(cursor.target()?)),
         "focus" => step(Step::Focus(cursor.target()?)),
         "type" => {
-            let text = cursor.string("the text to type in quotes, like type \"hello\"")?;
+            // Text in quotes types as a step; any other value is worked out
+            // as the test plays.
+            let start = cursor.here();
+            let typed = match literal_text(cursor) {
+                Some(text) => Action::Step(Step::Type(text)),
+                None => {
+                    cursor.rewind(start);
+                    let value = values::value(cursor, names)?;
+                    eval(cursor, Statement::Type(value))
+                }
+            };
             if cursor.eat("into") {
                 let node = cursor.target()?;
-                return Ok(vec![Action::Step(Step::Focus(node)), Action::Step(Step::Type(text))]);
+                return Ok(vec![Action::Step(Step::Focus(node)), typed]);
             }
-            step(Step::Type(text))
+            Ok(vec![typed])
         }
         "press" => {
             let (_, keys) = cursor.remainder();
@@ -107,12 +120,20 @@ fn actions(cursor: &mut Cursor) -> Result<Vec<Action>, Error> {
         "set" => {
             let node = cursor.target()?;
             cursor.expect("to")?;
+            let start = cursor.here();
             let value = if cursor.peek_number() {
-                NodeValue::Number(cursor.number("a value")?)
+                cursor.number("a value").ok().map(NodeValue::Number)
             } else {
-                NodeValue::Text(cursor.string("a value: a number, or text in quotes")?)
+                cursor.string("a value").ok().map(NodeValue::Text)
             };
-            step(Step::SetValue(SetValue { node, value }))
+            match value {
+                Some(value) if cursor.at_end() => step(Step::SetValue(SetValue { node, value })),
+                _ => {
+                    cursor.rewind(start);
+                    let value = values::value(cursor, names)?;
+                    Ok(vec![eval(cursor, Statement::Set { node, value })])
+                }
+            }
         }
         "choose" => {
             let option = cursor.target()?;
@@ -140,13 +161,19 @@ fn actions(cursor: &mut Cursor) -> Result<Vec<Action>, Error> {
         }
         "wait" => {
             if cursor.eat("for") {
-                let check = check(cursor)?;
-                let timeout = within(cursor)?.unwrap_or(steps::UNTIL_TIMEOUT);
-                return step(Step::Until(Until { node: check.node, condition: check.condition, timeout }));
+                return Ok(vec![match checked(cursor, names, true)? {
+                    Checked::Node(check, timeout) => {
+                        Action::Step(Step::Until(Until { node: check.node, condition: check.condition, timeout }))
+                    }
+                    Checked::Value(cond, within) => eval(cursor, Statement::Expect { cond, within: Some(within) }),
+                }]);
             }
             step(Step::Wait(cursor.duration("how long to wait, like wait 300ms, or wait for #node")?))
         }
-        "expect" => step(Step::Expect(check(cursor)?)),
+        "expect" => Ok(vec![match checked(cursor, names, false)? {
+            Checked::Node(check, _) => Action::Step(Step::Expect(check)),
+            Checked::Value(cond, _) => eval(cursor, Statement::Expect { cond, within: None }),
+        }]),
         "compare" => step(Step::Compare(compare(cursor)?)),
         "record" => {
             let name = name(cursor, "record")?;
@@ -170,8 +197,58 @@ fn actions(cursor: &mut Cursor) -> Result<Vec<Action>, Error> {
     }
 }
 
+/// Text in quotes and nothing after it but `into`.
+fn literal_text(cursor: &mut Cursor) -> Option<String> {
+    let text = cursor.string("text").ok()?;
+    (cursor.at_end() || cursor.peek_word() == Some("into")).then_some(text)
+}
+
+/// What `expect` or `wait for` checks: a node, as a step checks it, or a
+/// value the runner works out.
+enum Checked {
+    Node(crate::check::Check, u64),
+    Value(values::Cond, u64),
+}
+
+/// A check on a node when the line reads as one, so it plays as a step
+/// anywhere; else a condition on values. A line that only says what a node
+/// check says shows its problem as one; when neither reads, the problem
+/// shown is the one found furthest along the line.
+fn checked(cursor: &mut Cursor, names: &Names, wait: bool) -> Result<Checked, Error> {
+    let start = cursor.here();
+    let ends = |cursor: &mut Cursor| -> Result<u64, Error> {
+        let timeout = if wait { within(cursor)?.unwrap_or(steps::UNTIL_TIMEOUT) } else { 0 };
+        cursor.end()?;
+        Ok(timeout)
+    };
+    // The node check's problem, and whether it read a whole check that the
+    // line then went on from with a value's mark, like `unread == 3`.
+    let node = if values::starts_value(cursor, names) {
+        None
+    } else {
+        match check(cursor) {
+            Ok(check) => match ends(cursor) {
+                Ok(timeout) => return Ok(Checked::Node(check, timeout)),
+                Err(error) => Some((error, VALUE_MARKS.iter().any(|mark| cursor.peek_mark(mark)))),
+            },
+            Err(error) => Some((error, false)),
+        }
+    };
+    cursor.rewind(start);
+    let value = values::condition(cursor, names).and_then(|cond| Ok((cond, ends(cursor)?)));
+    match (value, node) {
+        (Ok((cond, _)), Some((node, _))) if !cond.uses_values() => Err(node),
+        (Ok((cond, timeout)), _) => Ok(Checked::Value(cond, timeout)),
+        (Err(value), Some((node, went_on))) if node.column > value.column && !went_on => Err(node),
+        (Err(value), _) => Err(value),
+    }
+}
+
+/// Marks only a condition on values has after its left side.
+const VALUE_MARKS: &[&str] = &["==", "!=", ">", "<", "+", "-", "*", "/", "|", "."];
+
 fn known() -> &'static str {
-    "a line is click, double/triple/right/middle click, hover, unhover, move, long press, tap, focus, type, press, \
+    "a line is let, click, double/triple/right/middle click, hover, unhover, move, long press, tap, focus, type, press, \
      clear, set, choose, scroll, drag, drop, menu, menus, resize, wait, wait for, expect, shot, tree, compare, \
      record or stop record"
 }
@@ -361,7 +438,7 @@ pub(super) fn check_names(lines: &[Line]) -> Result<(), (usize, String)> {
                 };
                 recording.remove(at);
             }
-            Action::Step(_) => {}
+            Action::Step(_) | Action::Value(_) => {}
         }
     }
     Ok(())

@@ -412,6 +412,9 @@ pub struct Run {
     /// The run folder.
     pub out: String,
     pub summary: Summary,
+    /// What the run's random picks started from: `--seed` plays them again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     pub tests: Vec<TestReport>,
 }
 
@@ -423,6 +426,7 @@ impl Run {
             duration_ms: millis(duration),
             out: out.display().to_string(),
             summary: Summary::of(&tests),
+            seed: None,
             tests,
         }
     }
@@ -513,9 +517,19 @@ impl<'a, W: Write> Reporter<'a, W> {
         let _ = self.out.flush();
     }
 
-    pub fn run_start(&mut self, tests: usize, out: &Path) {
-        if self.format == Format::Ndjson {
-            self.event(serde_json::json!({"event": "run", "tests": tests, "out": out.display().to_string()}));
+    /// The run's start; its seed is said on every run, so any run's random
+    /// picks can be played again.
+    pub fn run_start(&mut self, tests: usize, out: &Path, seed: u64) {
+        match self.format {
+            Format::Ndjson => self.event(
+                serde_json::json!({"event": "run", "tests": tests, "out": out.display().to_string(), "seed": seed}),
+            ),
+            Format::Text | Format::Verbose => {
+                let _ = writeln!(self.out, "seed {seed} (replay with --seed {seed})");
+            }
+            // Its output is the report alone; the seed is in it, or here.
+            Format::Json => {}
+            Format::Junit => eprintln!("slate: seed {seed} (replay with --seed {seed})"),
         }
     }
 
@@ -812,7 +826,7 @@ mod tests {
 
     fn told(format: Format, run: &Run) -> String {
         let mut reporter = Reporter::new(format, Vec::new());
-        reporter.run_start(run.tests.len(), Path::new(&run.out));
+        reporter.run_start(run.tests.len(), Path::new(&run.out), 7);
         for test in &run.tests {
             reporter.test_start(&test.name, test.file.as_deref());
             for step in &test.steps {
@@ -897,7 +911,8 @@ mod tests {
         let text = told(Format::Text, &run(vec![passed(), failed(), errored()]));
         assert_eq!(
             text,
-            "✓ login (1.50s)\n\
+            "seed 7 (replay with --seed 7)\n\
+             ✓ login (1.50s)\n\
              ✗ checkout (800ms)\n    checkout.json:3, step 2 (press \"s2\"):\n      expected 3 rows, got 2\n      \
              expected: 3 rows\n      actual:   2\n\
              ! <settings> (0ms)\n      error: no answer from http://127.0.0.1:7528/info\n\
@@ -908,7 +923,12 @@ mod tests {
     #[test]
     fn verbose_tells_every_step_with_its_time_and_line() {
         let text = told(Format::Verbose, &run(vec![failed()]));
-        assert!(text.starts_with("checkout (checkout.json)\n  ✓ 1. press \"s1\" (120ms)  line 2\n"), "{text}");
+        assert!(
+            text.starts_with(
+                "seed 7 (replay with --seed 7)\ncheckout (checkout.json)\n  ✓ 1. press \"s1\" (120ms)  line 2\n"
+            ),
+            "{text}"
+        );
         assert!(text.contains("  ✗ 2. press \"s2\" (120ms)  line 3\n      expected 3 rows, got 2\n"), "{text}");
         assert!(text.contains("      saved captures/checkout-failure.png\n  - 3. press \"s3\""), "{text}");
     }
@@ -922,6 +942,7 @@ mod tests {
             kinds,
             ["run", "test", "step", "step", "test_end", "test", "step", "step", "step", "test_end", "run_end"]
         );
+        assert_eq!(events[0]["seed"], 7, "the run's seed is said, to play its random picks again");
         assert_eq!(events[7]["status"], "failed");
         assert_eq!(events[7]["problem"]["expected"], "3 rows");
         assert_eq!(events[9]["failed_step"], 2);

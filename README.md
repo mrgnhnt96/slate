@@ -278,6 +278,63 @@ tests/inbox.slate:5:31: expected how many nodes, not `>`
                                 ^
 ```
 
+### Values and data
+
+A test can remember what the app shows and work with it. `let` names a value for the rest of the test: text, a number, `true` or `false`, a list, a record, or a node. A name used before its `let`, or from another test, is a problem in the file, found before anything runs:
+
+```text
+test "marking one read" {
+  let unread = number(#unread-badge)
+  tap row in #inbox :has(#unread-dot) first
+  expect number(#unread-badge) == unread - 1
+
+  let mail = find row in #inbox { subject: text(#subject), dots: count(#dot), id: .id }
+  let busiest = mail | filter .dots > 0 | sort by .dots desc | first
+  expect busiest.subject starts with "Re:"
+  expect mail.subject contains "Lunch?"
+
+  let users = shell json "cat fixtures/users.json"
+  let who = random users
+  type who.name + " " + who.age into #search
+  wait for count(row in #results) >= 1 within 3s
+  set #volume to number(#volume) / 2
+}
+```
+
+| Value | What it is |
+| --- | --- |
+| `"text"`, `42`, `-1.5`, `true`, `[1, 2, 3]`, `{name: "Ann", age: 3}` | Inline data. |
+| `text(#sel)`, `number(#sel)`, `count(#sel)`, `node(#sel)` | Read from the app's tree as the line plays: a node's text (its value, else its label), that text as a number, how many nodes match, the node itself. |
+| `find <selector>` | The list of nodes that match. With `{ name: <value>, … }` after it, a record for each: a selector in a field is looked for inside that match, and `.label`, `.id` (any of role, id, label, value, text, hint, checked, selected, expanded, enabled, focused, hidden) read the match itself. |
+| `shell json "<command>"` (`csv`, `text`) | A command's output, run by `sh` in the test file's folder: JSON as values, CSV as a list of records by its header row, text as text. It has 30 s and 1 MiB of output; past either it is stopped with every process it started. A command that fails stops the test (exit 3). |
+| `random <list>`, `random between 1 and 6` | A pick from the run's seed (below). |
+| `a + b`, `-`, `*`, `/ `, `(…)`, `-a` | Arithmetic. `+` joins text when either side isn't a number, and joins lists. A `/` needs a space after it (a `/` right before text starts a regex). |
+| `name`, `name.field`, `list.field` | A value, a record's field or a node's, or that field of each item of a list. |
+
+A `|` after a value passes it through stages, which work on each item of a list where that makes sense; in a stage `.field` (or `it`) is the item:
+
+| Stage | Gives |
+| --- | --- |
+| `filter <condition>` | The items it holds for: `filter .dots > 0`, `filter .name matches /^A/`. |
+| `sort`, `sort by .field`, `… desc` | The items in order, numbers or text. |
+| `map <value>` | A value for each item: `map .subject`, `map it * 2`. |
+| `capture /(\d+)/` | The regex's first group (or the whole match) in the text. |
+| `as number`, `as text` | The text as a number, or the value as text. |
+| `trim`, `upper`, `lower`, `replace /re/ with "x"`, `replace "a" with "b"` | The text changed. |
+| `lines`, `first`, `last`, `count` | The text's non-empty lines; a list's first or last item; how many items. |
+
+`expect` and `wait for` take a condition on values as well as a [check](#checks): `==`, `!=`, `>`, `<`, `>=`, `<=`, `between … and …`, `contains`, `starts with`, `matches /re/`, `is empty`, each test also after `not`. Two numbers, or a number and text that reads as one, compare as numbers; lists and records compare item by item. `type` and `set` take a value too. In the report each `let`, `type` and `set` line shows what it worked out (`let unread = number(#unread-badge) → 3`), cut short past 200 characters.
+
+A line with values in it reads the tree as it plays, so it needs the app's server: a test with one doesn't play in an app that doesn't serve. A plain check, or `type` and `set` with written-out text or a number, still does.
+
+Every run says its seed first (`seed 440762228 (replay with --seed 440762228)`), and keeps it in `report.json`; `--seed 440762228` makes every `random` pick the same as in that run. Each test's picks come from the seed and the test's name, so they don't change when tests around it do.
+
+[`hello.values.slate`](crates/slate/examples/hello.values.slate) drives the hello example with values:
+
+```sh
+slate drive --steps crates/slate/examples/hello.values.slate --size 800x500 -- target/release/examples/hello
+```
+
 [`hello.nodes.slate`](crates/slate/examples/hello.nodes.slate) is the hello example's node drive as a test file, with [`hello.actions.slate`](crates/slate/examples/hello.actions.slate) and [`hello.checks.slate`](crates/slate/examples/hello.checks.slate) beside it:
 
 ```sh
@@ -431,13 +488,21 @@ default = "ada"
 
 [vars.password]
 description = "The test account's password"
-secret = true                  # never printed: shown as [secret password]
-env = "TEST_PASSWORD"          # fills it when nothing else does (SLATE_VAR_PASSWORD when left out)
+secret = true                  # never printed: shown as ***
+env = "TEST_PASSWORD"          # the environment variable that fills it (SLATE_VAR_PASSWORD when left out)
 ```
 
-Each setting comes from the first of: the command's flag, a `.slate` file's [`app` block](#write-tests-in-slate-files), the project file (`--config`, or the nearest `slate.toml` in the current folder or above), a `slate.toml` in a test file's own folder, and, for variables only, the environment, which fills gaps and never overrides. `slate config [tests…]` prints every setting and where it came from, secrets as `[secret]`.
+Each person keeps their own values in `slate.local.toml` beside the project file (or in the current folder when there's none), and keeps it out of git: slate warns when git doesn't ignore it. It only gives values to variables slate.toml declares:
 
-Steps files and the app's arguments and environment take `${name}`: a variable, given with `--var name=value`, a default or its environment variable (`$$` is a `$`). The app's own also take `${data}` (the instance's data folder, also in `$SLATE_DATA`), `${port}` and `${slot}`. A secret's value is swapped for `[secret <name>]` in everything slate prints and saves in the reports, wherever it shows up.
+```toml
+[vars]
+user = "morgan"
+password = "hunter2"
+```
+
+Each setting comes from the first of: the command's flag, a `.slate` file's [`app` block](#write-tests-in-slate-files), the project file (`--config`, or the nearest `slate.toml` in the current folder or above), and a `slate.toml` in a test file's own folder. A variable's value comes from the first of `--var name=value`, `slate.local.toml`, its environment variable (`SLATE_VAR_<NAME>`, or the one its `env` names), then a file's `default`. `slate config [tests…]` prints every setting and where it came from, secrets as `***`.
+
+Steps files, `.slate` files and the app's arguments and environment take `${name}`, a variable (`$$` is a `$`). The app's own also take `${data}` (the instance's data folder, also in `$SLATE_DATA`), `${port}` and `${slot}`. A secret's value is swapped for `***` in everything slate prints and saves in the reports, wherever it shows up.
 
 `slate drive` without `--to` or an app after `--` runs slate.toml's app as instances and drives each through its server (`SLATE_TOKEN` and `SLATE_PORT`, as `slate connect --mac` does). An app after `--` is launched for each test with a token and port too, and driven through its server when it serves; a build that doesn't serve plays the steps itself, as before.
 

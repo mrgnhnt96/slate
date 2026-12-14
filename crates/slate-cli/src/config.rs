@@ -4,9 +4,14 @@
 //! A setting comes from the first of: the command's flag, a `.slate` test
 //! file's `app` block (`lang.rs`), the project file (the nearest
 //! `slate.toml` above the current folder, or `--config`), the per-folder
-//! file (a `slate.toml` in a test file's own folder), and, for variables
-//! only, an environment variable, which fills gaps and never overrides. A
-//! path in a file is read from that file's folder.
+//! file (a `slate.toml` in a test file's own folder). A path in a file is
+//! read from that file's folder.
+//!
+//! A variable's value is one person's: it comes from the first of `--var`,
+//! the git-ignored `slate.local.toml` beside the project file (or in the
+//! current folder), its environment variable (`SLATE_VAR_<NAME>`, or the one
+//! it names), then the default a file gives. A secret's value shows as `***`
+//! wherever slate prints it.
 //!
 //! ```toml
 //! [app]
@@ -36,6 +41,12 @@
 //! secret = true        # never printed
 //! env = "TEST_PASSWORD" # the environment variable that fills it (SLATE_VAR_PASSWORD when left out)
 //! ```
+//!
+//! ```toml
+//! # slate.local.toml, kept out of git
+//! [vars]
+//! password = "hunter2"
+//! ```
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -46,6 +57,13 @@ use slate::Size;
 
 /// The file's name.
 pub const FILE_NAME: &str = "slate.toml";
+
+/// The name of one person's file of variable values, beside the project
+/// file and kept out of git.
+pub const LOCAL_NAME: &str = "slate.local.toml";
+
+/// How a secret's value shows.
+pub const HIDDEN: &str = "***";
 
 /// The most app instances `--parallel` runs.
 pub const MAX_PARALLEL: usize = 10;
@@ -203,6 +221,64 @@ impl Layer {
     }
 }
 
+/// `slate.local.toml`: one person's values for the project's variables.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Local {
+    pub path: PathBuf,
+    pub vars: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalFile {
+    #[serde(default)]
+    vars: BTreeMap<String, String>,
+}
+
+impl Local {
+    pub fn parse(path: &Path, text: &str) -> Result<Self, String> {
+        let file: LocalFile =
+            toml::from_str(text).map_err(|error| format!("{}: {}", path.display(), error.to_string().trim_end()))?;
+        Ok(Self { path: path.to_owned(), vars: file.vars })
+    }
+
+    /// The local file in `dir`, when there is one. One git doesn't ignore
+    /// gets a warning, once a run: its values may be secrets.
+    pub fn find(dir: &Path) -> Result<Option<Self>, String> {
+        let path = dir.join(LOCAL_NAME);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+        let local = Self::parse(&path, &text)?;
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        if git_tracks(&path) {
+            WARNED.call_once(|| {
+                eprintln!(
+                    "slate: warning: git doesn't ignore {}; add {LOCAL_NAME} to .gitignore, its values are yours alone",
+                    path.display()
+                );
+            });
+        }
+        Ok(Some(local))
+    }
+}
+
+/// Whether `path` is in a git repository that doesn't ignore it. Outside
+/// one, or without git, it isn't.
+fn git_tracks(path: &Path) -> bool {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["check-ignore", "-q", "--"])
+        .arg(path.file_name().unwrap_or_default())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.code() == Some(1))
+}
+
 /// The nearest `slate.toml` in `start` or a folder above it.
 pub fn find_project(start: &Path) -> Option<PathBuf> {
     start.ancestors().map(|dir| dir.join(FILE_NAME)).find(|path| path.is_file())
@@ -314,6 +390,8 @@ pub struct Sources<'a> {
     pub test: Option<&'a Layer>,
     pub project: Option<&'a Layer>,
     pub folder: Option<&'a Layer>,
+    /// One person's variable values.
+    pub local: Option<&'a Local>,
     /// Looks an environment variable up.
     pub env: &'a dyn Fn(&str) -> Option<String>,
 }
@@ -402,10 +480,13 @@ impl Sources<'_> {
         Ok(Some(Set { value: app, from }))
     }
 
+    /// Every declared variable, its value from the first of `--var`, the
+    /// local file, the environment and a file's default.
     fn vars(&self, flags: &[(String, String)]) -> Result<Vars, String> {
         let mut vars = Vars::default();
-        // Every variable either file declares, the project file's
-        // description and secret flag first.
+        let mut defaults: BTreeMap<String, Set<String>> = BTreeMap::new();
+        // Every variable a file declares, the project file's description
+        // and secret flag first.
         for layer in self.layers() {
             for (name, declared) in &layer.file.vars {
                 let var = vars.0.entry(name.clone()).or_insert_with(|| Var {
@@ -416,25 +497,40 @@ impl Sources<'_> {
                 });
                 // A secret anywhere is a secret.
                 var.secret |= declared.secret;
-                if var.value.is_none()
-                    && let Some(default) = &declared.default
-                {
-                    var.value = Some(Set { value: default.clone(), from: Source::File(layer.path.clone()) });
+                if let Some(default) = &declared.default {
+                    defaults
+                        .entry(name.clone())
+                        .or_insert_with(|| Set { value: default.clone(), from: Source::File(layer.path.clone()) });
                 }
             }
         }
+        let unknown = |vars: &Vars, what: String| {
+            let known: Vec<&str> = vars.0.keys().map(String::as_str).collect();
+            format!(
+                "{what}: no such variable in slate.toml (it has {})",
+                if known.is_empty() { "none".into() } else { known.join(", ") }
+            )
+        };
         for (name, value) in flags {
             let Some(var) = vars.0.get_mut(name) else {
-                let known: Vec<&str> = vars.0.keys().map(String::as_str).collect();
-                return Err(format!(
-                    "--var {name}: no such variable in slate.toml (it has {})",
-                    if known.is_empty() { "none".into() } else { known.join(", ") }
-                ));
+                return Err(unknown(&vars, format!("--var {name}")));
             };
             var.value = Some(Set { value: value.clone(), from: Source::Flag });
         }
-        for var in vars.0.values_mut().filter(|var| var.value.is_none()) {
-            var.value = (self.env)(&var.env).map(|value| Set { value, from: Source::Env(var.env.clone()) });
+        if let Some(local) = self.local {
+            for (name, value) in &local.vars {
+                let Some(var) = vars.0.get_mut(name) else {
+                    return Err(unknown(&vars, format!("{}: {name}", local.path.display())));
+                };
+                if var.value.is_none() {
+                    var.value = Some(Set { value: value.clone(), from: Source::File(local.path.clone()) });
+                }
+            }
+        }
+        for (name, var) in vars.0.iter_mut().filter(|(_, var)| var.value.is_none()) {
+            var.value = (self.env)(&var.env)
+                .map(|value| Set { value, from: Source::Env(var.env.clone()) })
+                .or_else(|| defaults.remove(name));
         }
         Ok(vars)
     }
@@ -536,22 +632,25 @@ impl Vars {
             });
         };
         var.value.as_ref().map(|set| set.value.clone()).ok_or_else(|| {
-            format!("${{{name}}} has no value: give --var {name}=…, a default in slate.toml, or set ${}", var.env)
+            format!(
+                "${{{name}}} has no value: give --var {name}=…, put it in {LOCAL_NAME}, set ${}, or give it a default in slate.toml",
+                var.env
+            )
         })
     }
 
-    /// `text` with every secret's value swapped for `[secret <name>]`.
+    /// `text` with every secret's value swapped for `***`, the longest
+    /// first so one inside another doesn't leave a piece showing.
     pub fn redact(&self, text: &str) -> String {
-        let mut text = text.to_owned();
-        for (name, var) in &self.0 {
-            if let Some(Set { value, .. }) = &var.value
-                && var.secret
-                && !value.is_empty()
-            {
-                text = text.replace(value.as_str(), &format!("[secret {name}]"));
-            }
-        }
-        text
+        let mut secrets: Vec<&str> = self
+            .0
+            .values()
+            .filter(|var| var.secret)
+            .filter_map(|var| var.value.as_ref().map(|set| set.value.as_str()))
+            .filter(|value| !value.is_empty())
+            .collect();
+        secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        secrets.iter().fold(text.to_owned(), |text, value| text.replace(value, HIDDEN))
     }
 
     /// Whether any secret has a value, so text may need `redact`.
@@ -567,6 +666,7 @@ pub struct Layers {
     pub test: Option<Layer>,
     pub project: Option<Layer>,
     pub folder: Option<Layer>,
+    pub local: Option<Local>,
 }
 
 impl Layers {
@@ -576,15 +676,27 @@ impl Layers {
             None => find_project(&std::env::current_dir().map_err(|error| format!("the current folder: {error}"))?),
         };
         let folder = test.and_then(|test| folder_file(test, project.as_deref()));
+        // Beside the project file, or here when there's none.
+        let local_dir = match &project {
+            Some(project) => project.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new(".")),
+            None => Path::new("."),
+        };
         Ok(Self {
             test: test.and_then(crate::lang::app_layer),
             project: project.as_deref().map(Layer::read).transpose()?,
             folder: folder.as_deref().map(Layer::read).transpose()?,
+            local: Local::find(local_dir)?,
         })
     }
 
     pub fn sources<'a>(&'a self, env: &'a dyn Fn(&str) -> Option<String>) -> Sources<'a> {
-        Sources { test: self.test.as_ref(), project: self.project.as_ref(), folder: self.folder.as_ref(), env }
+        Sources {
+            test: self.test.as_ref(),
+            project: self.project.as_ref(),
+            folder: self.folder.as_ref(),
+            local: self.local.as_ref(),
+            env,
+        }
     }
 }
 
@@ -672,7 +784,7 @@ pub fn describe(settings: &Settings) -> String {
     for (name, var) in &settings.vars.0 {
         let value = match &var.value {
             None => format!("(no value; set ${})", var.env),
-            Some(_) if var.secret => "[secret]".into(),
+            Some(_) if var.secret => HIDDEN.into(),
             Some(set) => format!("{:?}", set.value),
         };
         let from = var.value.as_ref().map_or(Source::Default, |set| set.from.clone());
@@ -695,7 +807,7 @@ mod tests {
     }
 
     fn resolve(project: Option<&Layer>, folder: Option<&Layer>, flags: &Flags) -> Settings {
-        Sources { test: None, project, folder, env: &no_env }.resolve(flags).unwrap()
+        Sources { test: None, project, folder, local: None, env: &no_env }.resolve(flags).unwrap()
     }
 
     const PROJECT: &str = r#"
@@ -792,7 +904,7 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let test = crate::lang::app_layer(&path).unwrap();
         let project = layer("/p/slate.toml", PROJECT);
-        let sources = Sources { test: Some(&test), project: Some(&project), folder: None, env: &no_env };
+        let sources = Sources { test: Some(&test), project: Some(&project), folder: None, local: None, env: &no_env };
         let settings = sources.resolve(&Flags::default()).unwrap();
         let app = settings.app.unwrap();
         assert_eq!(app.from, Source::File(path.clone()));
@@ -806,7 +918,7 @@ mod tests {
         // A block without run leaves the app, and its arguments, to slate.toml.
         std::fs::write(&path, "app {\n  size 10x10\n}\ntest \"t\" {\n}\n").unwrap();
         let test = crate::lang::app_layer(&path).unwrap();
-        let sources = Sources { test: Some(&test), project: Some(&project), folder: None, env: &no_env };
+        let sources = Sources { test: Some(&test), project: Some(&project), folder: None, local: None, env: &no_env };
         let app = sources.resolve(&Flags::default()).unwrap().app.unwrap().value;
         assert_eq!((app.program.as_str(), app.args[0].as_str()), ("/p/target/debug/hello", "--data"));
         assert_eq!(app.size, Some(Size { width: 10., height: 10. }));
@@ -843,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn variables_come_from_flags_then_files_then_the_environment() {
+    fn variables_come_from_flags_then_the_local_file_then_the_environment_then_defaults() {
         let project = layer("/p/slate.toml", PROJECT);
         let folder = layer(
             "/p/t/slate.toml",
@@ -851,29 +963,61 @@ mod tests {
         );
         let env = |name: &str| match name {
             "TEST_PASSWORD" => Some("env-pw".to_owned()),
-            "SLATE_VAR_USER" => Some("env-user".to_owned()),
+            "SLATE_VAR_HOST" => Some("env-host".to_owned()),
             _ => None,
         };
-        let sources = Sources { test: None, project: Some(&project), folder: Some(&folder), env: &env };
+        let value = |vars: &Vars, name: &str| vars.0[name].value.as_ref().unwrap().clone();
+        let sources = Sources { test: None, project: Some(&project), folder: Some(&folder), local: None, env: &env };
         let vars = sources.resolve(&Flags::default()).unwrap().vars;
-        assert_eq!(vars.0["user"].value.as_ref().unwrap().value, "ada", "the project default beats the env");
-        assert_eq!(vars.0["password"].value.as_ref().unwrap().value, "folder-pw", "env only fills gaps");
-        assert_eq!(vars.0["host"].value.as_ref().unwrap().value, "h");
+        assert_eq!(value(&vars, "user").value, "ada", "the project's default beats the folder's");
+        assert_eq!(value(&vars, "password").from, Source::Env("TEST_PASSWORD".into()), "the env beats defaults");
+        assert_eq!(value(&vars, "host").value, "env-host", "SLATE_VAR_<NAME> when it names none");
         assert_eq!(vars.0["user"].description.as_deref(), Some("Who signs in"));
-        let alone = Sources { test: None, project: Some(&project), folder: None, env: &env };
-        let vars = alone.resolve(&Flags::default()).unwrap().vars;
-        assert_eq!(vars.0["password"].value.as_ref().unwrap().from, Source::Env("TEST_PASSWORD".into()));
+
+        let local =
+            Local::parse(Path::new("/p/slate.local.toml"), "[vars]\npassword = \"mine\"\nuser = \"me\"").unwrap();
+        let with_local = Sources { test: None, project: Some(&project), folder: None, local: Some(&local), env: &env };
+        let vars = with_local.resolve(&Flags::default()).unwrap().vars;
+        assert_eq!(
+            value(&vars, "password"),
+            Set { value: "mine".into(), from: Source::File("/p/slate.local.toml".into()) }
+        );
         let flags = Flags { vars: vec![("user".into(), "cy".into())], ..Flags::default() };
-        let vars = alone.resolve(&flags).unwrap().vars;
-        assert_eq!(vars.0["user"].value.as_ref().unwrap().value, "cy");
+        let vars = with_local.resolve(&flags).unwrap().vars;
+        assert_eq!(value(&vars, "user").value, "cy", "--var beats the local file");
+
         let typo = Flags { vars: vec![("usr".into(), "x".into())], ..Flags::default() };
-        assert!(alone.resolve(&typo).unwrap_err().contains("password, user"));
+        assert!(with_local.resolve(&typo).unwrap_err().contains("password, user"));
+        let stray = Local::parse(Path::new("/p/slate.local.toml"), "[vars]\nusr = \"x\"").unwrap();
+        let sources = Sources { test: None, project: Some(&project), folder: None, local: Some(&stray), env: &env };
+        assert!(
+            sources.resolve(&Flags::default()).unwrap_err().starts_with("/p/slate.local.toml: usr: no such variable")
+        );
+        assert!(Local::parse(Path::new("l.toml"), "user = \"x\"").unwrap_err().contains("l.toml"));
+    }
+
+    #[test]
+    fn the_local_file_is_read_beside_the_project_file_and_said_when_git_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Local::find(dir.path()).unwrap(), None);
+        std::fs::write(dir.path().join(LOCAL_NAME), "[vars]\nuser = \"me\"\n").unwrap();
+        let local = Local::find(dir.path()).unwrap().unwrap();
+        assert_eq!(local.vars["user"], "me");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git").arg("-C").arg(dir.path()).args(args).output().unwrap().status.success()
+        };
+        assert!(!git_tracks(&local.path), "outside a repository");
+        if git(&["init", "-q"]) {
+            assert!(git_tracks(&local.path));
+            std::fs::write(dir.path().join(".gitignore"), format!("{LOCAL_NAME}\n")).unwrap();
+            assert!(!git_tracks(&local.path));
+        }
     }
 
     fn vars() -> Vars {
         let project = layer("/p/slate.toml", PROJECT);
         let env = |name: &str| (name == "TEST_PASSWORD").then(|| "hunter2\"x".to_owned());
-        Sources { test: None, project: Some(&project), folder: None, env: &env }
+        Sources { test: None, project: Some(&project), folder: None, local: None, env: &env }
             .resolve(&Flags::default())
             .unwrap()
             .vars
@@ -900,15 +1044,15 @@ mod tests {
     fn secrets_are_hidden_from_text_and_from_slate_config() {
         let vars = vars();
         assert!(vars.has_secrets());
-        assert_eq!(vars.redact("typed hunter2\"x as ada"), "typed [secret password] as ada");
+        assert_eq!(vars.redact("typed hunter2\"x as ada"), "typed *** as ada");
         let project = layer("/p/slate.toml", PROJECT);
         let env = |name: &str| (name == "TEST_PASSWORD").then(|| "hunter2".to_owned());
-        let settings = Sources { test: None, project: Some(&project), folder: None, env: &env }
+        let settings = Sources { test: None, project: Some(&project), folder: None, local: None, env: &env }
             .resolve(&Flags::default())
             .unwrap();
         let text = describe(&settings);
         assert!(!text.contains("hunter2"), "{text}");
-        assert!(text.contains("var password = [secret]  ($TEST_PASSWORD)"), "{text}");
+        assert!(text.contains("var password = ***  ($TEST_PASSWORD)"), "{text}");
         assert!(text.contains("var user = \"ada\"  (/p/slate.toml) — Who signs in"), "{text}");
         assert!(text.contains("parallel   3  (/p/slate.toml)"), "{text}");
         assert!(text.contains("wait       1000 ms  (default)"), "{text}");

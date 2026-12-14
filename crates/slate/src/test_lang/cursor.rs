@@ -13,6 +13,8 @@ pub(super) fn code_end(line: &str) -> usize {
     while let Some((at, c)) = chars.next() {
         match c {
             '/' if chars.peek().is_some_and(|(_, next)| *next == '/') => return at,
+            // `a / b` divides: a regex's opening `/` has no space after it.
+            '/' if chars.peek().is_some_and(|(_, next)| next.is_whitespace()) => {}
             '"' | '/' => {
                 // Quoted text or a regex, to its closing mark.
                 while let Some((_, inner)) = chars.next() {
@@ -141,6 +143,17 @@ impl<'a> Cursor<'a> {
         let word = self.peek_word().ok_or_else(|| self.expected(what))?;
         self.pos += word.len();
         Ok(word)
+    }
+
+    /// Whether a mark comes next, after any space, without taking it.
+    pub fn peek_mark(&mut self, mark: &str) -> bool {
+        self.skip_space();
+        self.rest().starts_with(mark)
+    }
+
+    /// Whether a mark comes straight next, with no space before it.
+    pub fn next_is(&self, mark: &str) -> bool {
+        self.rest().starts_with(mark)
     }
 
     /// Takes a mark, like `,`, `(` or `==`, when it comes next.
@@ -395,6 +408,7 @@ mod tests {
         assert_eq!(code_end(r#"expect text(#x) matches /a\/b/ // c"#), 31);
         assert_eq!(code_end("// all of it"), 0);
         assert_eq!(code_end("no comment"), 10);
+        assert_eq!(code_end("let half = total / 2 // half"), 21);
     }
 
     #[test]

@@ -1,0 +1,801 @@
+//! Values in a test: what `let` names, `expect` checks, `type` types and
+//! `set` sets, read from the app's tree, written inline or got from a
+//! command. The runner works them out as the test plays, so a test that has
+//! them plays over the app's server.
+//!
+//! ```text
+//! let unread = number(#unread-badge)     a node's text as a number; text(...) its text
+//! let rows = count(row in #inbox)        how many nodes match
+//! let send = node(#send)                 the node: send.label, send.enabled, send.text, ...
+//! let names = ["Ann", "Bo"]              a list; {name: "Ann", age: 3} a record
+//! let mail = find row in #inbox { subject: text(#subject), unread: count(#dot) }
+//!                                        a record for each match, its fields read inside it
+//! let open = mail | filter .unread > 0 | sort by .subject | map .subject
+//! let users = shell json "scripts/users.sh"   also csv (records from the header) and text
+//! let user = random users                one of a list; random between 1 and 6
+//! expect number(#unread-badge) == unread - 1
+//! expect open contains "Lunch"           ==, !=, >=, <=, >, <, between 1 and 5,
+//!                                        contains, starts with, matches /re/, is empty
+//! type user.name into #name              also set #volume to level
+//! ```
+//!
+//! A pipeline's stages are `filter <condition>`, `sort` (`by <value>`,
+//! `desc`), `map <value>`, `capture /re/` (its first group, or the match),
+//! `as number`, `as text`, `trim`, `upper`, `lower`, `replace /re/ with
+//! "x"`, `lines`, `first`, `last` and `count`. In a stage, `it` is the item
+//! and `.name` its field; the text stages go over each item of a list.
+//! Arithmetic is `+`, `-`, `*` and `/` (with spaces: `/x/` is a regex); `+`
+//! joins text. A variable is known from its `let` on: a name nothing `let`
+//! is an error with its column.
+
+use regex::Regex;
+
+use crate::tree::Target;
+
+use super::Error;
+use super::cursor::Cursor;
+
+/// A value as written.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    Text(String),
+    Number(f64),
+    Bool(bool),
+    List(Vec<Expr>),
+    Record(Vec<(String, Expr)>),
+    /// A name from a `let`.
+    Var(String),
+    /// `it`, or the item `.name` reads in a stage or a find's fields.
+    Item,
+    /// `value.name`.
+    Field(Box<Expr>, String),
+    /// `text(sel)`, `number(sel)`, `count(sel)`, `node(sel)`: read from the
+    /// tree, or in a find's fields from inside the match.
+    Read(Read, Target),
+    /// `find sel`: the nodes it matches; with `{ name: value, ... }` a record
+    /// for each, worked out with the node as `it`.
+    Find {
+        node: Target,
+        fields: Option<Vec<(String, Expr)>>,
+    },
+    /// `shell json "command"`.
+    Shell {
+        format: Format,
+        command: String,
+    },
+    /// `random list`.
+    Random(Box<Expr>),
+    /// `random between low and high`, whole numbers, both ends in.
+    RandomBetween(Box<Expr>, Box<Expr>),
+    Math(Box<Expr>, Op, Box<Expr>),
+    Negate(Box<Expr>),
+    Pipe(Box<Expr>, Vec<Stage>),
+}
+
+/// What a read gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Read {
+    Text,
+    Number,
+    Count,
+    Node,
+}
+
+impl Read {
+    pub fn name(self) -> &'static str {
+        match self {
+            Read::Text => "text",
+            Read::Number => "number",
+            Read::Count => "count",
+            Read::Node => "node",
+        }
+    }
+}
+
+/// How a command's output reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Json,
+    Csv,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}
+
+impl Op {
+    pub fn mark(self) -> &'static str {
+        match self {
+            Op::Add => "+",
+            Op::Subtract => "-",
+            Op::Multiply => "*",
+            Op::Divide => "/",
+        }
+    }
+}
+
+/// A regex, compared by its pattern.
+#[derive(Clone, Debug)]
+pub struct Pattern(pub Regex);
+
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+/// One stage of a pipeline.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stage {
+    Filter(Box<Cond>),
+    Sort {
+        by: Option<Expr>,
+        descending: bool,
+    },
+    Map(Expr),
+    Capture(Pattern),
+    AsNumber,
+    AsText,
+    Trim,
+    Upper,
+    Lower,
+    /// `replace /re/ with "x"`, or `replace "a" with "b"` for the text itself.
+    Replace(Pattern, Expr),
+    Lines,
+    First,
+    Last,
+    Count,
+}
+
+/// What should hold for a value: a test, or with none, that it's true.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cond {
+    pub left: Expr,
+    pub test: Option<Test>,
+    pub not: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Test {
+    Compare(Compare, Expr),
+    Between(Expr, Expr),
+    Contains(Expr),
+    StartsWith(Expr),
+    Matches(Pattern),
+    Empty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compare {
+    Equal,
+    NotEqual,
+    AtLeast,
+    AtMost,
+    Greater,
+    Less,
+}
+
+impl Compare {
+    pub fn mark(self) -> &'static str {
+        match self {
+            Compare::Equal => "==",
+            Compare::NotEqual => "!=",
+            Compare::AtLeast => ">=",
+            Compare::AtMost => "<=",
+            Compare::Greater => ">",
+            Compare::Less => "<",
+        }
+    }
+}
+
+/// A line the runner works out, and how it reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Eval {
+    pub statement: Statement,
+    /// The line's code, for reports.
+    pub code: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Statement {
+    /// `let name = value`.
+    Let { name: String, value: Expr },
+    /// `expect <condition>`, or with a timeout, `wait for <condition>`.
+    Expect { cond: Cond, within: Option<u64> },
+    /// `type value`: the value as text, typed into what has focus.
+    Type(Expr),
+    /// `set sel to value`.
+    Set { node: Target, value: Expr },
+}
+
+/// Names that read as something else.
+const RESERVED: &[&str] = &["it", "true", "false", "text", "number", "count", "node", "find", "shell", "random"];
+
+/// The variables a test has so far.
+#[derive(Clone, Debug, Default)]
+pub struct Names(Vec<String>);
+
+impl Names {
+    pub fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|known| known == name)
+    }
+
+    pub fn add(&mut self, name: &str) {
+        if !self.has(name) {
+            self.0.push(name.to_owned());
+        }
+    }
+}
+
+/// Where a value is read: what names it may use.
+#[derive(Clone, Copy)]
+struct Place<'n> {
+    names: &'n Names,
+    /// In a stage or a find's fields, where `it` and `.name` mean the item.
+    item: bool,
+}
+
+/// `let name = value`, after `let`.
+pub(super) fn let_line(cursor: &mut Cursor, names: &mut Names) -> Result<Eval, Error> {
+    let at = cursor.here();
+    let name = cursor.word("a variable's name, like let unread = number(#unread-badge)")?.to_owned();
+    if RESERVED.contains(&name.as_str()) {
+        return Err(cursor.error_at(at, format!("{name} is the language's own; call the variable something else")));
+    }
+    cursor.expect_mark("=")?;
+    let value = expr(cursor, Place { names, item: false });
+    // Known from here even when its value has a problem, so the lines after
+    // don't each say it isn't.
+    names.add(&name);
+    Ok(Eval { statement: Statement::Let { name, value: value? }, code: cursor.code().to_owned() })
+}
+
+/// A value, the whole of it: up to the end of the line or a word after it
+/// (`into`, `within`).
+pub(super) fn value(cursor: &mut Cursor, names: &Names) -> Result<Expr, Error> {
+    expr(cursor, Place { names, item: false })
+}
+
+/// A condition on a value: `left`, then a test, or nothing to check it's
+/// true.
+pub(super) fn condition(cursor: &mut Cursor, names: &Names) -> Result<Cond, Error> {
+    cond(cursor, Place { names, item: false }, true)
+}
+
+/// Whether what comes next can only be a value, not a selector: a name from
+/// a `let`, a literal, or a form only values have.
+pub(super) fn starts_value(cursor: &mut Cursor, names: &Names) -> bool {
+    let at = cursor.here();
+    let next = cursor.peek_word();
+    let value = match next {
+        Some(word) if names.has(word) => true,
+        Some("true" | "false" | "find" | "shell" | "random") => true,
+        Some("node") => {
+            cursor.eat("node");
+            let call = cursor.eat_mark("(");
+            cursor.rewind(at);
+            call
+        }
+        Some(_) => false,
+        // Text in quotes is a label, and `[` starts a selector's filter.
+        None => cursor.peek_number() || ["{", "(", "-"].iter().any(|mark| cursor.peek_mark(mark)),
+    };
+    cursor.rewind(at);
+    value
+}
+
+fn expr(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
+    let value = sum(cursor, place)?;
+    if !cursor.peek_mark("|") || cursor.peek_mark("||") {
+        return Ok(value);
+    }
+    let mut stages = Vec::new();
+    while cursor.eat_mark("|") {
+        stages.push(stage(cursor, place)?);
+    }
+    Ok(Expr::Pipe(Box::new(value), stages))
+}
+
+fn sum(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
+    let mut value = product(cursor, place)?;
+    loop {
+        let op = if cursor.eat_mark("+") {
+            Op::Add
+        } else if cursor.peek_mark("->") {
+            return Ok(value);
+        } else if cursor.eat_mark("-") {
+            Op::Subtract
+        } else {
+            return Ok(value);
+        };
+        value = Expr::Math(Box::new(value), op, Box::new(product(cursor, place)?));
+    }
+}
+
+fn product(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
+    let mut value = unary(cursor, place)?;
+    loop {
+        let op = if cursor.eat_mark("*") {
+            Op::Multiply
+        } else if cursor.peek_mark("/ ") {
+            cursor.eat_mark("/");
+            Op::Divide
+        } else {
+            return Ok(value);
+        };
+        value = Expr::Math(Box::new(value), op, Box::new(unary(cursor, place)?));
+    }
+}
+
+fn unary(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
+    if !cursor.peek_number() && cursor.eat_mark("-") {
+        return Ok(Expr::Negate(Box::new(unary(cursor, place)?)));
+    }
+    let mut value = primary(cursor, place)?;
+    // `.name`, straight after the value.
+    while cursor.next_is(".") {
+        cursor.eat_mark(".");
+        let name = cursor.word("a field's name after the .")?;
+        value = Expr::Field(Box::new(value), name.to_owned());
+    }
+    Ok(value)
+}
+
+const A_VALUE: &str = "a value, like 3, \"text\", [1, 2], a variable or text(#node)";
+
+fn primary(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
+    if cursor.peek_number() {
+        return Ok(Expr::Number(cursor.number("a number")?));
+    }
+    if cursor.peek_mark("\"") {
+        return Ok(Expr::Text(cursor.string("text in quotes")?));
+    }
+    if cursor.eat_mark("[") {
+        let items = list_of(cursor, "]", |cursor| expr(cursor, place))?;
+        return Ok(Expr::List(items));
+    }
+    if cursor.peek_mark("{") {
+        return record(cursor, place);
+    }
+    if cursor.eat_mark("(") {
+        let value = expr(cursor, place)?;
+        cursor.expect_mark(")")?;
+        return Ok(value);
+    }
+    let at = cursor.here();
+    if cursor.peek_mark(".") {
+        if !place.item {
+            return Err(cursor.error(".name reads a field of the item in a pipeline's stage or a find's fields"));
+        }
+        cursor.eat_mark(".");
+        let name = cursor.word("a field's name after the .")?;
+        return Ok(Expr::Field(Box::new(Expr::Item), name.to_owned()));
+    }
+    let Some(word) = cursor.peek_word() else {
+        return Err(cursor.expected(A_VALUE));
+    };
+    cursor.eat(word);
+    match word {
+        "true" => return Ok(Expr::Bool(true)),
+        "false" => return Ok(Expr::Bool(false)),
+        "it" if place.item => return Ok(Expr::Item),
+        "it" => return Err(cursor.error_at(at, "it is the item, in a pipeline's stage or a find's fields")),
+        "text" | "number" | "count" | "node" if cursor.eat_mark("(") => {
+            let read = match word {
+                "text" => Read::Text,
+                "number" => Read::Number,
+                "count" => Read::Count,
+                _ => Read::Node,
+            };
+            let node = cursor.target()?;
+            cursor.expect_mark(")")?;
+            return Ok(Expr::Read(read, node));
+        }
+        "find" => {
+            let node = cursor.target()?;
+            let fields = if cursor.peek_mark("{") {
+                let Expr::Record(fields) = record(cursor, Place { item: true, ..place })? else {
+                    unreachable!("a record reads as one")
+                };
+                Some(fields)
+            } else {
+                None
+            };
+            return Ok(Expr::Find { node, fields });
+        }
+        "shell" => {
+            let format_at = cursor.here();
+            let format = match cursor.word("json, csv or text, like shell json \"scripts/users.sh\"")? {
+                "json" => Format::Json,
+                "csv" => Format::Csv,
+                "text" => Format::Text,
+                other => {
+                    return Err(
+                        cursor.error_at(format_at, format!("a command's output is json, csv or text, not {other}"))
+                    );
+                }
+            };
+            let command = cursor.string("the command in quotes, like shell json \"scripts/users.sh\"")?;
+            return Ok(Expr::Shell { format, command });
+        }
+        "random" => {
+            if cursor.eat("between") {
+                let low = sum(cursor, place)?;
+                cursor.expect("and")?;
+                let high = sum(cursor, place)?;
+                return Ok(Expr::RandomBetween(Box::new(low), Box::new(high)));
+            }
+            return Ok(Expr::Random(Box::new(unary(cursor, place)?)));
+        }
+        _ => {}
+    }
+    if place.names.has(word) {
+        return Ok(Expr::Var(word.to_owned()));
+    }
+    let known = if place.names.0.is_empty() { "none yet".to_owned() } else { place.names.0.join(", ") };
+    Err(cursor.error_at(at, format!("`{word}` isn't a variable here: let it first (this test has {known})")))
+}
+
+/// `{ name: value, ... }`.
+fn record(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
+    cursor.expect_mark("{")?;
+    let fields = list_of(cursor, "}", |cursor| {
+        let name = cursor.word("a field's name, like { name: \"Ann\" }")?.to_owned();
+        cursor.expect_mark(":")?;
+        Ok((name, expr(cursor, place)?))
+    })?;
+    Ok(Expr::Record(fields))
+}
+
+/// Items split by commas, up to `close`; a comma may end the list.
+fn list_of<T>(
+    cursor: &mut Cursor,
+    close: &str,
+    mut item: impl FnMut(&mut Cursor) -> Result<T, Error>,
+) -> Result<Vec<T>, Error> {
+    let mut items = Vec::new();
+    loop {
+        if cursor.eat_mark(close) {
+            return Ok(items);
+        }
+        items.push(item(cursor)?);
+        if !cursor.eat_mark(",") {
+            cursor.expect_mark(close)?;
+            return Ok(items);
+        }
+    }
+}
+
+const STAGES: &str = "filter, sort, map, capture, as number, as text, trim, upper, lower, replace, lines, first, last \
+                      or count";
+
+fn stage(cursor: &mut Cursor, place: Place) -> Result<Stage, Error> {
+    let at = cursor.here();
+    let word = cursor.word(&format!("a stage after |: {STAGES}"))?;
+    let inner = Place { item: true, ..place };
+    Ok(match word {
+        "filter" => Stage::Filter(Box::new(cond(cursor, inner, false)?)),
+        "sort" => {
+            let by = if cursor.eat("by") { Some(sum(cursor, inner)?) } else { None };
+            let descending = cursor.eat("desc");
+            Stage::Sort { by, descending }
+        }
+        "map" => Stage::Map(sum(cursor, inner)?),
+        "capture" => Stage::Capture(pattern(cursor)?),
+        "as" => match cursor.word("number or text after as")? {
+            "number" => Stage::AsNumber,
+            "text" => Stage::AsText,
+            other => return Err(cursor.error_at(at, format!("as number or as text, not as {other}"))),
+        },
+        "trim" => Stage::Trim,
+        "upper" => Stage::Upper,
+        "lower" => Stage::Lower,
+        "replace" => {
+            let pattern = if cursor.peek_mark("\"") {
+                let text = cursor.string("the text to replace")?;
+                Pattern(Regex::new(&regex::escape(&text)).expect("escaped text is a regex"))
+            } else {
+                pattern(cursor)?
+            };
+            cursor.expect("with")?;
+            Stage::Replace(pattern, sum(cursor, inner)?)
+        }
+        "lines" => Stage::Lines,
+        "first" => Stage::First,
+        "last" => Stage::Last,
+        "count" => Stage::Count,
+        other => return Err(cursor.error_at(at, format!("`{other}` isn't a stage: {STAGES}"))),
+    })
+}
+
+fn pattern(cursor: &mut Cursor) -> Result<Pattern, Error> {
+    let at = cursor.here();
+    let pattern = cursor.regex("a regex, like /(\\d+) unread/")?;
+    Regex::new(&pattern)
+        .map(Pattern)
+        .map_err(|error| cursor.error_at(at, format!("/{pattern}/ isn't a regex: {error}")))
+}
+
+/// A condition. At the top of a line its sides may be pipelines; in a
+/// filter they stop at the next `|`, which starts the next stage.
+fn cond(cursor: &mut Cursor, place: Place, top: bool) -> Result<Cond, Error> {
+    let side = |cursor: &mut Cursor| if top { expr(cursor, place) } else { sum(cursor, place) };
+    let left = side(cursor)?;
+    let compare = [
+        ("==", Compare::Equal),
+        ("!=", Compare::NotEqual),
+        (">=", Compare::AtLeast),
+        ("<=", Compare::AtMost),
+        (">", Compare::Greater),
+        ("<", Compare::Less),
+    ]
+    .into_iter()
+    .find(|(mark, _)| cursor.eat_mark(mark));
+    if let Some((_, compare)) = compare {
+        return Ok(Cond { left, test: Some(Test::Compare(compare, side(cursor)?)), not: false });
+    }
+    if cursor.eat("between") {
+        let low = sum(cursor, place)?;
+        cursor.expect("and")?;
+        let high = sum(cursor, place)?;
+        return Ok(Cond { left, test: Some(Test::Between(low, high)), not: false });
+    }
+    if cursor.eat("is") {
+        let not = cursor.eat("not");
+        cursor.expect("empty")?;
+        return Ok(Cond { left, test: Some(Test::Empty), not });
+    }
+    let not = cursor.eat("not");
+    let test = match cursor.peek_word() {
+        Some("contains") => {
+            cursor.eat("contains");
+            Test::Contains(side(cursor)?)
+        }
+        Some("starts") => {
+            cursor.eat("starts");
+            cursor.expect("with")?;
+            Test::StartsWith(side(cursor)?)
+        }
+        Some("matches") => {
+            cursor.eat("matches");
+            Test::Matches(pattern(cursor)?)
+        }
+        _ if not => return Err(cursor.expected("contains, starts with or matches after not")),
+        _ => return Ok(Cond { left, test: None, not: false }),
+    };
+    Ok(Cond { left, test: Some(test), not })
+}
+
+impl Expr {
+    /// Whether working it out reads the app's tree.
+    pub fn reads_tree(&self) -> bool {
+        match self {
+            Expr::Text(_) | Expr::Number(_) | Expr::Bool(_) | Expr::Var(_) | Expr::Item | Expr::Shell { .. } => false,
+            Expr::Read(..) | Expr::Find { .. } => true,
+            Expr::List(items) => items.iter().any(Expr::reads_tree),
+            Expr::Record(fields) => fields.iter().any(|(_, value)| value.reads_tree()),
+            Expr::Field(value, _) | Expr::Random(value) | Expr::Negate(value) => value.reads_tree(),
+            Expr::RandomBetween(low, high) | Expr::Math(low, _, high) => low.reads_tree() || high.reads_tree(),
+            Expr::Pipe(value, stages) => value.reads_tree() || stages.iter().any(Stage::reads_tree),
+        }
+    }
+}
+
+impl Stage {
+    fn reads_tree(&self) -> bool {
+        match self {
+            Stage::Filter(cond) => cond.reads_tree(),
+            Stage::Sort { by: Some(value), .. } | Stage::Map(value) | Stage::Replace(_, value) => value.reads_tree(),
+            _ => false,
+        }
+    }
+}
+
+impl Cond {
+    /// Whether it says anything a check on a node can't: a variable, a
+    /// value written out, arithmetic, a pipeline, a find. A line that only
+    /// reads like a node check and has a problem as one shows that problem.
+    pub(super) fn uses_values(&self) -> bool {
+        let simple = |value: &Expr| matches!(value, Expr::Text(_) | Expr::Number(_));
+        let left = matches!(self.left, Expr::Read(Read::Text | Read::Number | Read::Count, _));
+        let right = match &self.test {
+            Some(Test::Compare(_, value) | Test::Contains(value) | Test::StartsWith(value)) => simple(value),
+            Some(Test::Between(low, high)) => simple(low) && simple(high),
+            Some(Test::Matches(_) | Test::Empty) => true,
+            None => false,
+        };
+        !(left && right)
+    }
+
+    pub fn reads_tree(&self) -> bool {
+        self.left.reads_tree()
+            || match &self.test {
+                Some(Test::Compare(_, value) | Test::Contains(value) | Test::StartsWith(value)) => value.reads_tree(),
+                Some(Test::Between(low, high)) => low.reads_tree() || high.reads_tree(),
+                Some(Test::Matches(_) | Test::Empty) | None => false,
+            }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(list: &[&str]) -> Names {
+        Names(list.iter().map(|name| (*name).to_owned()).collect())
+    }
+
+    fn read(text: &str, known: &[&str]) -> Result<Expr, Error> {
+        let mut cursor = Cursor::new(1, text);
+        let value = value(&mut cursor, &names(known))?;
+        cursor.end()?;
+        Ok(value)
+    }
+
+    fn var(name: &str) -> Box<Expr> {
+        Box::new(Expr::Var(name.into()))
+    }
+
+    #[test]
+    fn reads_literals_lists_records_and_arithmetic() {
+        assert_eq!(read("3", &[]).unwrap(), Expr::Number(3.));
+        assert_eq!(
+            read(r#"["a", 2, true,]"#, &[]).unwrap(),
+            Expr::List(vec![Expr::Text("a".into()), Expr::Number(2.), Expr::Bool(true)])
+        );
+        assert_eq!(
+            read(r#"{name: "Ann", age: 3}"#, &[]).unwrap(),
+            Expr::Record(vec![("name".into(), Expr::Text("Ann".into())), ("age".into(), Expr::Number(3.))])
+        );
+        assert_eq!(
+            read("unread - 1 * 2", &["unread"]).unwrap(),
+            Expr::Math(
+                var("unread"),
+                Op::Subtract,
+                Box::new(Expr::Math(Box::new(Expr::Number(1.)), Op::Multiply, Box::new(Expr::Number(2.))))
+            )
+        );
+        assert_eq!(
+            read("total / 2", &["total"]).unwrap(),
+            Expr::Math(var("total"), Op::Divide, Box::new(Expr::Number(2.)))
+        );
+        assert_eq!(read("-n", &["n"]).unwrap(), Expr::Negate(var("n")));
+        assert_eq!(read("-2", &[]).unwrap(), Expr::Number(-2.));
+        assert_eq!(read("user.name", &["user"]).unwrap(), Expr::Field(var("user"), "name".into()));
+    }
+
+    #[test]
+    fn reads_the_tree_with_finds_and_their_fields() {
+        assert_eq!(read("number(#badge)", &[]).unwrap(), Expr::Read(Read::Number, Target::Id("badge".into())));
+        let Expr::Find { node, fields: Some(fields) } =
+            read("find row in #inbox { subject: text(#subject), unread: count(#dot), label: .label }", &[]).unwrap()
+        else {
+            panic!("a find with fields")
+        };
+        assert!(matches!(node, Target::Select(_)));
+        assert_eq!(fields[0], ("subject".into(), Expr::Read(Read::Text, Target::Id("subject".into()))));
+        assert_eq!(fields[2], ("label".into(), Expr::Field(Box::new(Expr::Item), "label".into())));
+        assert!(read("find row in #inbox", &[]).unwrap().reads_tree());
+        assert!(!read("[1, 2]", &[]).unwrap().reads_tree());
+    }
+
+    #[test]
+    fn reads_pipelines_and_their_stages() {
+        let Expr::Pipe(from, stages) = read(
+            r#"mail | filter .unread > 0 | sort by .subject desc | map .subject | capture /(\d+)/ | as number | trim | upper | lower | replace "a" with "b" | lines | first | last | count"#,
+            &["mail"],
+        )
+        .unwrap() else {
+            panic!("a pipeline")
+        };
+        assert_eq!(*from, Expr::Var("mail".into()));
+        assert_eq!(stages.len(), 13);
+        assert_eq!(
+            stages[0],
+            Stage::Filter(Box::new(Cond {
+                left: Expr::Field(Box::new(Expr::Item), "unread".into()),
+                test: Some(Test::Compare(Compare::Greater, Expr::Number(0.))),
+                not: false,
+            }))
+        );
+        assert_eq!(
+            stages[1],
+            Stage::Sort { by: Some(Expr::Field(Box::new(Expr::Item), "subject".into())), descending: true }
+        );
+        assert_eq!(stages[4], Stage::AsNumber);
+    }
+
+    #[test]
+    fn reads_shell_data_and_random_picks() {
+        assert_eq!(
+            read(r#"shell csv "cat users.csv""#, &[]).unwrap(),
+            Expr::Shell { format: Format::Csv, command: "cat users.csv".into() }
+        );
+        assert_eq!(read("random users", &["users"]).unwrap(), Expr::Random(var("users")));
+        assert_eq!(
+            read("random between 1 and 6", &[]).unwrap(),
+            Expr::RandomBetween(Box::new(Expr::Number(1.)), Box::new(Expr::Number(6.)))
+        );
+    }
+
+    #[test]
+    fn problems_point_at_their_column() {
+        let error = read("unread - 1", &[]).unwrap_err();
+        assert_eq!(error.column, 1);
+        assert!(error.message.contains("`unread` isn't a variable here"), "{}", error.message);
+        let error = read("users | wiggle", &["users"]).unwrap_err();
+        assert_eq!(error.column, 9);
+        assert!(error.message.contains("isn't a stage"), "{}", error.message);
+        let error = read("shell yaml \"x\"", &[]).unwrap_err();
+        assert_eq!(error.column, 7);
+        let error = read("it", &[]).unwrap_err();
+        assert!(error.message.contains("pipeline"), "{}", error.message);
+        let error = read(".name", &[]).unwrap_err();
+        assert!(error.message.contains("field of the item"), "{}", error.message);
+        let error = read("users | capture /(/", &["users"]).unwrap_err();
+        assert!(error.message.contains("isn't a regex"), "{}", error.message);
+    }
+
+    #[test]
+    fn reads_conditions() {
+        let read_cond = |text: &str| {
+            let mut cursor = Cursor::new(1, text);
+            let cond = condition(&mut cursor, &names(&["n", "names"]))?;
+            cursor.end()?;
+            Ok::<_, Error>(cond)
+        };
+        let cond = read_cond("number(#badge) == n - 1").unwrap();
+        assert_eq!(cond.left, Expr::Read(Read::Number, Target::Id("badge".into())));
+        assert_eq!(
+            cond.test,
+            Some(Test::Compare(Compare::Equal, Expr::Math(var("n"), Op::Subtract, Box::new(Expr::Number(1.)))))
+        );
+        let cond = read_cond("names not contains \"Bo\"").unwrap();
+        assert!(cond.not);
+        assert_eq!(cond.test, Some(Test::Contains(Expr::Text("Bo".into()))));
+        assert_eq!(
+            read_cond("n between 1 and n + 2").unwrap().test.map(|test| matches!(test, Test::Between(..))),
+            Some(true)
+        );
+        assert_eq!(read_cond("names is not empty").unwrap().test, Some(Test::Empty));
+        assert_eq!(
+            read_cond("names | count == 2").unwrap().test,
+            Some(Test::Compare(Compare::Equal, Expr::Number(2.)))
+        );
+        assert!(read_cond("n not").is_err());
+    }
+
+    #[test]
+    fn a_let_names_its_variable_from_then_on() {
+        let mut known = Names::default();
+        let mut cursor = Cursor::new(1, "let unread = number(#badge) // the badge");
+        cursor.expect("let").unwrap();
+        let eval = let_line(&mut cursor, &mut known).unwrap();
+        assert_eq!(eval.code, "let unread = number(#badge)");
+        assert!(known.has("unread"));
+        let error = let_line(&mut Cursor::new(1, "count = 3"), &mut known).unwrap_err();
+        assert!(error.message.contains("the language's own"), "{}", error.message);
+        let error = let_line(&mut Cursor::new(1, "x = x + 1"), &mut known).unwrap_err();
+        assert!(error.message.contains("`x` isn't a variable"), "{}", error.message);
+        assert!(known.has("x"), "a let with a problem still names its variable");
+    }
+
+    #[test]
+    fn values_start_with_a_variable_or_a_literal() {
+        let known = names(&["unread"]);
+        let starts = |text: &str| starts_value(&mut Cursor::new(1, text), &known);
+        assert!(starts("unread == 3"));
+        assert!(!starts("[1, 2] contains 1"), "a selector can start with a filter");
+        assert!(starts("node(#send).enabled"));
+        assert!(!starts("\"Send\""));
+        assert!(!starts("#send is enabled"));
+        assert!(!starts("button \"Send\""));
+        assert!(!starts("text(#a) == \"x\""));
+        assert!(!starts("node \"x\""));
+    }
+}

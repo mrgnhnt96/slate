@@ -1,0 +1,1116 @@
+//! Works out a test's value lines (see [`slate::test_lang::values`]) as the
+//! test plays: its variables, what they read from the app's tree, the data
+//! a command gives and the random picks a run's seed makes.
+
+use std::collections::HashMap;
+use std::io::Read as _;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use slate::check;
+use slate::test_lang::values::{Compare, Cond, Expr, Format, Op, Read, Stage, Statement, Test};
+use slate::tree::{Node, Target, Tree};
+
+use crate::report::{Kind, Problem};
+
+/// How long a `shell` command may run.
+pub const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How much a `shell` command may print.
+pub const SHELL_OUTPUT: usize = 1 << 20;
+/// How much of a failed command's stderr a problem shows.
+const SHELL_ERRORS: usize = 2000;
+/// How often `wait for` on a value looks again.
+const POLL: Duration = Duration::from_millis(250);
+/// How much of a value a report shows.
+const SHOWN: usize = 200;
+
+/// A value as a test holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Text(String),
+    Number(f64),
+    Bool(bool),
+    List(Vec<Value>),
+    /// Its fields in the order they were written.
+    Record(Vec<(String, Value)>),
+    /// A node as the tree had it, without its children.
+    Node(Box<Node>),
+}
+
+impl Value {
+    fn kind(&self) -> &'static str {
+        match self {
+            Value::Text(_) => "text",
+            Value::Number(_) => "a number",
+            Value::Bool(_) => "true or false",
+            Value::List(_) => "a list",
+            Value::Record(_) => "a record",
+            Value::Node(_) => "a node",
+        }
+    }
+
+    /// How a report shows it: text in quotes, a list in brackets.
+    pub fn show(&self) -> String {
+        let shown = self.shown();
+        if shown.chars().count() <= SHOWN {
+            return shown;
+        }
+        format!("{}…", shown.chars().take(SHOWN).collect::<String>())
+    }
+
+    fn shown(&self) -> String {
+        match self {
+            Value::Text(text) => format!("{text:?}"),
+            Value::Number(number) => number_text(*number),
+            Value::Bool(value) => value.to_string(),
+            Value::List(items) => format!("[{}]", items.iter().map(Value::shown).collect::<Vec<_>>().join(", ")),
+            Value::Record(fields) => format!(
+                "{{{}}}",
+                fields.iter().map(|(name, value)| format!("{name}: {}", value.shown())).collect::<Vec<_>>().join(", ")
+            ),
+            Value::Node(node) => node.describe(),
+        }
+    }
+
+    /// As text, the way `type` types it and `+` joins it.
+    pub fn text(&self) -> Result<String, Problem> {
+        match self {
+            Value::Text(text) => Ok(text.clone()),
+            Value::Number(number) => Ok(number_text(*number)),
+            Value::Bool(value) => Ok(value.to_string()),
+            Value::Node(node) => Ok(check::text(node).to_owned()),
+            other => Err(wrong(format!("{} isn't text: {}", other.kind(), other.show()))),
+        }
+    }
+
+    /// As a number: a number, or text (a node's too) that reads as one.
+    fn number(&self) -> Option<f64> {
+        match self {
+            Value::Number(number) => Some(*number),
+            Value::Text(text) => check::number(text),
+            Value::Node(node) => check::number(check::text(node)),
+            _ => None,
+        }
+    }
+
+    fn list(&self, stage: &str) -> Result<&[Value], Problem> {
+        match self {
+            Value::List(items) => Ok(items),
+            other => Err(wrong(format!("{stage} takes a list, not {}: {}", other.kind(), other.show()))),
+        }
+    }
+}
+
+/// A number as text: `3`, not `3.0`.
+fn number_text(number: f64) -> String {
+    if number.fract() == 0. && number.abs() < 1e15 { format!("{}", number as i64) } else { number.to_string() }
+}
+
+/// A problem with the test itself: a value of the wrong kind.
+fn wrong(message: impl Into<String>) -> Problem {
+    Problem::error(message)
+}
+
+/// The seeded random numbers of a test: splitmix64, so a seed picks the
+/// same values on every machine.
+#[derive(Clone, Debug)]
+pub struct Random(u64);
+
+impl Random {
+    /// A test's own numbers: the run's seed with its name, so a test picks
+    /// the same values whatever runs with it.
+    pub fn for_test(seed: u64, test: &str) -> Self {
+        // FNV-1a: stable from build to build, unlike std's hasher.
+        let name = test
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+        Self(seed ^ name)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// 0 up to `count`, not `count`.
+    fn below(&mut self, count: u64) -> u64 {
+        // The few values past the last whole multiple would favour the
+        // low numbers.
+        let zone = u64::MAX - u64::MAX % count;
+        loop {
+            let value = self.next();
+            if value < zone {
+                return value % count;
+            }
+        }
+    }
+}
+
+/// A run's seed when `--seed` doesn't give one.
+pub fn new_seed() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let mut random = Random(now.as_nanos() as u64 ^ u64::from(std::process::id()).rotate_left(32));
+    // Short enough to type back.
+    random.next() % 1_000_000_000
+}
+
+/// A test's variables and random numbers, from line to line.
+pub struct Scope {
+    vars: HashMap<String, Value>,
+    random: Random,
+    /// The test file's folder, where `shell` commands run.
+    folder: PathBuf,
+}
+
+/// What a value line did, for the report.
+pub enum Done {
+    /// It holds, or the value was named: what the report adds.
+    Shown(Option<String>),
+    /// `type` or `set`: the step to play, and the value it got.
+    Play(Box<slate::steps::Step>, String),
+}
+
+impl Scope {
+    pub fn new(seed: u64, test: &str, test_file: &Path) -> Self {
+        let folder = test_file.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Self { vars: HashMap::new(), random: Random::for_test(seed, test), folder: folder.to_owned() }
+    }
+
+    /// Works out a value line. `tree` reads the app's tree now.
+    pub fn run(
+        &mut self,
+        statement: &Statement,
+        code: &str,
+        tree: &mut dyn FnMut() -> Result<Tree, Problem>,
+    ) -> Result<Done, Problem> {
+        use slate::steps::{NodeValue, SetValue, Step};
+        match statement {
+            Statement::Let { name, value } => {
+                let value = Env::new(self, tree).value(value)?;
+                let shown = value.show();
+                self.vars.insert(name.clone(), value);
+                Ok(Done::Shown(Some(shown)))
+            }
+            Statement::Expect { cond, within: None } => {
+                Env::new(self, tree).holds(cond, code)?;
+                Ok(Done::Shown(None))
+            }
+            Statement::Expect { cond, within: Some(timeout) } => {
+                let deadline = Instant::now() + Duration::from_millis(*timeout);
+                loop {
+                    match Env::new(self, tree).holds(cond, code) {
+                        Ok(()) => return Ok(Done::Shown(None)),
+                        Err(problem) if problem.kind == Kind::Error || !cond.reads_tree() => return Err(problem),
+                        Err(problem) if Instant::now() >= deadline => {
+                            let waited = Duration::from_millis(*timeout).as_secs_f64();
+                            return Err(Problem {
+                                message: format!("{} (after {waited}s)", problem.message),
+                                ..problem
+                            });
+                        }
+                        Err(_) => std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now()))),
+                    }
+                }
+            }
+            Statement::Type(value) => {
+                let value = Env::new(self, tree).value(value)?;
+                let text = value.text()?;
+                Ok(Done::Play(Box::new(Step::Type(text)), value.show()))
+            }
+            Statement::Set { node, value } => {
+                let value = Env::new(self, tree).value(value)?;
+                let set = match &value {
+                    Value::Number(number) => NodeValue::Number(*number),
+                    other => NodeValue::Text(other.text()?),
+                };
+                Ok(Done::Play(Box::new(Step::SetValue(SetValue { node: node.clone(), value: set })), value.show()))
+            }
+        }
+    }
+}
+
+/// One line's work: the scope, and the tree read once for the line.
+struct Env<'s, 't> {
+    scope: &'s mut Scope,
+    fetch: &'t mut dyn FnMut() -> Result<Tree, Problem>,
+    tree: Option<Tree>,
+    /// The item a stage or a find's field works on.
+    item: Option<Value>,
+}
+
+impl<'s, 't> Env<'s, 't> {
+    fn new(scope: &'s mut Scope, fetch: &'t mut dyn FnMut() -> Result<Tree, Problem>) -> Self {
+        Self { scope, fetch, tree: None, item: None }
+    }
+
+    fn tree(&mut self) -> Result<&Tree, Problem> {
+        if self.tree.is_none() {
+            self.tree = Some((self.fetch)()?);
+        }
+        Ok(self.tree.as_ref().expect("just read"))
+    }
+
+    /// Works `value` out with `item` as `it`.
+    fn with_item(&mut self, item: Value, value: &Expr) -> Result<Value, Problem> {
+        let outer = self.item.replace(item);
+        let result = self.value(value);
+        self.item = outer;
+        result
+    }
+
+    fn value(&mut self, value: &Expr) -> Result<Value, Problem> {
+        Ok(match value {
+            Expr::Text(text) => Value::Text(text.clone()),
+            Expr::Number(number) => Value::Number(*number),
+            Expr::Bool(value) => Value::Bool(*value),
+            Expr::List(items) => Value::List(items.iter().map(|item| self.value(item)).collect::<Result<_, _>>()?),
+            Expr::Record(fields) => Value::Record(
+                fields
+                    .iter()
+                    .map(|(name, value)| Ok((name.clone(), self.value(value)?)))
+                    .collect::<Result<_, Problem>>()?,
+            ),
+            Expr::Var(name) => self
+                .scope
+                .vars
+                .get(name)
+                .cloned()
+                .ok_or_else(|| wrong(format!("{name} has no value yet: its let didn't play")))?,
+            Expr::Item => self.item.clone().ok_or_else(|| wrong("it is only in a pipeline's stage"))?,
+            Expr::Field(value, name) => {
+                let value = self.value(value)?;
+                field(&value, name)?
+            }
+            Expr::Read(read, target) => self.read(*read, target)?,
+            Expr::Find { node, fields } => {
+                let nodes = self.nodes(node)?;
+                let Some(fields) = fields else {
+                    return Ok(Value::List(nodes.into_iter().map(|node| Value::Node(Box::new(bare(node)))).collect()));
+                };
+                // Each match keeps its children while its fields are read
+                // from inside it; what the record keeps is bare.
+                let mut found = Vec::new();
+                for node in nodes {
+                    let record = Expr::Record(fields.clone());
+                    found.push(keep_bare(self.with_item(Value::Node(Box::new(node)), &record)?));
+                }
+                Value::List(found)
+            }
+            Expr::Shell { format, command } => {
+                let output = shell(command, &self.scope.folder)?;
+                parse_output(*format, &output).map_err(|problem| wrong(format!("shell {command:?}: {problem}")))?
+            }
+            Expr::Random(list) => {
+                let list = self.value(list)?;
+                let items = list.list("random")?;
+                if items.is_empty() {
+                    return Err(wrong("random has no items to pick from"));
+                }
+                items[self.scope.random.below(items.len() as u64) as usize].clone()
+            }
+            Expr::RandomBetween(low, high) => {
+                let whole = |value: Value| {
+                    value
+                        .number()
+                        .filter(|number| number.fract() == 0. && number.abs() < 1e15)
+                        .ok_or_else(|| wrong(format!("random between takes whole numbers, not {}", value.show())))
+                };
+                let (low, high) = (whole(self.value(low)?)?, whole(self.value(high)?)?);
+                if low > high {
+                    return Err(wrong(format!("random between {} and {}: the first is the lower", low, high)));
+                }
+                let span = (high - low) as u64 + 1;
+                Value::Number(low + self.scope.random.below(span) as f64)
+            }
+            Expr::Math(left, op, right) => {
+                let (left, right) = (self.value(left)?, self.value(right)?);
+                math(&left, *op, &right)?
+            }
+            Expr::Negate(value) => {
+                let value = self.value(value)?;
+                Value::Number(-value.number().ok_or_else(|| wrong(format!("- takes a number, not {}", value.show())))?)
+            }
+            Expr::Pipe(value, stages) => {
+                let mut value = self.value(value)?;
+                for stage in stages {
+                    value = self.stage(value, stage)?;
+                }
+                value
+            }
+        })
+    }
+
+    /// The nodes a selector matches: in a find's fields, inside the node
+    /// found; else in the whole tree.
+    fn nodes(&mut self, target: &Target) -> Result<Vec<Node>, Problem> {
+        if let Some(Value::Node(node)) = &self.item {
+            let inside = Tree { nodes: node.children.clone() };
+            return Ok(inside.matching(target).into_iter().cloned().collect());
+        }
+        Ok(self.tree()?.matching(target).into_iter().cloned().collect())
+    }
+
+    /// The one node a selector picks.
+    fn one(&mut self, target: &Target) -> Result<Node, Problem> {
+        let mut nodes = self.nodes(target)?;
+        match nodes.len() {
+            1 => Ok(nodes.remove(0)),
+            0 => {
+                let inside = if matches!(self.item, Some(Value::Node(_))) { " inside the node found" } else { "" };
+                let nearest = match &self.item {
+                    Some(Value::Node(_)) => Vec::new(),
+                    _ => check::nearest(target, self.tree()?),
+                };
+                let nearest =
+                    if nearest.is_empty() { String::new() } else { format!("; nearest: {}", nearest.join(", ")) };
+                Err(Problem::failure(format!("no node is {}{inside}{nearest}", target.describe())))
+            }
+            many => Err(Problem::failure(format!(
+                "{many} nodes are {}: {}; add a role, label or id, or pick one with first or nth 2",
+                target.describe(),
+                nodes.iter().take(5).map(Node::describe).collect::<Vec<_>>().join(", ")
+            ))),
+        }
+    }
+
+    fn read(&mut self, read: Read, target: &Target) -> Result<Value, Problem> {
+        Ok(match read {
+            Read::Count => Value::Number(self.nodes(target)?.len() as f64),
+            Read::Text => Value::Text(check::text(&self.one(target)?).to_owned()),
+            Read::Number => {
+                let node = self.one(target)?;
+                let text = check::text(&node);
+                Value::Number(
+                    check::number(text).ok_or_else(|| {
+                        Problem::failure(format!("{} reads {text:?}, not a number", target.describe()))
+                    })?,
+                )
+            }
+            Read::Node => Value::Node(Box::new(bare(self.one(target)?))),
+        })
+    }
+
+    fn stage(&mut self, value: Value, stage: &Stage) -> Result<Value, Problem> {
+        Ok(match stage {
+            Stage::Filter(cond) => {
+                let mut kept = Vec::new();
+                for item in value.list("filter")? {
+                    let outer = self.item.replace(item.clone());
+                    let holds = self.test(cond);
+                    self.item = outer;
+                    if holds? {
+                        kept.push(item.clone());
+                    }
+                }
+                Value::List(kept)
+            }
+            Stage::Sort { by, descending } => {
+                let mut keyed = Vec::new();
+                for item in value.list("sort")? {
+                    let key = match by {
+                        Some(by) => self.with_item(item.clone(), by)?,
+                        None => item.clone(),
+                    };
+                    keyed.push((key, item.clone()));
+                }
+                let mut problem = None;
+                keyed.sort_by(|(a, _), (b, _)| {
+                    order(a, b).unwrap_or_else(|error| {
+                        problem.get_or_insert(error);
+                        std::cmp::Ordering::Equal
+                    })
+                });
+                if let Some(problem) = problem {
+                    return Err(wrong(format!("sort: {problem}")));
+                }
+                if *descending {
+                    keyed.reverse();
+                }
+                Value::List(keyed.into_iter().map(|(_, item)| item).collect())
+            }
+            Stage::Map(map) => Value::List(
+                value.list("map")?.iter().map(|item| self.with_item(item.clone(), map)).collect::<Result<_, _>>()?,
+            ),
+            Stage::Capture(pattern) => each_text(&value, &mut |text| {
+                let found = pattern
+                    .0
+                    .captures(text)
+                    .ok_or_else(|| Problem::failure(format!("{text:?} doesn't match /{}/", pattern.0.as_str())))?;
+                let wanted = found.get(1).or_else(|| found.get(0)).expect("a match has its whole");
+                Ok(Value::Text(wanted.as_str().to_owned()))
+            })?,
+            Stage::AsNumber => each(&value, &mut |item| {
+                item.number()
+                    .map(Value::Number)
+                    .ok_or_else(|| Problem::failure(format!("{} isn't a number", item.show())))
+            })?,
+            Stage::AsText => each(&value, &mut |item| item.text().map(Value::Text))?,
+            Stage::Trim => each_text(&value, &mut |text| Ok(Value::Text(text.trim().to_owned())))?,
+            Stage::Upper => each_text(&value, &mut |text| Ok(Value::Text(text.to_uppercase())))?,
+            Stage::Lower => each_text(&value, &mut |text| Ok(Value::Text(text.to_lowercase())))?,
+            Stage::Replace(pattern, with) => {
+                // As written: a `$` in it isn't a group.
+                let with = self.value(with)?.text()?.replace('$', "$$");
+                each_text(&value, &mut |text| Ok(Value::Text(pattern.0.replace_all(text, with.as_str()).into_owned())))?
+            }
+            Stage::Lines => Value::List(
+                value
+                    .text()?
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(|line| Value::Text(line.into()))
+                    .collect(),
+            ),
+            Stage::First | Stage::Last => {
+                let items = value.list(if *stage == Stage::First { "first" } else { "last" })?;
+                let item = if *stage == Stage::First { items.first() } else { items.last() };
+                item.cloned().ok_or_else(|| Problem::failure("the list is empty"))?
+            }
+            Stage::Count => Value::Number(value.list("count")?.len() as f64),
+        })
+    }
+
+    /// Whether `cond` holds, as a filter asks.
+    fn test(&mut self, cond: &Cond) -> Result<bool, Problem> {
+        let left = self.value(&cond.left)?;
+        Ok(self.verdict(&left, cond)?.is_none())
+    }
+
+    /// Checks `cond`: a failure saying what was there when it doesn't hold.
+    fn holds(&mut self, cond: &Cond, code: &str) -> Result<(), Problem> {
+        let left = self.value(&cond.left)?;
+        match self.verdict(&left, cond)? {
+            None => Ok(()),
+            Some((reason, expected)) => {
+                let what = code.trim_start_matches("expect ").trim_start_matches("wait for ");
+                Err(Problem {
+                    kind: Kind::Failure,
+                    message: format!("{what}: {reason}"),
+                    expected,
+                    actual: Some(left.show()),
+                })
+            }
+        }
+    }
+
+    /// None when `cond` holds for `left`; else why not, and what was wanted.
+    fn verdict(&mut self, left: &Value, cond: &Cond) -> Result<Option<(String, Option<String>)>, Problem> {
+        let shown = left.show();
+        let (holds, reason, expected) = match &cond.test {
+            None => match left {
+                Value::Bool(value) => (*value, format!("{shown} is false"), Some("true".into())),
+                other => return Err(wrong(format!("a condition is true or false, not {}: {shown}", other.kind()))),
+            },
+            Some(Test::Compare(compare, right)) => {
+                let right = self.value(right)?;
+                let holds = match compare {
+                    Compare::Equal => equal(left, &right),
+                    Compare::NotEqual => !equal(left, &right),
+                    _ => {
+                        let order = order(left, &right).map_err(wrong)?;
+                        match compare {
+                            Compare::AtLeast => order.is_ge(),
+                            Compare::AtMost => order.is_le(),
+                            Compare::Greater => order.is_gt(),
+                            _ => order.is_lt(),
+                        }
+                    }
+                };
+                let words = match compare {
+                    Compare::Equal => "isn't",
+                    Compare::NotEqual => "is",
+                    Compare::AtLeast => "is less than",
+                    Compare::AtMost => "is more than",
+                    Compare::Greater => "isn't more than",
+                    Compare::Less => "isn't less than",
+                };
+                (
+                    holds,
+                    format!("{shown} {words} {}", right.show()),
+                    Some(format!("{} {}", compare.mark(), right.show())),
+                )
+            }
+            Some(Test::Between(low, high)) => {
+                let (low, high) = (self.value(low)?, self.value(high)?);
+                let holds = order(left, &low).map_err(wrong)?.is_ge() && order(left, &high).map_err(wrong)?.is_le();
+                let wanted = format!("between {} and {}", low.show(), high.show());
+                (holds, format!("{shown} isn't {wanted}"), Some(wanted))
+            }
+            Some(Test::Contains(item)) => {
+                let item = self.value(item)?;
+                let holds = match left {
+                    Value::List(items) => items.iter().any(|each| equal(each, &item)),
+                    Value::Record(fields) => fields.iter().any(|(name, _)| Value::Text(name.clone()) == item),
+                    other => other.text()?.contains(&item.text()?),
+                };
+                (holds, format!("{shown} doesn't contain {}", item.show()), Some(format!("contains {}", item.show())))
+            }
+            Some(Test::StartsWith(start)) => {
+                let start = self.value(start)?;
+                let holds = left.text()?.starts_with(&start.text()?);
+                (
+                    holds,
+                    format!("{shown} doesn't start with {}", start.show()),
+                    Some(format!("starts with {}", start.show())),
+                )
+            }
+            Some(Test::Matches(pattern)) => {
+                let holds = pattern.0.is_match(&left.text()?);
+                let wanted = format!("matches /{}/", pattern.0.as_str());
+                (holds, format!("{shown} doesn't match /{}/", pattern.0.as_str()), Some(wanted))
+            }
+            Some(Test::Empty) => {
+                let empty = match left {
+                    Value::List(items) => items.is_empty(),
+                    Value::Record(fields) => fields.is_empty(),
+                    other => other.text()?.is_empty(),
+                };
+                (empty, format!("{shown} isn't empty"), Some("empty".into()))
+            }
+        };
+        if holds != cond.not {
+            return Ok(None);
+        }
+        Ok(Some(if cond.not {
+            (format!("{shown} does what `not` rules out"), expected.map(|wanted| format!("not {wanted}")))
+        } else {
+            (reason, expected)
+        }))
+    }
+}
+
+/// A node without its children, as a value keeps it.
+fn bare(mut node: Node) -> Node {
+    node.children.clear();
+    node
+}
+
+/// `value` with each node in it bare.
+fn keep_bare(value: Value) -> Value {
+    match value {
+        Value::Node(node) => Value::Node(Box::new(bare(*node))),
+        Value::List(items) => Value::List(items.into_iter().map(keep_bare).collect()),
+        Value::Record(fields) => {
+            Value::Record(fields.into_iter().map(|(name, value)| (name, keep_bare(value))).collect())
+        }
+        other => other,
+    }
+}
+
+/// A record's field, a node's property, or the field of each of a list's
+/// items.
+fn field(value: &Value, name: &str) -> Result<Value, Problem> {
+    match value {
+        Value::Record(fields) => {
+            fields.iter().find(|(field, _)| field == name).map(|(_, value)| value.clone()).ok_or_else(|| {
+                let names: Vec<&str> = fields.iter().map(|(field, _)| field.as_str()).collect();
+                wrong(format!("the record has no {name}: it has {}", names.join(", ")))
+            })
+        }
+        Value::Node(node) => node_field(node, name),
+        Value::List(items) => Ok(Value::List(items.iter().map(|item| field(item, name)).collect::<Result<_, _>>()?)),
+        other => Err(wrong(format!("{} has no fields: .{name} on {}", other.kind(), other.show()))),
+    }
+}
+
+const NODE_FIELDS: &str = "role, id, label, value, text, hint, checked, selected, expanded, enabled, focused, hidden";
+
+fn node_field(node: &Node, name: &str) -> Result<Value, Problem> {
+    let text = |value: &Option<String>| Value::Text(value.clone().unwrap_or_default());
+    Ok(match name {
+        "role" => Value::Text(node.role.clone()),
+        "id" => text(&node.id),
+        "label" => text(&node.label),
+        "value" => text(&node.value),
+        "text" => Value::Text(check::text(node).to_owned()),
+        "hint" => text(&node.hint),
+        "checked" => Value::Bool(node.checked == Some(true)),
+        "selected" => Value::Bool(node.selected == Some(true)),
+        "expanded" => Value::Bool(node.expanded == Some(true)),
+        "enabled" => Value::Bool(node.enabled),
+        "focused" => Value::Bool(node.focused),
+        "hidden" => Value::Bool(node.hidden),
+        _ => return Err(wrong(format!("a node has no {name}: it has {NODE_FIELDS}"))),
+    })
+}
+
+/// Text stages go over each of a list's items.
+fn each(value: &Value, apply: &mut dyn FnMut(&Value) -> Result<Value, Problem>) -> Result<Value, Problem> {
+    match value {
+        Value::List(items) => Ok(Value::List(items.iter().map(apply).collect::<Result<_, _>>()?)),
+        other => apply(other),
+    }
+}
+
+fn each_text(value: &Value, apply: &mut dyn FnMut(&str) -> Result<Value, Problem>) -> Result<Value, Problem> {
+    each(value, &mut |item| apply(&item.text()?))
+}
+
+/// Whether two values are the same: numbers by value (text that reads as a
+/// number too), a node by its text.
+fn equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::List(a), Value::List(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equal(a, b)),
+        (Value::Record(a), Value::Record(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(name, value)| b.iter().any(|(other, b)| other == name && equal(value, b)))
+        }
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Node(a), Value::Node(b)) => a == b,
+        (Value::Number(_), _) | (_, Value::Number(_)) => match (a.number(), b.number()) {
+            (Some(a), Some(b)) => (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.),
+            _ => false,
+        },
+        (Value::Text(_) | Value::Node(_), Value::Text(_) | Value::Node(_)) => {
+            a.text().ok().zip(b.text().ok()).is_some_and(|(a, b)| a == b)
+        }
+        _ => false,
+    }
+}
+
+/// How two values sort: numbers by value, text by its characters.
+fn order(a: &Value, b: &Value) -> Result<std::cmp::Ordering, String> {
+    if (matches!(a, Value::Number(_)) || matches!(b, Value::Number(_)))
+        && let (Some(a), Some(b)) = (a.number(), b.number())
+    {
+        return Ok(a.total_cmp(&b));
+    }
+    match (a, b) {
+        (Value::Text(_) | Value::Node(_), Value::Text(_) | Value::Node(_)) => {
+            Ok(a.text().map_err(|problem| problem.message)?.cmp(&b.text().map_err(|problem| problem.message)?))
+        }
+        _ => Err(format!("{} and {} don't compare", a.show(), b.show())),
+    }
+}
+
+fn math(left: &Value, op: Op, right: &Value) -> Result<Value, Problem> {
+    let numbers = left.number().zip(right.number());
+    match (op, left, right) {
+        (Op::Add, Value::List(a), Value::List(b)) => return Ok(Value::List(a.iter().chain(b).cloned().collect())),
+        // Text joins, unless both sides read as numbers.
+        (Op::Add, Value::Text(_), _) | (Op::Add, _, Value::Text(_))
+            if !(matches!(left, Value::Number(_)) || matches!(right, Value::Number(_))) || numbers.is_none() =>
+        {
+            return Ok(Value::Text(left.text()? + &right.text()?));
+        }
+        _ => {}
+    }
+    let Some((a, b)) = numbers else {
+        return Err(wrong(format!("{} {} {}: {} takes numbers", left.show(), op.mark(), right.show(), op.mark())));
+    };
+    Ok(Value::Number(match op {
+        Op::Add => a + b,
+        Op::Subtract => a - b,
+        Op::Multiply => a * b,
+        Op::Divide if b == 0. => return Err(wrong(format!("{} / 0 divides by zero", number_text(a)))),
+        Op::Divide => a / b,
+    }))
+}
+
+/// A command's output, as `format` reads it.
+fn parse_output(format: Format, output: &str) -> Result<Value, String> {
+    match format {
+        Format::Text => Ok(Value::Text(output.trim_end_matches(['\n', '\r']).to_owned())),
+        Format::Json => {
+            let json: serde_json::Value =
+                serde_json::from_str(output).map_err(|error| format!("its output isn't JSON: {error}"))?;
+            Ok(from_json(json))
+        }
+        Format::Csv => csv(output),
+    }
+}
+
+fn from_json(json: serde_json::Value) -> Value {
+    use serde_json::Value as Json;
+    match json {
+        Json::Null => Value::Text(String::new()),
+        Json::Bool(value) => Value::Bool(value),
+        Json::Number(number) => Value::Number(number.as_f64().unwrap_or(f64::NAN)),
+        Json::String(text) => Value::Text(text),
+        Json::Array(items) => Value::List(items.into_iter().map(from_json).collect()),
+        Json::Object(fields) => {
+            Value::Record(fields.into_iter().map(|(name, value)| (name, from_json(value))).collect())
+        }
+    }
+}
+
+/// CSV with a header row: a record for each row after it, its cells as
+/// text. Cells may be quoted, with `""` for a quote.
+fn csv(text: &str) -> Result<Value, String> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut cell = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                cell.push('"');
+            }
+            '"' if quoted => quoted = false,
+            '"' if cell.is_empty() => quoted = true,
+            ',' if !quoted => row.push(std::mem::take(&mut cell)),
+            '\r' if !quoted => {}
+            '\n' if !quoted => {
+                row.push(std::mem::take(&mut cell));
+                rows.push(std::mem::take(&mut row));
+            }
+            c => cell.push(c),
+        }
+    }
+    if quoted {
+        return Err("its output has a quoted cell with no closing \"".into());
+    }
+    if !cell.is_empty() || !row.is_empty() {
+        row.push(cell);
+        rows.push(row);
+    }
+    rows.retain(|row| !(row.len() == 1 && row[0].trim().is_empty()));
+    let mut rows = rows.into_iter();
+    let header = rows.next().ok_or("its output has no header row")?;
+    let mut records = Vec::new();
+    for (index, row) in rows.enumerate() {
+        if row.len() != header.len() {
+            return Err(format!("row {} has {} cells; the header has {}", index + 2, row.len(), header.len()));
+        }
+        records.push(Value::Record(
+            header.iter().map(|name| name.trim().to_owned()).zip(row.into_iter().map(Value::Text)).collect(),
+        ));
+    }
+    Ok(Value::List(records))
+}
+
+/// Runs `command` with `sh -c` in `folder`, in a process group of its own:
+/// at most [`SHELL_TIMEOUT`], at most [`SHELL_OUTPUT`] printed, and the
+/// whole group killed when it's done. Gives what it printed.
+pub fn shell(command: &str, folder: &Path) -> Result<String, Problem> {
+    run_shell(command, folder, SHELL_TIMEOUT, SHELL_OUTPUT)
+}
+
+fn run_shell(command: &str, folder: &Path, timeout: Duration, cap: usize) -> Result<String, Problem> {
+    let named = || format!("shell {command:?}");
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| wrong(format!("{}: couldn't start sh: {error}", named())))?;
+    let group = child.id();
+    let over = Arc::new(AtomicBool::new(false));
+    let take = |pipe: Option<Box<dyn std::io::Read + Send>>, cap: usize, over: Option<Arc<AtomicBool>>| {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            if let Some(pipe) = pipe {
+                let _ = pipe.take(cap as u64 + 1).read_to_end(&mut kept);
+            }
+            if kept.len() > cap {
+                kept.truncate(cap);
+                if let Some(over) = over {
+                    over.store(true, Ordering::SeqCst);
+                }
+            }
+            kept
+        })
+    };
+    let stdout = take(child.stdout.take().map(|pipe| Box::new(pipe) as _), cap, Some(over.clone()));
+    let stderr = take(child.stderr.take().map(|pipe| Box::new(pipe) as _), SHELL_ERRORS, None);
+    let kill = || {
+        let _ = Command::new("kill").args(["-KILL", &format!("-{group}")]).stderr(Stdio::null()).status();
+    };
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if over.load(Ordering::SeqCst) {
+            kill();
+            let _ = child.wait();
+            return Err(wrong(format!("{}: printed more than {} KiB", named(), cap / 1024)));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                kill();
+                let _ = child.wait();
+                return Err(wrong(format!(
+                    "{}: still running after {}s, so it was stopped",
+                    named(),
+                    timeout.as_secs()
+                )));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => return Err(wrong(format!("{}: {error}", named()))),
+        }
+    };
+    // What it started and left running goes with it; the pipes close then.
+    kill();
+    let output = stdout.join().unwrap_or_default();
+    let errors = stderr.join().unwrap_or_default();
+    if over.load(Ordering::SeqCst) {
+        return Err(wrong(format!("{}: printed more than {} KiB", named(), cap / 1024)));
+    }
+    if !status.success() {
+        let errors = String::from_utf8_lossy(&errors);
+        let said = if errors.trim().is_empty() { String::new() } else { format!(": {}", errors.trim()) };
+        return Err(wrong(format!("{}: {status}{said}", named())));
+    }
+    String::from_utf8(output).map_err(|_| wrong(format!("{}: its output isn't UTF-8", named())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slate::test_lang;
+
+    /// A tree of a window with an inbox of rows.
+    fn inbox() -> Tree {
+        let node = |role: &str, id: Option<&str>, label: &str, children: Vec<Node>| Node {
+            role: role.into(),
+            id: id.map(Into::into),
+            label: Some(label.into()),
+            enabled: true,
+            children,
+            ..Node::default()
+        };
+        let row = |subject: &str, unread: usize| {
+            let dots = (0..unread).map(|_| node("Image", Some("dot"), "unread", Vec::new())).collect();
+            node(
+                "Row",
+                None,
+                subject,
+                vec![node("Label", Some("subject"), subject, Vec::new()), node("Group", Some("dots"), "", dots)],
+            )
+        };
+        let list = node("List", Some("inbox"), "Inbox", vec![row("Lunch", 2), row("Bills", 0), row("Art", 1)]);
+        let badge = Node { value: Some("3".into()), ..node("Label", Some("unread-badge"), "Unread", Vec::new()) };
+        Tree { nodes: vec![node("Window", None, "Mail", vec![list, badge])] }
+    }
+
+    /// Plays a test's lines against `tree`, giving what each said.
+    fn play(lines: &str, tree: &Tree) -> Result<Vec<Option<String>>, Problem> {
+        play_seeded(lines, tree, 7)
+    }
+
+    fn play_seeded(lines: &str, tree: &Tree, seed: u64) -> Result<Vec<Option<String>>, Problem> {
+        let file = test_lang::parse(&format!("test \"t\" {{\n{lines}\n}}\n"))
+            .unwrap_or_else(|errors| panic!("{}", errors[0].pointed()));
+        let mut scope = Scope::new(seed, "t", Path::new("src/main.rs"));
+        let mut fetch = || Ok(tree.clone());
+        let mut said = Vec::new();
+        for line in &file.tests[0].lines {
+            if let test_lang::Action::Value(eval) = &line.action {
+                said.push(match scope.run(&eval.statement, &eval.code, &mut fetch)? {
+                    Done::Shown(shown) => shown,
+                    Done::Play(step, shown) => Some(format!("{} {shown}", step.describe())),
+                });
+            }
+        }
+        Ok(said)
+    }
+
+    fn values(lines: &str) -> Vec<String> {
+        play(lines, &inbox()).unwrap_or_else(|problem| panic!("{}", problem.message)).into_iter().flatten().collect()
+    }
+
+    fn problem(lines: &str) -> Problem {
+        play(lines, &inbox()).expect_err("it should fail")
+    }
+
+    #[test]
+    fn reads_the_tree_and_does_arithmetic() {
+        assert_eq!(
+            values(
+                "  let unread = number(#unread-badge)\n  let rows = count(row in #inbox)\n  let next = unread - 1\n  \
+                 let half = rows / 2\n  let name = text(#unread-badge) + \": \" + unread\n  let badge = \
+                 node(#unread-badge)\n  let id = badge.id\n  let on = badge.enabled"
+            ),
+            [
+                "3",
+                "3",
+                "2",
+                "1.5",
+                "\"3: 3\"",
+                "Label \"Unread\" (id \"unread-badge\") at 0,0",
+                "\"unread-badge\"",
+                "true"
+            ]
+        );
+        values(
+            "  let unread = number(#unread-badge)\n  expect number(#unread-badge) == unread\n  expect unread - 1 == 2",
+        );
+    }
+
+    #[test]
+    fn finds_records_with_fields_from_inside_each_match() {
+        let found = values(
+            "  let mail = find row in #inbox { subject: text(#subject), unread: count(#dot), label: .label }\n  let \
+             open = mail | filter .unread > 0 | sort by .subject | map .subject\n  let most = mail | sort by .unread \
+             desc | first\n  let subjects = mail.subject",
+        );
+        assert_eq!(
+            found[0],
+            r#"[{subject: "Lunch", unread: 2, label: "Lunch"}, {subject: "Bills", unread: 0, label: "Bills"}, {subject: "Art", unread: 1, label: "Art"}]"#
+        );
+        assert_eq!(found[1], r#"["Art", "Lunch"]"#);
+        assert_eq!(found[2], r#"{subject: "Lunch", unread: 2, label: "Lunch"}"#);
+        assert_eq!(found[3], r#"["Lunch", "Bills", "Art"]"#);
+        assert_eq!(values("  let rows = find row in #inbox | count")[0], "3");
+        // A field's node that isn't in the match is a failure that says so.
+        let missing = problem("  let mail = find row in #inbox { badge: text(#unread-badge) }");
+        assert_eq!(missing.kind, Kind::Failure);
+        assert!(missing.message.contains("inside the node found"), "{}", missing.message);
+    }
+
+    #[test]
+    fn pipeline_stages() {
+        assert_eq!(
+            values(
+                r#"  let said = "  Total: 42 items  "
+  let n = said | capture /(\d+)/ | as number
+  let all = said | trim | lower | replace /\d+/ with "many"
+  let up = ["a", "b"] | upper
+  let lines = "a\n\nb\n" | lines
+  let last = [3, 1, 2] | sort | last
+  let no = [1, 2] | replace "1" with "one""#
+            ),
+            [
+                r#""  Total: 42 items  ""#,
+                "42",
+                r#""total: many items""#,
+                r#"["A", "B"]"#,
+                r#"["a", "b"]"#,
+                "3",
+                r#"["one", "2"]"#
+            ]
+        );
+        assert!(problem(r#"  let n = "abc" | capture /\d+/"#).message.contains("doesn't match"));
+        assert!(problem(r#"  let n = "abc" | as number"#).message.contains("isn't a number"));
+        assert!(problem("  let n = [] | first").message.contains("empty"));
+        assert_eq!(problem("  let n = 3 | sort").kind, Kind::Error);
+    }
+
+    #[test]
+    fn expect_on_stored_values() {
+        values(
+            r#"  let names = ["Ann", "Bo"]
+  expect names contains "Bo"
+  expect names not contains "Cy"
+  expect names | count == 2
+  expect "4" == 4
+  expect 3 between 1 and 5
+  expect "" + "" is empty
+  expect [] is empty
+  expect "Lunch" starts with "Lu"
+  expect "Lunch" matches /^l/i
+  expect node(#inbox).enabled
+  expect {a: 1} == {a: 1}"#,
+        );
+        let missed = problem("  let unread = number(#unread-badge)\n  expect number(#unread-badge) == unread - 1");
+        assert_eq!(missed.kind, Kind::Failure);
+        assert_eq!(missed.message, "number(#unread-badge) == unread - 1: 3 isn't 2");
+        assert_eq!((missed.expected.as_deref(), missed.actual.as_deref()), (Some("== 2"), Some("3")));
+        assert!(problem("  expect [1] not contains 1").message.contains("not"));
+        assert_eq!(problem("  expect 3").kind, Kind::Error);
+        assert_eq!(problem(r#"  expect [1] > "a""#).kind, Kind::Error);
+    }
+
+    #[test]
+    fn waits_until_a_value_holds() {
+        let file =
+            test_lang::parse("test \"t\" {\n  wait for count(row in #inbox) + 0 == 4 within 600ms\n}\n").unwrap();
+        let test_lang::Action::Value(eval) = &file.tests[0].lines[0].action else { panic!("a value line") };
+        let mut scope = Scope::new(1, "t", Path::new("t.slate"));
+        let mut reads = 0;
+        let mut fetch = || {
+            reads += 1;
+            let mut tree = inbox();
+            if reads >= 3 {
+                let list = &mut tree.nodes[0].children[0];
+                list.children.push(list.children[0].clone());
+            }
+            Ok(tree)
+        };
+        assert!(scope.run(&eval.statement, &eval.code, &mut fetch).is_ok());
+        assert_eq!(reads, 3);
+        let mut fetch = || Ok(inbox());
+        let missed = scope.run(&eval.statement, &eval.code, &mut fetch).err().expect("it never holds");
+        assert!(missed.message.ends_with("(after 0.6s)"), "{}", missed.message);
+    }
+
+    #[test]
+    fn type_and_set_play_values() {
+        let said = values("  let n = number(#unread-badge)\n  type \"n=\" + n into #subject\n  set #inbox to n * 10");
+        assert_eq!(said[1..], [r#"type "n=3" "n=3""#.to_owned(), r#"set "inbox" to 30 30"#.to_owned()]);
+    }
+
+    #[test]
+    fn random_picks_replay_from_their_seed() {
+        let lines = "  let pick = random [1, 2, 3, 4, 5, 6, 7, 8]\n  let roll = random between 1 and 6";
+        let once = play_seeded(lines, &inbox(), 42).unwrap();
+        assert_eq!(once, play_seeded(lines, &inbox(), 42).unwrap());
+        let differs = (0..20).any(|seed| play_seeded(lines, &inbox(), seed).unwrap() != once);
+        assert!(differs, "other seeds pick other values");
+        for seed in 0..50 {
+            let roll: f64 = play_seeded(lines, &inbox(), seed).unwrap()[1].as_ref().unwrap().parse().unwrap();
+            assert!((1. ..=6.).contains(&roll) && roll.fract() == 0., "{roll}");
+        }
+        assert!(problem("  let x = random []").message.contains("no items"));
+        assert!(problem("  let x = random between 6 and 1").message.contains("lower"));
+        // A test's picks don't hang on the tests around it.
+        assert_ne!(Random::for_test(1, "a").next(), Random::for_test(1, "b").next());
+    }
+
+    #[test]
+    fn shell_data_as_json_csv_and_text() {
+        let said = values(
+            r#"  let users = shell json "printf '[{\"name\": \"Ann\", \"age\": 3}]'"
+  let rows = shell csv "printf 'name,note\nAnn,\"says \"\"hi\"\", ok\"\nBo,\n'"
+  let who = shell text "echo hello"
+  let age = users | map .age | first"#,
+        );
+        // A JSON object's fields come in name order.
+        assert_eq!(said[0], r#"[{age: 3, name: "Ann"}]"#);
+        assert_eq!(said[1], r#"[{name: "Ann", note: "says \"hi\", ok"}, {name: "Bo", note: ""}]"#);
+        assert_eq!(said[2], r#""hello""#);
+        assert_eq!(said[3], "3");
+        let failed = problem(r#"  let x = shell text "echo nope >&2; exit 3""#);
+        assert_eq!(failed.kind, Kind::Error);
+        assert!(failed.message.contains("nope"), "{}", failed.message);
+        assert!(problem(r#"  let x = shell json "echo {""#).message.contains("isn't JSON"));
+    }
+
+    #[test]
+    fn shell_stops_a_command_that_runs_too_long_or_prints_too_much() {
+        let started = Instant::now();
+        let slow = run_shell("sleep 5 & sleep 5; echo done", Path::new("."), Duration::from_millis(300), 1024)
+            .expect_err("it runs too long");
+        assert!(slow.message.contains("still running"), "{}", slow.message);
+        assert!(started.elapsed() < Duration::from_secs(3), "its group was killed: {:?}", started.elapsed());
+        let loud = run_shell("yes", Path::new("."), Duration::from_secs(10), 4096).expect_err("it prints too much");
+        assert!(loud.message.contains("more than 4 KiB"), "{}", loud.message);
+        // What it left running is killed with it.
+        let marker = std::env::temp_dir().join(format!("slate-shell-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let left = format!("(sleep 1; touch {}) & echo ok", marker.display());
+        assert_eq!(run_shell(&left, Path::new("."), Duration::from_secs(5), 1024).unwrap(), "ok\n");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!marker.exists(), "the command's background job was killed");
+    }
+
+    #[test]
+    fn values_show_in_short() {
+        assert_eq!(Value::Number(3.).show(), "3");
+        assert_eq!(Value::Number(-0.25).show(), "-0.25");
+        let long = Value::Text("x".repeat(500)).show();
+        assert!(long.ends_with('…') && long.chars().count() == SHOWN + 1);
+    }
+}
