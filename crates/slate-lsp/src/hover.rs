@@ -1,0 +1,161 @@
+//! What hovering shows: for a selector, how many nodes it finds in the
+//! running app; for a name, what it stands for.
+
+use std::time::Duration;
+
+use slate::select::Selector;
+use slate::tree::Tree;
+
+use crate::app::App;
+use crate::find;
+use crate::scan::{Kind, Outline, Symbol};
+use crate::text;
+
+/// How old a tree hovering may count in.
+const AGE: Duration = Duration::from_millis(1500);
+/// How many of the nodes found a hover lists.
+const LISTED: usize = 5;
+
+/// Markdown for hovering at `byte` of line `line` (from 0), and the bytes
+/// of that line it's about.
+pub fn hover(source: &str, line: usize, byte: usize, app: &mut App) -> Option<(String, (usize, usize))> {
+    let text = source.lines().nth(line)?;
+    let outline = Outline::read(source);
+    // A definition's own line is about what it defines.
+    let defined = outline.all().into_iter().find(|symbol| {
+        symbol.line == line
+            && matches!(symbol.kind, Kind::Screen | Kind::Field | Kind::Alias)
+            && byte >= symbol.name_range.0
+    });
+    if let Some(symbol) = defined {
+        let end = text::code_end(text);
+        return Some((about(symbol, app), (symbol.name_range.0, text[..end].trim_end().len())));
+    }
+    if byte < text::code_end(text)
+        && let Some((start, end)) = text::name_at(text, byte)
+        && let Some(symbol) = outline.named(&text[start..end])
+    {
+        return Some((about(symbol, app), (start, end)));
+    }
+    let vars = find::variables(source, &outline);
+    let found = find::selector_at(text, byte, &outline.selectors(), &vars)?;
+    let mut said = format!("```slate\n{}\n```\n\n", found.selector);
+    said.push_str(&count(&found.selector, app));
+    Some((said, (found.start, found.end)))
+}
+
+/// What a name stands for.
+fn about(symbol: &Symbol, app: &mut App) -> String {
+    let kind = match symbol.kind {
+        Kind::Function => "function",
+        Kind::Screen => "screen",
+        Kind::Field => "field",
+        Kind::Alias => "alias",
+        Kind::Test => "test",
+        Kind::App => "app",
+    };
+    let mut said = format!("**{kind}** `{}`", symbol.path);
+    if symbol.kind == Kind::Function {
+        said.push_str(&symbol.detail);
+        return said;
+    }
+    match &symbol.selector {
+        Some(selector) => {
+            said.push_str(&format!("\n\n```slate\n{selector}\n```\n\n"));
+            match Selector::parse(selector) {
+                Ok(selector) => said.push_str(&count(&selector, app)),
+                Err(error) => said.push_str(&format!("Doesn't read as a selector: {error}")),
+            }
+        }
+        None => said.push_str(&format!("\n\n`{}` doesn't read as a selector.", symbol.detail)),
+    }
+    said
+}
+
+/// How many nodes `selector` finds in the app, and the first few.
+fn count(selector: &Selector, app: &mut App) -> String {
+    let connection = app.connection().to_owned();
+    match app.tree(AGE) {
+        Ok(tree) => found(selector, tree, &connection),
+        Err(problem) => format!(
+            "Couldn't read the app `{connection}`: {problem}.\n\nConnect one with `slate connect`, or pick another \
+             with the `slate.connection` setting."
+        ),
+    }
+}
+
+fn found(selector: &Selector, tree: &Tree, connection: &str) -> String {
+    let nodes = selector.select(tree);
+    let mut said = match nodes.len() {
+        0 => format!("**No nodes** match in `{connection}`."),
+        1 => format!("**1 node** matches in `{connection}`:\n"),
+        n => format!("**{n} nodes** match in `{connection}`:\n"),
+    };
+    for node in nodes.iter().take(LISTED) {
+        said.push_str(&format!("\n- `{}`", node.describe().replace('`', "'")));
+    }
+    if nodes.len() > LISTED {
+        said.push_str(&format!("\n- and {} more", nodes.len() - LISTED));
+    }
+    said
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Source;
+
+    fn app() -> App {
+        let tree = serde_json::from_value(serde_json::json!({"nodes": [{
+            "role": "Window", "frame": {"x": 0, "y": 0, "width": 800, "height": 600}, "enabled": true, "focused": false,
+            "children": [
+                {"role": "Group", "id": "inbox", "frame": {"x": 0, "y": 0, "width": 800, "height": 400}, "enabled": true,
+                 "focused": false, "children": [
+                    {"role": "Button", "label": "Compose", "frame": {"x": 0, "y": 0, "width": 60, "height": 40},
+                     "enabled": true, "focused": false},
+                    {"role": "Row", "label": "a", "frame": {"x": 0, "y": 40, "width": 60, "height": 40}, "enabled": true, "focused": false},
+                    {"role": "Row", "label": "b", "frame": {"x": 0, "y": 80, "width": 60, "height": 40}, "enabled": true, "focused": false}
+                ]}
+            ]
+        }]}))
+        .unwrap();
+        App::new(Source::Fixed(tree))
+    }
+
+    const FILE: &str = "screen inbox = #inbox {\n  compose = button \"Compose\"\n}\nfn send(who) {\n  tap inbox.compose\n}\ntest \"t\" {\n  expect count(row in #inbox) == 2\n  send(\"ann\")\n  tap #gone\n}\n";
+
+    fn hovered(line: usize, at: &str) -> (String, String) {
+        let text = FILE.lines().nth(line).unwrap();
+        let byte = text.find(at).unwrap();
+        let (said, (start, end)) = hover(FILE, line, byte, &mut app()).unwrap();
+        (said, text[start..end].to_owned())
+    }
+
+    #[test]
+    fn a_selector_says_how_many_nodes_it_finds() {
+        let (said, over) = hovered(7, "row");
+        assert_eq!(over, "row in #inbox");
+        assert!(said.contains("**2 nodes** match in `test`"), "{said}");
+        let (said, _) = hovered(9, "gone");
+        assert!(said.contains("**No nodes**"), "{said}");
+    }
+
+    #[test]
+    fn a_name_says_what_it_stands_for() {
+        let (said, over) = hovered(4, "compose");
+        assert_eq!(over, "inbox.compose");
+        assert!(said.starts_with("**field** `inbox.compose`"), "{said}");
+        assert!(said.contains("**1 node** matches"), "{said}");
+        let (said, over) = hovered(8, "send");
+        assert_eq!((said.as_str(), over.as_str()), ("**function** `send`(who)", "send"));
+        let (said, _) = hovered(1, "button");
+        assert!(said.contains(r#"button "Compose" in #inbox"#), "{said}");
+    }
+
+    #[test]
+    fn an_app_out_of_reach_says_how_to_reach_one() {
+        let mut app = App::new(Source::Slate { slate: "/nonexistent/slate".into(), connection: "phone".into() });
+        let (said, _) = hover(FILE, 9, FILE.lines().nth(9).unwrap().find("gone").unwrap(), &mut app).unwrap();
+        assert!(said.contains("Couldn't read the app `phone`") && said.contains("slate connect"), "{said}");
+    }
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/slate", "crates/slate-cli"]
+members = ["crates/slate", "crates/slate-cli", "crates/slate-lsp"]
 
 [workspace.package]
 version = "0.1.0"

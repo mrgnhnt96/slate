@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { test } from 'node:test';
+
+import * as oniguruma from 'vscode-oniguruma';
+import * as textmate from 'vscode-textmate';
+
+const root = path.join(__dirname, '..', '..');
+
+async function grammar(): Promise<textmate.IGrammar> {
+  const wasm = fs.readFileSync(require.resolve('vscode-oniguruma/release/onig.wasm')).buffer;
+  await oniguruma.loadWASM(wasm);
+  const registry = new textmate.Registry({
+    onigLib: Promise.resolve({
+      createOnigScanner: (sources: string[]) => new oniguruma.OnigScanner(sources),
+      createOnigString: (text: string) => new oniguruma.OnigString(text),
+    }),
+    loadGrammar: async () =>
+      textmate.parseRawGrammar(fs.readFileSync(path.join(root, 'syntaxes', 'slate.tmLanguage.json'), 'utf8'), 'slate.tmLanguage.json'),
+  });
+  const loaded = await registry.loadGrammar('source.slate');
+  assert.ok(loaded);
+  return loaded;
+}
+
+/** The scopes of each token on each line, as `text: scope`. */
+function tokens(grammar: textmate.IGrammar, text: string): string[] {
+  let stack = textmate.INITIAL;
+  const out: string[] = [];
+  for (const line of text.split('\n')) {
+    const result = grammar.tokenizeLine(line, stack);
+    for (const token of result.tokens) {
+      const piece = line.slice(token.startIndex, token.endIndex);
+      if (piece.trim() !== '') {
+        out.push(`${piece.trim()}: ${token.scopes.slice(1).join(' ')}`);
+      }
+    }
+    stack = result.ruleStack;
+  }
+  return out;
+}
+
+test('colours a test file', async () => {
+  const said = tokens(
+    await grammar(),
+    ['// sign in', 'test "signs in" @smoke {', '  type "${user}" into #email', '  wait 2s', '}'].join('\n'),
+  );
+  const scope = (text: string) => said.find((line) => line.startsWith(`${text}:`));
+  assert.match(scope('// sign in') ?? '', /comment/);
+  assert.match(scope('test') ?? '', /keyword/);
+  assert.match(scope('@smoke') ?? '', /tag|entity|storage/);
+  assert.match(scope('${') ?? scope('${user}') ?? '', /interpolation|variable|punctuation/);
+  assert.match(scope('#email') ?? '', /entity|constant|variable/);
+  assert.match(said.join('\n'), /2s?: [^\n]*numeric/);
+});

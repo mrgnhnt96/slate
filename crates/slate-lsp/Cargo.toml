@@ -1,0 +1,23 @@
+[package]
+name = "slate-lsp"
+description = "The language server for .slate test files: diagnostics, completion, hover counts from the running app, go to definition and an outline"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "slate-lsp"
+path = "src/main.rs"
+
+[dependencies]
+# The parser and selectors, without GPUI.
+slate.workspace = true
+# rust-analyzer's synchronous LSP plumbing: no async runtime for a server
+# that answers one editor.
+lsp-server = "0.7"
+lsp-types = "0.97"
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

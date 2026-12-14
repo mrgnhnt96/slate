@@ -1,0 +1,292 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Slate",
+  "scopeName": "source.slate",
+  "patterns": [
+    {
+      "include": "#comment"
+    },
+    {
+      "include": "#definition"
+    },
+    {
+      "include": "#line"
+    }
+  ],
+  "repository": {
+    "comment": {
+      "name": "comment.line.double-slash.slate",
+      "match": "//.*$"
+    },
+    "definition": {
+      "patterns": [
+        {
+          "begin": "^\\s*(app)\\b(?:\\s+([\\w-]+))?\\s*(\\{)",
+          "end": "^\\s*(\\})",
+          "beginCaptures": {
+            "1": {
+              "name": "storage.type.app.slate"
+            },
+            "2": {
+              "name": "entity.name.namespace.slate"
+            },
+            "3": {
+              "name": "punctuation.section.block.begin.slate"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "punctuation.section.block.end.slate"
+            }
+          },
+          "name": "meta.app.slate",
+          "patterns": [
+            {
+              "include": "#comment"
+            },
+            {
+              "match": "^\\s*(run|size|port|shown|reuse|env)\\b",
+              "name": "keyword.other.setting.slate"
+            },
+            {
+              "include": "#value"
+            }
+          ]
+        },
+        {
+          "match": "^\\s*(test)\\s+(\"(?:[^\"\\\\]|\\\\.)*\")((?:\\s+@[\\w-]+)*)",
+          "captures": {
+            "1": {
+              "name": "keyword.other.test.slate"
+            },
+            "2": {
+              "name": "string.quoted.double.slate entity.name.function.test.slate"
+            },
+            "3": {
+              "name": "entity.name.tag.slate"
+            }
+          }
+        },
+        {
+          "match": "^\\s*(fn)\\s+([A-Za-z_]\\w*)\\s*(\\()([^)]*)(\\))",
+          "captures": {
+            "1": {
+              "name": "storage.type.function.slate"
+            },
+            "2": {
+              "name": "entity.name.function.slate"
+            },
+            "3": {
+              "name": "punctuation.definition.parameters.begin.slate"
+            },
+            "4": {
+              "patterns": [
+                {
+                  "match": "[A-Za-z_]\\w*(?=\\s*(=|,|$))",
+                  "name": "variable.parameter.slate"
+                },
+                {
+                  "include": "#value"
+                }
+              ]
+            },
+            "5": {
+              "name": "punctuation.definition.parameters.end.slate"
+            }
+          }
+        },
+        {
+          "match": "^\\s*(screen|alias)\\s+([\\w-]+(?:\\s*,\\s*[\\w-]+)*)\\s*(=)",
+          "captures": {
+            "1": {
+              "name": "storage.type.slate"
+            },
+            "2": {
+              "name": "entity.name.type.slate"
+            },
+            "3": {
+              "name": "keyword.operator.assignment.slate"
+            }
+          }
+        },
+        {
+          "match": "^\\s*([\\w-]+(?:\\s*,\\s*[\\w-]+)*)\\s*(=)(?!=)",
+          "captures": {
+            "1": {
+              "name": "variable.other.member.slate"
+            },
+            "2": {
+              "name": "keyword.operator.assignment.slate"
+            }
+          }
+        }
+      ]
+    },
+    "line": {
+      "patterns": [
+        {
+          "match": "^\\s*(let)\\s+([A-Za-z_]\\w*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.let.slate"
+            },
+            "2": {
+              "name": "variable.other.slate"
+            }
+          }
+        },
+        {
+          "match": "^\\s*(for)\\s+([A-Za-z_]\\w*)\\s+(in)\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.control.loop.slate"
+            },
+            "2": {
+              "name": "variable.other.slate"
+            },
+            "3": {
+              "name": "keyword.control.loop.slate"
+            }
+          }
+        },
+        {
+          "match": "^\\s*(retry|timeout|precondition|check|setup)\\b",
+          "name": "keyword.control.slate"
+        },
+        {
+          "match": "^\\s*(on)\\s+(error)\\b",
+          "name": "keyword.control.slate"
+        },
+        {
+          "match": "^\\s*(click|double|triple|right|middle|hover|unhover|move|long|press|tap|focus|type|clear|set|choose|scroll|drag|drop|menu|resize|wait|expect|shot|tree|menus|compare|record|stop)\\b",
+          "name": "keyword.other.step.slate"
+        },
+        {
+          "include": "#value"
+        }
+      ]
+    },
+    "value": {
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#string"
+        },
+        {
+          "match": "#\"(?:[^\"\\\\]|\\\\.)*\"",
+          "name": "entity.other.attribute-name.id.slate"
+        },
+        {
+          "match": "#[^\\s\\[\\]():,>+\"#=]+",
+          "name": "entity.other.attribute-name.id.slate"
+        },
+        {
+          "match": "(:)(has|not|is|parent-is)(?=\\()",
+          "captures": {
+            "1": {
+              "name": "punctuation.separator.slate"
+            },
+            "2": {
+              "name": "entity.other.pseudo-class.slate"
+            }
+          }
+        },
+        {
+          "begin": "\\[",
+          "end": "\\]",
+          "name": "meta.attribute-selector.slate",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.attribute.begin.slate"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.attribute.end.slate"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#string"
+            },
+            {
+              "match": "!?[A-Za-z_]+",
+              "name": "entity.other.attribute-name.slate"
+            },
+            {
+              "match": "\\^=|~=|=",
+              "name": "keyword.operator.slate"
+            },
+            {
+              "include": "#number"
+            }
+          ]
+        },
+        {
+          "match": "\\b(count|text|number|node|find|random|shell|lines|filter|sort|map|capture|trim|upper|lower|replace)(?=\\s*\\()",
+          "name": "support.function.slate"
+        },
+        {
+          "match": "\\b([A-Za-z_]\\w*)(?=\\()",
+          "name": "entity.name.function.call.slate"
+        },
+        {
+          "match": "\\b(first|last|nth-last|nth|odd|even|in|parent|of)\\b",
+          "name": "keyword.other.selector.slate"
+        },
+        {
+          "match": "\\b(into|to|from|at|with|for|within|by|over|on|until|as|tolerance|allow|mask|times|up|down|top|bottom|left|right|between|and|or|not|is|contains|starts|matches|empty|json|csv|gif|mp4|desc)\\b",
+          "name": "keyword.other.slate"
+        },
+        {
+          "match": "\\b(true|false)\\b",
+          "name": "constant.language.slate"
+        },
+        {
+          "match": "==|!=|>=|<=|~=|\\^=|[<>+\\-*/]|\\|",
+          "name": "keyword.operator.slate"
+        },
+        {
+          "include": "#number"
+        },
+        {
+          "match": "@[\\w-]+",
+          "name": "entity.name.tag.slate"
+        }
+      ]
+    },
+    "number": {
+      "match": "(?<![\\w#])-?\\d+(?:\\.\\d+)?(ms|s|m|%|x\\d+)?\\b%?",
+      "name": "constant.numeric.slate"
+    },
+    "string": {
+      "name": "string.quoted.double.slate",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.slate"
+        },
+        {
+          "begin": "\\$\\{",
+          "end": "\\}",
+          "name": "meta.interpolation.slate",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.section.interpolation.begin.slate"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.interpolation.end.slate"
+            }
+          },
+          "contentName": "variable.other.slate"
+        }
+      ]
+    }
+  }
+}
