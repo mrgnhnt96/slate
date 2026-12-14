@@ -1,0 +1,348 @@
+use super::*;
+use crate::check::{Check, Condition, Count, Number, State, TextTest};
+use crate::steps::{self, At, Button, Click, Edge, Place, Point, Scroll};
+use crate::tree::{Query, Target};
+
+/// The steps of a file's one test.
+fn steps_of(text: &str) -> Vec<Step> {
+    let file = parse(text).unwrap_or_else(|errors| panic!("{}", errors[0].pointed()));
+    assert_eq!(file.tests.len(), 1);
+    file.tests[0]
+        .lines
+        .iter()
+        .map(|line| match &line.action {
+            Action::Step(step) => step.clone(),
+            other => panic!("not a step: {other:?}"),
+        })
+        .collect()
+}
+
+/// The steps of a test with these lines.
+fn steps(lines: &str) -> Vec<Step> {
+    steps_of(&format!("test \"t\" {{\n{lines}\n}}\n"))
+}
+
+fn step(line: &str) -> Step {
+    let mut steps = steps(line);
+    assert_eq!(steps.len(), 1, "{line}");
+    steps.remove(0)
+}
+
+/// The first problem with a test of these lines.
+fn error(lines: &str) -> Error {
+    errors(&format!("test \"t\" {{\n{lines}\n}}\n")).remove(0)
+}
+
+fn errors(text: &str) -> Vec<Error> {
+    parse(text).expect_err("it should not read")
+}
+
+fn json(text: &str) -> Vec<Step> {
+    steps::parse(text).unwrap()
+}
+
+fn id(id: &str) -> Target {
+    Target::Id(id.into())
+}
+
+#[test]
+fn the_hello_examples_say_what_their_steps_files_say() {
+    let examples = [
+        (include_str!("../../examples/hello.nodes.slate"), include_str!("../../examples/hello.nodes.json")),
+        (include_str!("../../examples/hello.actions.slate"), include_str!("../../examples/hello.actions.json")),
+        (include_str!("../../examples/hello.checks.slate"), include_str!("../../examples/hello.checks.json")),
+    ];
+    for (slate, steps) in examples {
+        // A selector's role is one word; roles match without their spaces.
+        assert_eq!(steps_of(slate), json(&steps.replace("\"menu item\"", "\"menuitem\"")));
+    }
+}
+
+#[test]
+fn reads_tests_tags_comments_and_lines() {
+    let file = parse(
+        r#"// A file of two tests.
+
+test "sends a reply" @smoke @inbox-2 { // the first
+  click #send   // a comment after a step
+  // a line of comment
+  type "a // not a comment" into #message
+}
+test "second"{
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(file.app, None);
+    let [first, second] = &file.tests[..] else { panic!("{:?}", file.tests) };
+    assert_eq!((first.name.as_str(), first.line), ("sends a reply", 3));
+    assert_eq!(first.tags, ["smoke", "inbox-2"]);
+    let lines: Vec<usize> = first.lines.iter().map(|line| line.line).collect();
+    assert_eq!(lines, [4, 6, 6]);
+    assert_eq!(first.lines[2].action, Action::Step(Step::Type("a // not a comment".into())));
+    assert_eq!((second.name.as_str(), second.line, second.lines.len()), ("second", 8, 0));
+    assert!(second.tags.is_empty());
+}
+
+#[test]
+fn reads_the_app_block() {
+    let file = parse(
+        r#"app kaepora {
+  run "target/debug/kaepora" "--sample"
+  size 1280x820
+  port 9000
+  shown
+  reuse false
+  env API_URL "http://localhost:8080"
+}
+test "t" {
+}
+"#,
+    )
+    .unwrap();
+    let app = file.app.unwrap();
+    assert_eq!(app.name.as_deref(), Some("kaepora"));
+    assert_eq!(app.run, Some(("target/debug/kaepora".into(), vec!["--sample".into()])));
+    assert_eq!(app.size, Some(Size::parse("1280x820").unwrap()));
+    assert_eq!((app.port, app.shown, app.reuse), (Some(9000), Some(true), Some(false)));
+    assert_eq!(app.env, [("API_URL".into(), "http://localhost:8080".into())]);
+    assert_eq!(parse("app {\n}\n").unwrap().app, Some(App { line: 1, ..App::default() }));
+}
+
+#[test]
+fn app_block_problems() {
+    let first = |text: &str| errors(text).remove(0);
+    let error = first("app {\n  size big\n}\n");
+    assert_eq!((error.line, error.column), (2, 8));
+    let error = first("app {\n  run \"a\"\n  run \"b\"\n}\n");
+    assert_eq!((error.line, error.column, error.message.as_str()), (3, 3, "the app block says run twice"));
+    let error = first("app {\n  colour red\n}\n");
+    assert!(error.message.contains("not colour"), "{}", error.message);
+    let error = first("app {\n  port 70000\n}\n");
+    assert!(error.message.contains("1 to 65535"), "{}", error.message);
+    let error = first("app {\n}\napp {\n}\n");
+    assert_eq!((error.line, error.message.as_str()), (3, "a file has one app block, and it's on line 1"));
+}
+
+#[test]
+fn every_pointer_step() {
+    let click = |place, button, count, modifiers: Option<&str>| {
+        Step::Click(Click { place, button, count, modifiers: modifiers.map(Into::into) })
+    };
+    let node = |name: &str| Place::node(id(name));
+    assert_eq!(step("click #send"), click(node("send"), Button::Left, 1, None));
+    assert_eq!(step("double click #send"), click(node("send"), Button::Left, 2, None));
+    assert_eq!(step("triple click #send"), click(node("send"), Button::Left, 3, None));
+    assert_eq!(step("right click #send"), click(node("send"), Button::Right, 1, None));
+    assert_eq!(step("middle click #send"), click(node("send"), Button::Middle, 1, None));
+    assert_eq!(step("click #row with cmd-shift"), click(node("row"), Button::Left, 1, Some("cmd-shift")));
+    assert_eq!(step("click at 120, 40.5"), click(Place::Point(Point { x: 120., y: 40.5 }), Button::Left, 1, None));
+    assert_eq!(step("click 120, 40"), click(Place::Point(Point { x: 120., y: 40. }), Button::Left, 1, None));
+    assert_eq!(
+        step("click #pad at 25%, 75%"),
+        click(Place::Node { node: id("pad"), at: Some(At::Point { x: 25., y: 75. }) }, Button::Left, 1, None)
+    );
+    assert_eq!(step("hover at 10, 20"), json(r#"[{"hover": {"x": 10, "y": 20}}]"#)[0]);
+    assert_eq!(step("move to 10, 20"), Step::Move(Point { x: 10., y: 20. }));
+    assert_eq!(step("long press #pad for 1.2s"), json(r#"[{"long_press": {"node": "pad", "duration": 1200}}]"#)[0]);
+    assert_eq!(
+        step("drag #chip by 40, -10 over 300ms with alt"),
+        json(r#"[{"drag": {"from": "chip", "by": {"x": 40, "y": -10}, "duration": 300, "modifiers": "alt"}}]"#)[0]
+    );
+    assert_eq!(
+        step("drag at 1, 2 to #bin at 50%"),
+        json(r#"[{"drag": {"from": {"x": 1, "y": 2}, "to": {"node": "bin", "at": 50}}}]"#)[0]
+    );
+}
+
+#[test]
+fn every_scroll() {
+    let scroll = |place: Option<Place>| Scroll {
+        place,
+        dx: 0.,
+        dy: 0.,
+        ticks: None,
+        to: None,
+        until: None,
+        timeout: steps::SCROLL_TIMEOUT,
+    };
+    let rows = || Some(Place::node(id("rows")));
+    assert_eq!(step("scroll #rows down 2"), Step::Scroll(Scroll { ticks: Some(2.), ..scroll(rows()) }));
+    let at = Some(Place::Point(Point { x: 10., y: 20. }));
+    assert_eq!(step("scroll at 10, 20 up 3"), Step::Scroll(Scroll { ticks: Some(-3.), ..scroll(at) }));
+    assert_eq!(step("scroll until #row-3"), Step::Scroll(Scroll { until: Some(id("row-3")), ..scroll(None) }));
+    assert_eq!(error("  scroll up 3").message, "a scroll needs x and y, or a node to scroll over");
+    assert_eq!(step("scroll #rows by 0, 120"), Step::Scroll(Scroll { dy: 120., ..scroll(rows()) }));
+    assert_eq!(step("scroll #rows to bottom"), Step::Scroll(Scroll { to: Some(Edge::Bottom), ..scroll(rows()) }));
+    assert_eq!(
+        step("scroll #rows until #row-20 within 5s"),
+        Step::Scroll(Scroll { until: Some(id("row-20")), timeout: 5000, ..scroll(rows()) })
+    );
+    let error = self::error("  scroll #rows to row-3");
+    assert!(error.message.contains("scroll until #node"), "{}", error.message);
+}
+
+#[test]
+fn every_other_step() {
+    assert_eq!(steps("  type \"hi\" into #message"), [Step::Focus(id("message")), Step::Type("hi".into())]);
+    assert_eq!(step("type \"tab\\there\""), Step::Type("tab\there".into()));
+    assert_eq!(step("press cmd-k  j enter"), Step::Key("cmd-k  j enter".into()));
+    assert_eq!(step("tap #send"), Step::Press(id("send")));
+    assert_eq!(step("focus #send"), Step::Focus(id("send")));
+    assert_eq!(step("clear #message"), Step::Clear(id("message")));
+    assert_eq!(step("set #volume to -2.5"), json(r#"[{"set_value": {"node": "volume", "value": -2.5}}]"#)[0]);
+    assert_eq!(step("unhover #pad"), Step::Unhover(id("pad")));
+    assert_eq!(
+        step("choose \"Pear\" within 2s"),
+        json(r#"[{"choose": {"option": {"label": "Pear"}, "timeout": 2000}}]"#)[0]
+    );
+    assert_eq!(step("menu \"View > Hide Sidebar\""), Step::Menu("View > Hide Sidebar".into()));
+    assert_eq!(step("menus \"bar\""), Step::Menus("bar".into()));
+    assert_eq!(step("resize 800x500"), Step::Resize(Size::parse("800x500").unwrap()));
+    assert_eq!(step("wait 1s"), Step::Wait(1000));
+    assert_eq!(step("shot \"after\""), Step::Shot("after".into()));
+    assert_eq!(step("tree \"after\""), Step::Tree("after".into()));
+    assert_eq!(
+        step("compare \"card\" of #card tolerance 4 allow 0.5% mask #clock mask \"Now\""),
+        json(
+            r#"[{"compare": {"name": "card", "node": "card", "tolerance": 4, "allow_percent": 0.5,
+                "mask": ["clock", {"label": "Now"}]}}]"#
+        )[0]
+    );
+    assert_eq!(step("compare \"window\""), json(r#"[{"compare": "window"}]"#)[0]);
+}
+
+#[test]
+fn recordings() {
+    let file = parse("test \"t\" {\n  record \"run\" as gif\n  record \"b\"\n  stop record \"run\"\n}\n").unwrap();
+    let actions: Vec<&Action> = file.tests[0].lines.iter().map(|line| &line.action).collect();
+    assert_eq!(
+        actions,
+        [
+            &Action::Record { name: "run".into(), format: Some(Video::Gif) },
+            &Action::Record { name: "b".into(), format: None },
+            &Action::StopRecord("run".into()),
+        ]
+    );
+    let error = error("  stop record \"run\"");
+    assert_eq!((error.line, error.message.as_str()), (2, "no recording called \"run\" is running"));
+    assert!(self::error("  record \"a/b\"").message.contains("can't name a recording"));
+    assert!(self::error("  record \"a\" as avi").message.contains("gif or mp4"));
+}
+
+#[test]
+fn every_condition() {
+    let expect = |line: &str| match step(&format!("expect {line}")) {
+        Step::Expect(check) => check,
+        other => panic!("{other:?}"),
+    };
+    let check = |node: Target, condition| Check { node, condition };
+    let select = |text: &str| Target::Select(crate::select::Selector::parse(text).unwrap());
+    assert_eq!(expect("#send"), check(id("send"), Condition::Exists));
+    assert_eq!(expect("#send is disabled"), check(id("send"), Condition::Is { state: State::Disabled, not: false }));
+    assert_eq!(expect("#send is not checked"), check(id("send"), Condition::Is { state: State::Checked, not: true }));
+    assert_eq!(expect("#send is selected").condition, Condition::Is { state: State::Selected, not: false });
+    assert_eq!(expect("#m is empty").condition, Condition::Text { test: TextTest::Empty, not: false });
+    assert_eq!(expect("text(#m) is not empty").condition, Condition::Text { test: TextTest::Empty, not: true });
+    assert_eq!(
+        expect("text(#m) matches /sent \\/ \\d+/i").condition,
+        Condition::Text { test: TextTest::Matches(regex::Regex::new("(?i)sent / \\d+").unwrap()), not: false }
+    );
+    assert_eq!(expect("count(row in #list) > 2"), check(select("row in #list"), Condition::Count(Count::AtLeast(3))));
+    assert_eq!(expect("count(#row) < 2").condition, Condition::Count(Count::AtMost(1)));
+    assert_eq!(expect("number(#unread) == 4").condition, Condition::Value(Number::Is(4.)));
+    assert_eq!(expect("number(#unread) between -1 and 2.5").condition, Condition::Value(Number::Between(-1., 2.5)));
+    // `text` without a ( is a role, and a selector.
+    assert_eq!(
+        expect("text \"Hello\""),
+        check(
+            Target::Match(Query { id: None, role: Some("text".into()), label: Some("Hello".into()) }),
+            Condition::Exists
+        )
+    );
+    let wait = step("wait for text(#status) == \"Sent\" within 2s");
+    assert_eq!(
+        wait,
+        Step::Until(steps::Until {
+            node: id("status"),
+            condition: Condition::Text { test: TextTest::Equals("Sent".into()), not: false },
+            timeout: 2000,
+        })
+    );
+    assert_eq!(step("wait for #sent"), Step::Until(steps::Until::exists(id("sent"), steps::UNTIL_TIMEOUT)));
+}
+
+#[test]
+fn condition_problems() {
+    let error = error("  expect #send is shiny");
+    assert_eq!((error.line, error.column), (2, 19));
+    assert!(error.message.starts_with("shiny isn't a state"), "{}", error.message);
+    let error = self::error("  expect count(#row) < 0");
+    assert_eq!(error.message, "there can't be fewer than 0 nodes");
+    let error = self::error("  expect number(#n) >= 2");
+    assert!(error.message.contains("number(...) takes"), "{}", error.message);
+    let error = self::error("  expect text(#n) matches /(/");
+    assert_eq!(error.column, 27);
+    assert!(error.message.contains("isn't a regex"), "{}", error.message);
+    let error = self::error("  expect text(#n) matches /a/q");
+    assert!(error.message.contains("not q"), "{}", error.message);
+    let error = self::error("  expect count(#n == 2");
+    assert!(error.message.contains("expected `)`"), "{}", error.message);
+}
+
+#[test]
+fn errors_name_their_line_and_column() {
+    let error = error("  click #send\n  wiggle #send");
+    assert_eq!((error.line, error.column), (3, 3));
+    assert!(error.message.starts_with("`wiggle` isn't a step"), "{}", error.message);
+    assert_eq!(error.pointed(), format!("3:3: {}\n    wiggle #send\n    ^", error.message));
+
+    let error = self::error("  wait 300");
+    assert_eq!((error.line, error.column), (2, 8));
+    let error = self::error("  click #send extra");
+    assert_eq!(
+        (error.line, error.column, error.message.as_str()),
+        (2, 15, "expected the end of the line, not `extra`")
+    );
+    // A selector's own problems point into the line.
+    let error = self::error("  click button \"Send");
+    assert_eq!((error.line, error.column), (2, 16), "{}", error.message);
+    // Checked as a steps file's step is.
+    let error = self::error("  click #a with hyper");
+    assert_eq!((error.line, error.column), (2, 3));
+    assert!(error.message.contains("hyper"), "{}", error.message);
+    let error = self::error("  click #a at 120%");
+    assert!(error.message.contains("0 to 100") || error.message.contains("100"), "{}", error.message);
+}
+
+#[test]
+fn finds_every_problem_at_once() {
+    let errors = errors("test \"a\" {\n  wiggle\n  click\n}\nnonsense\ntest \"a\" {\n}\n");
+    let at: Vec<(usize, usize)> = errors.iter().map(|error| (error.line, error.column)).collect();
+    assert_eq!(at, [(2, 3), (3, 8), (5, 1), (6, 6)]);
+    assert_eq!(errors[3].message, "there's already a test called \"a\", on line 1");
+}
+
+#[test]
+fn block_problems() {
+    let first = |text: &str| errors(text).remove(0);
+    assert_eq!(first("test \"a\" {\n  click #a\n").message, "this test has no closing }");
+    let error = first("test \"a\" {\n  click #a\ntest \"b\" {\n}\n");
+    assert_eq!((error.line, error.message.as_str()), (3, "this test (line 1) has no closing } before this"));
+    assert_eq!(first("}\n").message, "this } closes nothing");
+    let error = first("test a {\n}\n");
+    assert_eq!((error.line, error.column), (1, 6));
+    // The lines of a test that didn't open aren't read as more problems.
+    assert_eq!(errors("test \"a\"\n  click #a\n}\ntest \"b\" {\n  wiggle\n}\n").len(), 2);
+    let error = first("test \"a\"\n  click #a\n}\n");
+    assert!(error.message.contains("{ at the end of the line"), "{}", error.message);
+    let error = first("test \"a\" { click #a }\n");
+    assert_eq!((error.column, error.message.as_str()), (12, "a block's lines go after its {, each on its own line"));
+    let error = first("test \"a\" @ {\n}\n");
+    assert!(error.message.starts_with("a tag is"), "{}", error.message);
+    assert!(first("test \"../a\" {\n}\n").message.contains("can't name a test"));
+    assert!(first("test \"\" {\n}\n").message.contains("can't be empty"));
+    let error = first("test \"a\" {\n  shot \"x\"\n  tree \"x\"\n}\n");
+    assert_eq!((error.line, error.column), (3, 3));
+    assert_eq!(error.message, "there's already a shot, menus, tree or compare called \"x\", on line 2");
+}

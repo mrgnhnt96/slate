@@ -876,8 +876,9 @@ mod tests {
             "[app]\npath = \"bin/hello\"\nargs = [\"--data\", \"${{data}}\", \"--user\", \"${{user}}\"]\nsize = \"800x600\"\nenv = {{ SLOT = \"${{slot}}\" }}\n[vars.user]\ndefault = \"ada\"\n{extra}"
         );
         let project = Layer { path: dir.join("slate.toml"), file: crate::config::File::parse(&text).unwrap() };
-        let settings =
-            Sources { project: Some(&project), folder: None, env: &|_| None }.resolve(&Flags::default()).unwrap();
+        let settings = Sources { test: None, project: Some(&project), folder: None, env: &|_| None }
+            .resolve(&Flags::default())
+            .unwrap();
         Want { app: settings.app.unwrap().value, vars: settings.vars, timeout: Duration::from_secs(5) }
     }
 

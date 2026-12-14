@@ -1,0 +1,48 @@
+// hello.checks.json as a test: every check expect and wait for take.
+
+test "checks" @checks {
+  wait for #message is visible within 3s
+  expect #clicker
+  expect #clicker is enabled
+  expect #clicker is not disabled
+  expect #message is not focused
+  focus #message
+  expect #message is focused
+  type "Checked by Slate"
+
+  wait for text(#message) == "Checked by Slate"
+  expect text(#message) == "Checked by Slate"
+  expect text(#message) != "Checked"
+  expect text(#message) contains "by"
+  expect text(#message) not contains "Flutter"
+  expect text(#message) starts with "Checked"
+  expect text(#message) not starts with "Slate"
+  expect text(#message) matches /^Checked \w+ Slate$/
+  expect text(#message) not matches /\d/
+  expect #message is not empty
+  clear #message
+  wait for #message is empty
+
+  tap #clicker
+  wait for text(#clicker) == "Clicked 1 times"
+  expect text(#clicker) matches /^Clicked \d+ times$/
+
+  expect count([id^="row-"] in #rows) == 24
+  expect count([id^="row-"] in #rows) >= 20
+  expect count([id^="row-"] in #rows) <= 24
+  expect count([id^="row-"] in #rows) between 1 and 30
+  expect count(#archive) == 0
+  expect #archive is hidden
+  expect #row-1 is visible
+  expect #row-24 is hidden
+  expect #row-24 is not visible
+
+  set #volume to 40
+  wait for number(#volume) == 40
+  expect number(#volume) > 30
+  expect number(#volume) < 50
+  expect number(#volume) between 40 and 40
+
+  wait 100ms
+  tree "after"
+}
