@@ -4,8 +4,6 @@ A small server inside a Flutter app that lets `slate` read what's on screen and 
 
 It reads the tree the way a screen reader does, from the semantics owner, so it needs no Flutter Driver and no change to the app's build. Android and iOS.
 
-> For now the server turns on in debug builds only. Release builds launched with a token come next; a release build never opens a port without one.
-
 ## Add it to an app
 
 ```yaml
@@ -32,7 +30,22 @@ slate: serving on 127.0.0.1:7528 with token 3f9c…
 slate: not serving: ports 7528-7537 are in use
 ```
 
-A debug build launched without `SLATE_TOKEN` makes its own token and prints it; every request needs it either way.
+When it serves:
+
+| Build | Launched with a token | Launched without one |
+| --- | --- | --- |
+| Debug | Serves; every request needs the token | Makes a token, prints it and serves; every request needs that token |
+| Profile or release | Serves; every request needs the token | Opens no port and prints nothing |
+
+So a build that reaches people's phones never listens unless the computer launched it with a token, and the app needs no build setting, flavor or entitlement for it. The token comes from the launch, which only the computer controls:
+
+| Platform | Launch it with |
+| --- | --- |
+| Android | The launch intent's string extra: `adb shell am start -S -W -n <package>/<activity> --es SLATE_TOKEN "$TOKEN"`. The plugin reads it once, from the first activity, and takes it out of the intent. |
+| iOS device | The launch environment: `xcrun devicectl device process launch --device <udid> --terminate-existing -e '{"SLATE_TOKEN":"…","SLATE_PORT":"7528"}' <bundle id>` |
+| iOS simulator | `SIMCTL_CHILD_SLATE_TOKEN=$TOKEN SIMCTL_CHILD_SLATE_PORT=7528 xcrun simctl launch --terminate-running-process <device> <bundle id>` |
+
+A token is 32 to 256 letters, digits, `-` or `_`; any other value serves nothing and says why. The server never prints a token it was launched with. On Android it also closes every connection that doesn't come from `adb` (uid shell or root) before reading a byte, since any app on the phone could launch this one with a token of its own.
 
 | Platform | Where it listens | How the computer reaches it |
 | --- | --- | --- |
@@ -81,4 +94,4 @@ cd example && flutter run      # the example app, with ids on every widget
 dart run pigeon --input pigeon/messages.dart   # after changing pigeon/messages.dart
 ```
 
-The native side only reads the app's id, name, version and build for `GET /info`.
+The native side only reads the app's id, name, version and build for `GET /info`, and the launch token.

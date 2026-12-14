@@ -2,7 +2,7 @@
 
 The rules an app's built-in Slate server follows, so that `slate` can read and drive a Flutter app on a phone and a GPUI app on a Mac the same way: what each endpoint takes and returns, when the server may open a port, and how the computer launches an app with a token and reaches it.
 
-This page is the spec that the Flutter package, the GPUI server and the `slate` client are built to. A GPUI app built in debug serves it from `slate::attach` (`crates/slate/src/server.rs`); release GPUI builds and the Flutter package don't yet. Where this page and the code disagree, one of them is a bug.
+This page is the spec that the Flutter package, the GPUI server and the `slate` client are built to. A GPUI app serves it from `slate::attach` (`crates/slate/src/server.rs`) and a Flutter app from `SlateServer.start()` (`packages/slate_flutter`), each by the rules in [When the server turns on](#when-the-server-turns-on). Where this page and the code disagree, one of them is a bug.
 
 **Contents:** [Where the server listens](#where-the-server-listens) · [When the server turns on](#when-the-server-turns-on) · [Launch an app with a token](#launch-an-app-with-a-token) · [Requests](#requests) · [Nodes](#nodes) · [Targets](#targets) · [`GET /info`](#get-info) · [`GET /tree`](#get-tree) · [`POST /act`](#post-act) · [`POST /wait`](#post-wait) · [`GET /shot`](#get-shot) · [Errors](#errors) · [How `slate drive` uses it](#how-slate-drive-uses-it) · [Versions](#versions) · [Launching store builds](#launching-store-builds-with-a-token) · [Limits](#limits)
 
@@ -17,7 +17,7 @@ The server speaks HTTP/1.1 with JSON bodies, on the device's own loopback and no
 | iOS simulator | TCP `127.0.0.1:<port>`, which is the Mac's own loopback | Nothing: connect to `127.0.0.1:<port>` |
 | macOS (GPUI) | TCP `127.0.0.1:<port>` | Nothing: connect to `127.0.0.1:<port>` |
 
-On Android the server accepts a connection only when the peer's uid, read with `SO_PEERCRED` (`LocalSocket.getPeerCredentials()` in Kotlin), is `2000` (shell, which `adbd` runs as) or `0` (root, under `adb root`). It closes every other connection before reading a byte. This is the guard that stops another app on the phone from talking to the server: any app can start the launcher activity with an intent extra of its own choosing, and any app can connect to a loopback TCP port, but only `adb` connects as shell. Chrome's DevTools socket on Android uses the same check. A Unix socket also needs no `INTERNET` permission, which Flutter adds to release builds only when the app asks for it.
+On Android the server accepts a connection only when the peer's uid, read with `SO_PEERCRED` (the Flutter package asks for it with Dart's `Socket.getRawOption`), is `2000` (shell, which `adbd` runs as) or `0` (root, under `adb root`). It closes every other connection before reading a byte. This is the guard that stops another app on the phone from talking to the server: any app can start the launcher activity with an intent extra of its own choosing, and any app can connect to a loopback TCP port, but only `adb` connects as shell. Chrome's DevTools socket on Android uses the same check. A Unix socket also needs no `INTERNET` permission, which Flutter adds to release builds only when the app asks for it.
 
 ### Ports
 

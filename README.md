@@ -311,7 +311,7 @@ slate disconnect --as phone                             # drops the forward and 
 
 ### Screenshot baselines
 
-A `compare` step checks what the app draws against a picture saved earlier. It takes the app's server: `--to`, slate.toml's app run as instances, or a debug build launched after `--`.
+A `compare` step checks what the app draws against a picture saved earlier. It takes the app's server: `--to`, slate.toml's app run as instances, or an app launched after `--` that serves.
 
 ```json
 [
@@ -370,7 +370,7 @@ A step fails or the run has an error, and they're counted apart. A failure is th
 | `3` | slate couldn't launch, connect to or keep reaching the app; any error in a test. |
 | `4` | The options, slate.toml or a saved connection aren't right, such as `--video mp4` without ffmpeg or a variable with no value. |
 
-slate also captures the app itself, through its server: one it reaches with `--to`, slate.toml's app run as instances, or an app it launches after `--` that serves. A debug build serves from `slate::attach`; a release build doesn't yet, so it plays the steps itself, and its test has no step times, failure shot or recording (the report says so, and a recording or compare step is an error):
+slate also captures the app itself, through its server: one it reaches with `--to`, slate.toml's app run as instances, or an app it launches after `--` that serves. `slate::attach` serves in a debug build, and in a release build launched with a token, which `slate drive --` always passes. An app built with an older slate doesn't serve, so it plays the steps itself, and its test has no step times, failure shot or recording (the report says so, and a recording or compare step is an error):
 
 | Option | Default | What it does |
 | --- | --- | --- |

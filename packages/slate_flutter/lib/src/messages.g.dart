@@ -202,4 +202,27 @@ class SlateHostApi {
     );
     return pigeonVar_replyValue! as AppInfo;
   }
+
+  /// The token the computer launched the app with, or null: Android's launch
+  /// intent string extra `SLATE_TOKEN`, read once when the plugin first
+  /// attaches to an activity, or iOS's launch environment `SLATE_TOKEN`. On
+  /// Android it answers once an activity has attached, so an engine that
+  /// runs `main` before any activity does still gets the token.
+  Future<String?> launchToken() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.slate_flutter.SlateHostApi.launchToken$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as String?;
+  }
 }

@@ -53,8 +53,9 @@ pub fn window_options(mut options: WindowOptions, cx: &App) -> WindowOptions {
 
 /// Call from the main window's build closure in `open_window`.
 ///
-/// In a debug build it serves the window on the Mac's loopback for `slate`
-/// to read and drive (`docs/protocol.md`), and says where on stderr.
+/// It serves the window on the Mac's loopback for `slate` to read and drive
+/// (`docs/protocol.md`), and says where on stderr: always in a debug build,
+/// and in a release build only when launched with `SLATE_TOKEN`.
 ///
 /// Under Slate it also hides the window below the desktop, where it keeps
 /// drawing but is never seen and lets clicks through. Launched by
