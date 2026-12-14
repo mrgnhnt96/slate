@@ -1,0 +1,6 @@
+# One test file, two apps: counter.slate runs against the hello example (GPUI)
+# and the slate_flutter example (Flutter). --var app=hello or --var app=flutter
+# picks apps/<app>.slate, which names each app's nodes the same way.
+
+[vars.app]
+description = "The app counter.slate drives: hello or flutter"

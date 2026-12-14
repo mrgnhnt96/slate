@@ -1,0 +1,49 @@
+// One test file for a GPUI app and a Flutter app. Their ids differ, so
+// apps/hello.slate and apps/flutter.slate give their nodes the same names,
+// and --var app picks which one counter.slate imports.
+//
+//   slate drive --config crates/slate/examples/both/slate.toml \
+//     --steps crates/slate/examples/both/counter.slate --var app=hello \
+//     --size 1024x640 --out run/hello -- target/release/examples/hello
+//
+//   slate connect --simulator dev.slate.slateFlutterExample --device <udid> --as sim
+//   slate drive --to sim --config crates/slate/examples/both/slate.toml \
+//     --steps crates/slate/examples/both/counter.slate --var app=flutter --out run/flutter
+
+import "apps/${app}.slate"
+
+test "counting taps" @both {
+  wait for add within 10s
+  let before = text(counter) | capture /(\d+)/ | as number
+  tap add
+  wait for text(counter) | capture /(\d+)/ | as number == before + 1 within 3s
+  tap add
+  let after = text(counter) | capture /(\d+)/ | as number
+  expect after == before + 2
+}
+
+test "typing into a field" @both {
+  wait for field within 10s
+  type "Ada" into field
+  wait for text(field) contains "Ada" within 3s
+  expect field is focused
+}
+
+test "toggling" @both {
+  wait for toggle within 10s
+  expect toggle is not checked
+  tap toggle
+  wait for toggle is checked within 3s
+  tap toggle
+  wait for toggle is not checked within 3s
+}
+
+test "scrolling a list" @both {
+  wait for rows within 10s
+  expect first_row is visible
+  scroll rows until far_row within 10s
+  expect far_row is visible
+  scroll rows to top
+  wait for first_row is visible within 3s
+  shot "list"
+}

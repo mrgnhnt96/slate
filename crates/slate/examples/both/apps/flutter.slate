@@ -1,0 +1,9 @@
+// The slate_flutter example's nodes, by the names counter.slate uses.
+
+alias add = #add
+alias counter = #count
+alias field = #name
+alias toggle = #dark
+alias rows = #list
+alias first_row = #row-0
+alias far_row = #row-40

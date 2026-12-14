@@ -1,0 +1,9 @@
+// The hello example's nodes, by the names counter.slate uses.
+
+alias add = #clicker
+alias counter = #clicker
+alias field = #message
+alias toggle = #remember
+alias rows = #rows
+alias first_row = #row-1
+alias far_row = #row-24
