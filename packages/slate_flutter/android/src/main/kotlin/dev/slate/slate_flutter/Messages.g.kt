@@ -271,9 +271,18 @@ private open class MessagesPigeonCodec : StandardMessageCodec() {
   }
 }
 
+
 /** Generated interface from Pigeon that represents a handler of messages from Flutter. */
 interface SlateHostApi {
   fun appInfo(): AppInfo
+  /**
+   * The token the computer launched the app with, or null: Android's launch
+   * intent string extra `SLATE_TOKEN`, read once when the plugin first
+   * attaches to an activity, or iOS's launch environment `SLATE_TOKEN`. On
+   * Android it answers once an activity has attached, so an engine that
+   * runs `main` before any activity does still gets the token.
+   */
+  fun launchToken(callback: (Result<String?>) -> Unit)
 
   companion object {
     /** The codec used by SlateHostApi. */
@@ -294,6 +303,24 @@ interface SlateHostApi {
               MessagesPigeonUtils.wrapError(exception)
             }
             reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.slate_flutter.SlateHostApi.launchToken$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            api.launchToken{ result: Result<String?> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(MessagesPigeonUtils.wrapError(error))
+              } else {
+                val data = result.getOrNull()
+                reply.reply(MessagesPigeonUtils.wrapResult(data))
+              }
+            }
           }
         } else {
           channel.setMessageHandler(null)

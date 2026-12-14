@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'driver.dart';
 import 'handler.dart';
 import 'messages.g.dart';
+import 'peer.dart';
 
 /// The first port the server tries on iOS, and how many after it.
 const int firstPort = 7528;
@@ -21,12 +22,33 @@ final RegExp tokenPattern = RegExp(r'^[A-Za-z0-9_-]{32,256}$');
 /// only. See docs/protocol.md in the slate repository.
 abstract final class SlateServer {
   static HttpServer? _server;
+  static ServerSocket? _socket;
   static SlateDriver? _driver;
   static Future<void>? _starting;
 
-  /// Turns the server on, in debug builds. Call it once in `main`, before
-  /// or after `runApp`; it never throws, and the app carries on whether or
-  /// not it serves. It prints where it serves, or why it doesn't.
+  /// Whether this is a debug build, which serves without a launch token.
+  /// Profile and release builds serve only when launched with one.
+  @visibleForTesting
+  static bool debugBuild = kDebugMode;
+
+  /// Where the server learns the app's id and the launch token.
+  @visibleForTesting
+  static SlateHostApi host = SlateHostApi();
+
+  /// Where the server reads `SLATE_PORT`.
+  @visibleForTesting
+  static Map<String, String> environment = Platform.environment;
+
+  /// The server, while it serves.
+  @visibleForTesting
+  static HttpServer? get server => _server;
+
+  /// Turns the server on: always in a debug build, and in a profile or
+  /// release build only when the computer launched the app with a token.
+  /// Call it once in `main`, before or after `runApp`; it never throws, and
+  /// the app carries on whether or not it serves. It prints where it
+  /// serves, or why it doesn't, except in a profile or release build
+  /// launched without a token, which prints nothing and opens no port.
   static Future<void> start() => _starting ??= _start();
 
   /// Turns the server off.
@@ -34,62 +56,88 @@ abstract final class SlateServer {
     await _starting;
     _starting = null;
     await _server?.close(force: true);
+    await _socket?.close();
     _server = null;
+    _socket = null;
     _driver?.dispose();
     _driver = null;
   }
 
   static Future<void> _start() async {
-    if (!kDebugMode) return;
     WidgetsFlutterBinding.ensureInitialized();
     try {
-      final launched = Platform.environment['SLATE_TOKEN'];
-      if (launched != null && !tokenPattern.hasMatch(launched)) {
-        throw const _NotServing('SLATE_TOKEN must be 32 to 256 letters, digits, - or _');
-      }
-      final token = launched ?? newToken();
-      final app = await SlateHostApi().appInfo();
-      final server = await _bind(app);
+      final plan = servePlan(debug: debugBuild, launched: await _launchToken());
+      if (plan == null) return;
+      final app = await host.appInfo();
+      final socket = await _bind(app);
+      // Only adb reaches an Android app's socket: any app on the phone can
+      // launch this one with a token of its own, but none connects as shell.
+      final server = HttpServer.listenOn(Platform.isAndroid ? GuardedServerSocket(socket, fromAdb) : socket);
       final driver = SlateDriver()..start();
-      server.listen(SlateHandler(driver: driver, app: app, token: token).call);
+      server.listen(SlateHandler(driver: driver, app: app, token: plan.token).call);
+      _socket = socket;
       _server = server;
       _driver = driver;
-      final where = server.address.type == InternetAddressType.unix
-          ? server.address.address
-          : '127.0.0.1:${server.port}';
-      _say('serving on $where${launched == null ? ' with token $token' : ''}');
-    } on _NotServing catch (reason) {
+      final where = socket.address.type == InternetAddressType.unix
+          ? socket.address.address
+          : '127.0.0.1:${socket.port}';
+      _say('serving on $where${plan.made ? ' with token ${plan.token}' : ''}');
+    } on NotServing catch (reason) {
       _say('not serving: ${reason.message}');
     } catch (error) {
       _say('not serving: $error');
     }
   }
 
+  /// The launch token, or null when there's none or the platform side can't
+  /// say, which a profile or release build takes as no token.
+  static Future<String?> _launchToken() async {
+    try {
+      return await host.launchToken();
+    } on Object {
+      return null;
+    }
+  }
+
   /// Android: the abstract Unix socket `@slate_<package>`. iOS: loopback
   /// TCP on `SLATE_PORT`, or the first free port from 7528 to 7537.
-  static Future<HttpServer> _bind(AppInfo app) async {
+  static Future<ServerSocket> _bind(AppInfo app) async {
     if (Platform.isAndroid) {
-      return HttpServer.bind(InternetAddress('@slate_${app.id}', type: InternetAddressType.unix), 0);
+      return ServerSocket.bind(InternetAddress('@slate_${app.id}', type: InternetAddressType.unix), 0);
     }
-    final asked = Platform.environment['SLATE_PORT'];
+    final asked = environment['SLATE_PORT'];
     if (asked != null) {
       final port = int.tryParse(asked);
-      if (port == null || port < 1 || port > 65535) throw const _NotServing('SLATE_PORT must be a port number');
+      if (port == null || port < 1 || port > 65535) throw const NotServing('SLATE_PORT must be a port number');
       try {
-        return await HttpServer.bind(InternetAddress.loopbackIPv4, port);
+        return await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
       } on SocketException {
-        throw _NotServing('port $port is in use');
+        throw NotServing('port $port is in use');
       }
     }
     for (var port = firstPort; port < firstPort + portCount; port++) {
       try {
-        return await HttpServer.bind(InternetAddress.loopbackIPv4, port);
+        return await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
       } on SocketException {
         continue;
       }
     }
-    throw const _NotServing('ports $firstPort-${firstPort + portCount - 1} are in use');
+    throw const NotServing('ports $firstPort-${firstPort + portCount - 1} are in use');
   }
+}
+
+/// The token to serve with, and whether the app made it, or null when this
+/// build doesn't serve: a profile or release build launched without a
+/// token. A token that isn't 32 to 256 letters, digits, `-` or `_` is the
+/// computer's mistake, and no build serves with it.
+({String token, bool made})? servePlan({required bool debug, required String? launched}) {
+  if (launched != null) {
+    if (!tokenPattern.hasMatch(launched)) {
+      throw const NotServing('SLATE_TOKEN must be 32 to 256 letters, digits, - or _');
+    }
+    return (token: launched, made: false);
+  }
+  return debug ? (token: newToken(), made: true) : null;
 }
 
 /// A new token: 32 random bytes as 64 lowercase hex characters.
@@ -105,8 +153,9 @@ void _say(String line) {
   print('slate: $line');
 }
 
-class _NotServing implements Exception {
-  const _NotServing(this.message);
+/// Why the server doesn't serve.
+class NotServing implements Exception {
+  const NotServing(this.message);
 
   final String message;
 }

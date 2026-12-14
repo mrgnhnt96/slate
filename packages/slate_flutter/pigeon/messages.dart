@@ -33,4 +33,12 @@ class AppInfo {
 @HostApi()
 abstract class SlateHostApi {
   AppInfo appInfo();
+
+  /// The token the computer launched the app with, or null: Android's launch
+  /// intent string extra `SLATE_TOKEN`, read once when the plugin first
+  /// attaches to an activity, or iOS's launch environment `SLATE_TOKEN`. On
+  /// Android it answers once an activity has attached, so an engine that
+  /// runs `main` before any activity does still gets the token.
+  @asyncCallback
+  String? launchToken();
 }

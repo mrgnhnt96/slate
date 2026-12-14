@@ -277,9 +277,16 @@ class MessagesPigeonCodec: FlutterStandardMessageCodec, @unchecked Sendable {
   static let shared = MessagesPigeonCodec(readerWriter: MessagesPigeonCodecReaderWriter())
 }
 
+
 /// Generated protocol from Pigeon that represents a handler of messages from Flutter.
 protocol SlateHostApi {
   func appInfo() throws -> AppInfo
+  /// The token the computer launched the app with, or null: Android's launch
+  /// intent string extra `SLATE_TOKEN`, read once when the plugin first
+  /// attaches to an activity, or iOS's launch environment `SLATE_TOKEN`. On
+  /// Android it answers once an activity has attached, so an engine that
+  /// runs `main` before any activity does still gets the token.
+  func launchToken(completion: @escaping (Result<String?, Error>) -> Void)
 }
 
 /// Generated setup class from Pigeon to handle messages through the `binaryMessenger`.
@@ -300,6 +307,26 @@ class SlateHostApiSetup {
       }
     } else {
       appInfoChannel.setMessageHandler(nil)
+    }
+    /// The token the computer launched the app with, or null: Android's launch
+    /// intent string extra `SLATE_TOKEN`, read once when the plugin first
+    /// attaches to an activity, or iOS's launch environment `SLATE_TOKEN`. On
+    /// Android it answers once an activity has attached, so an engine that
+    /// runs `main` before any activity does still gets the token.
+    let launchTokenChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.slate_flutter.SlateHostApi.launchToken\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      launchTokenChannel.setMessageHandler { _, reply in
+        api.launchToken { result in
+          switch result {
+          case .success(let res):
+            reply(wrapResult(res))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      launchTokenChannel.setMessageHandler(nil)
     }
   }
 }

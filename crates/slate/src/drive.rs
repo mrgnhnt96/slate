@@ -71,7 +71,9 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
             Step::Tree(name) => save_tree(handle, out, name, cx).await.map(|()| drive.trees.push(name.clone())),
             Step::Until(until) => wait_for_node(handle, until, cx).await,
             Step::Expect(check) => expect(handle, check, cx).await,
-            Step::Compare(_) => Err("compare needs the app's server: drive a debug build, or with --to".into()),
+            Step::Compare(_) => {
+                Err("compare needs the app's server: drive an app built with a slate that serves, or with --to".into())
+            }
             step => act(handle, step, folder, cx).await,
         };
         if let Err(problem) = played {

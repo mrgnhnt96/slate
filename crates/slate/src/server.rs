@@ -7,7 +7,11 @@
 //! to a task on GPUI's main thread, which answers it with the same code
 //! `slate drive` plays a steps file with, and writes the answer back.
 //!
-//! Debug builds serve always. Release builds open nothing for now.
+//! Debug builds serve always, with a token they make and print when the app
+//! was launched without `SLATE_TOKEN`. Release builds serve only when
+//! launched with `SLATE_TOKEN`; launched without it they open no port and
+//! print nothing. Every request needs the token, and the server binds
+//! 127.0.0.1 only.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -38,22 +42,13 @@ const MAX_WAIT_TIMEOUT: u64 = 120_000;
 /// Starts serving the window, if this build serves. Says on stderr where it
 /// serves, or why it doesn't. Gives whether it serves.
 pub(crate) fn start(handle: AnyWindowHandle, cx: &mut App) -> bool {
-    if !cfg!(debug_assertions) {
-        return false;
-    }
-    let (token, made) = match std::env::var(ENV_TOKEN) {
-        Ok(token) if wire::token_is_valid(&token) => (token, false),
-        Ok(_) => {
-            eprintln!("slate: not serving: {ENV_TOKEN} must be 32 to 256 letters, digits, - or _");
+    let (token, made) = match plan(cfg!(debug_assertions), std::env::var(ENV_TOKEN), new_token) {
+        Plan::Serve { token, made } => (token, made),
+        Plan::Refuse(problem) => {
+            eprintln!("slate: not serving: {problem}");
             return false;
         }
-        Err(_) => match new_token() {
-            Ok(token) => (token, true),
-            Err(problem) => {
-                eprintln!("slate: not serving: {problem}");
-                return false;
-            }
-        },
+        Plan::Off => return false,
     };
     let listener = match bind(std::env::var(ENV_PORT).ok().as_deref()) {
         Ok(listener) => listener,
@@ -84,6 +79,41 @@ pub(crate) fn start(handle: AnyWindowHandle, cx: &mut App) -> bool {
     })
     .detach();
     true
+}
+
+/// What the build and the launch token make of the server.
+#[derive(Debug, PartialEq)]
+enum Plan {
+    /// Serve, with the token the app was launched with or, `made`, one it
+    /// made itself, which only a debug build does.
+    Serve { token: String, made: bool },
+    /// Serve nothing, and say why.
+    Refuse(String),
+    /// Serve nothing and say nothing: a release build launched without a
+    /// token, as every copy in someone's hands is.
+    Off,
+}
+
+/// Whether to serve, from the build and `SLATE_TOKEN`: a debug build always
+/// serves, making a token with `make` when it was launched without one; a
+/// release build serves only when launched with one. A token that isn't 32
+/// to 256 letters, digits, `-` or `_` is the computer's mistake, and no
+/// build serves with it.
+fn plan(
+    debug: bool,
+    launched: Result<String, std::env::VarError>,
+    make: impl FnOnce() -> Result<String, String>,
+) -> Plan {
+    let invalid = || Plan::Refuse(format!("{ENV_TOKEN} must be 32 to 256 letters, digits, - or _"));
+    match launched {
+        Ok(token) if wire::token_is_valid(&token) => Plan::Serve { token, made: false },
+        Ok(_) | Err(std::env::VarError::NotUnicode(_)) => invalid(),
+        Err(std::env::VarError::NotPresent) if !debug => Plan::Off,
+        Err(std::env::VarError::NotPresent) => match make() {
+            Ok(token) => Plan::Serve { token, made: true },
+            Err(problem) => Plan::Refuse(problem),
+        },
+    }
 }
 
 /// Binds `SLATE_PORT` when it's given, else the first free port from 7528 to
@@ -685,6 +715,69 @@ mod tests {
         assert_eq!(code(&check(&short, TOKEN).unwrap_err()), (401, "unauthorized".into()));
         let no_host = headers(&[("authorization", &format!("Bearer {TOKEN}"))]);
         assert_eq!(code(&check(&no_host, TOKEN).unwrap_err()), (403, "forbidden".into()));
+    }
+
+    #[test]
+    fn turns_down_a_wrong_token_of_any_shape() {
+        let wrong = "fedcba9876543210fedcba9876543210";
+        for authorization in [
+            format!("Bearer {wrong}"),
+            format!("Bearer {TOKEN}0"),
+            format!("Bearer {}", &TOKEN[1..]),
+            format!("Basic {TOKEN}"),
+            format!("bearer {TOKEN}"),
+            TOKEN.to_owned(),
+            "Bearer ".to_owned(),
+        ] {
+            let request = headers(&[("host", "127.0.0.1"), ("authorization", &authorization)]);
+            assert_eq!(code(&check(&request, TOKEN).unwrap_err()), (401, "unauthorized".into()), "{authorization}");
+        }
+    }
+
+    fn made() -> Result<String, String> {
+        Ok("made".repeat(16))
+    }
+
+    #[test]
+    fn a_release_build_launched_without_a_token_serves_nothing_and_says_nothing() {
+        let never = || -> Result<String, String> { panic!("a release build never makes a token") };
+        assert_eq!(plan(false, Err(std::env::VarError::NotPresent), never), Plan::Off);
+    }
+
+    #[test]
+    fn a_debug_build_launched_without_a_token_makes_one() {
+        let served = plan(true, Err(std::env::VarError::NotPresent), made);
+        assert_eq!(served, Plan::Serve { token: "made".repeat(16), made: true });
+        let broken = || Err("reading /dev/urandom for a token: gone".to_owned());
+        assert_eq!(
+            plan(true, Err(std::env::VarError::NotPresent), broken),
+            Plan::Refuse("reading /dev/urandom for a token: gone".into())
+        );
+    }
+
+    #[test]
+    fn any_build_launched_with_a_token_serves_with_it() {
+        for debug in [true, false] {
+            assert_eq!(plan(debug, Ok(TOKEN.into()), made), Plan::Serve { token: TOKEN.into(), made: false });
+        }
+    }
+
+    #[test]
+    fn no_build_serves_with_a_token_that_breaks_the_rules() {
+        let refused = Plan::Refuse("SLATE_TOKEN must be 32 to 256 letters, digits, - or _".into());
+        for debug in [true, false] {
+            for token in ["", "short", &"a".repeat(31), &"a".repeat(257), &format!("{TOKEN} "), &format!("{TOKEN}/")] {
+                assert_eq!(plan(debug, Ok(token.into()), made), refused, "{token:?}");
+            }
+            let not_unicode = std::env::VarError::NotUnicode(std::ffi::OsString::from("x"));
+            assert_eq!(plan(debug, Err(not_unicode), made), refused);
+        }
+    }
+
+    #[test]
+    fn binds_the_loopback_only() {
+        let listener = bind(Some("0")).unwrap();
+        assert_eq!(listener.local_addr().unwrap().ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
 
     #[test]
