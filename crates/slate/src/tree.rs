@@ -105,7 +105,8 @@ impl Frame {
     }
 
     /// Where it overlaps `other`, empty where they don't.
-    fn intersect(&self, other: &Frame) -> Frame {
+    /// The part of the frame inside `other`.
+    pub fn intersect(&self, other: &Frame) -> Frame {
         let x = self.x.max(other.x);
         let y = self.y.max(other.y);
         let right = (self.x + self.width).min(other.x + other.width);
@@ -339,6 +340,38 @@ impl Tree {
         walk(&mut self.nodes, None);
     }
 
+    /// The nodes `node` is in, the window first and its parent last.
+    pub fn ancestors(&self, node: &Node) -> Vec<&Node> {
+        fn walk<'a>(nodes: &'a [Node], handle: usize, path: &mut Vec<&'a Node>) -> bool {
+            for node in nodes {
+                if node.handle == handle {
+                    return true;
+                }
+                path.push(node);
+                if walk(&node.children, handle, path) {
+                    return true;
+                }
+                path.pop();
+            }
+            false
+        }
+        let mut path = Vec::new();
+        walk(&self.nodes, node.handle, &mut path);
+        path
+    }
+
+    /// What a scroll for `node` goes over: the scroll area it's in, else its
+    /// parent, which is where a list that scrolls shows its rows.
+    pub fn scroll_area_of(&self, node: &Node) -> Option<&Node> {
+        let ancestors = self.ancestors(node);
+        ancestors.iter().rev().find(|node| scrolls(node)).or(ancestors.last()).copied()
+    }
+
+    /// The scroll areas in the window.
+    pub fn scroll_areas(&self) -> Vec<&Node> {
+        self.all().into_iter().filter(|node| scrolls(node)).collect()
+    }
+
     pub fn write(&self, path: &Path) -> std::io::Result<()> {
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(path, text + "\n")
@@ -384,7 +417,13 @@ impl Node {
         text + &format!(" at {},{}", self.frame.x, self.frame.y)
     }
 
-    /// Whether a step can do `action` (`press`, `focus`) to it.
+    /// Whether it scrolls what's in it: a scroll area, or one that takes a
+    /// scroll action.
+    pub fn scrolls(&self) -> bool {
+        scrolls(self)
+    }
+
+    /// Whether a step can do `action` (`press`, `focus`, `set_value`) to it.
     pub fn can(&self, action: &str) -> bool {
         self.actions.iter().any(|can| can == action)
     }
@@ -458,6 +497,29 @@ mod tests {
         tree.nodes[0].children[0].frame.y = 900.;
         assert!(tree.find_shown(&target(r#""send""#)).unwrap_err().contains("out of the window's view"));
         assert!(tree.find_shown(&target(r#""cancel""#)).is_ok());
+    }
+
+    #[test]
+    fn a_scroll_goes_over_the_area_a_node_is_in() {
+        let mut tree = window();
+        let mut handle = 0;
+        fn number(nodes: &mut [Node], handle: &mut usize) {
+            for node in nodes {
+                node.handle = *handle;
+                *handle += 1;
+                number(&mut node.children, handle);
+            }
+        }
+        number(&mut tree.nodes, &mut handle);
+        let row = tree.find(&target(r#"{"role": "row"}"#)).unwrap();
+        let ancestors: Vec<&str> = tree.ancestors(row).iter().map(|node| node.role.as_str()).collect();
+        assert_eq!(ancestors, ["Group", "List"]);
+        assert_eq!(tree.scroll_area_of(row).unwrap().id.as_deref(), Some("inbox"));
+        assert!(tree.scroll_areas().is_empty());
+        tree.nodes[0].role = "ScrollArea".into();
+        let row = tree.find(&target(r#"{"role": "row"}"#)).unwrap();
+        assert_eq!(tree.scroll_area_of(row).unwrap().role, "ScrollArea");
+        assert_eq!(tree.scroll_areas().len(), 1);
     }
 
     #[test]

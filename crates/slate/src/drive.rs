@@ -6,19 +6,21 @@
 //! runs the keymap in the focused element's key contexts and then types into
 //! the focused text field, and the mouse through `Window::dispatch_event`.
 //! Clicks, drags and keys meant for a native view the app laid over GPUI's
-//! (a web view) go to that view as AppKit events instead (`native`).
+//! (a web view) go to that view as AppKit events instead (`native`). The
+//! steps that act on a place or a node are played by `act`.
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PlatformInput, ScrollDelta, ScrollWheelEvent, TouchPhase, Window, point, px, size,
+    MouseUpEvent, PlatformInput, Window, point, px, size,
 };
 
 use std::time::{Duration, Instant};
 
-use crate::steps::{self, Button, Click, DRAG_FRAME, Drag, Drive, DriveShot, SETTLE, Step, Until};
-use crate::tree::{Target, Tree};
+use crate::act;
+use crate::steps::{self, Button, DRAG_FRAME, Drive, DriveShot, NodeValue, SETTLE, Step, Until};
+use crate::tree::Tree;
 
 /// Plays the steps once the app has had `wait` to load, then quits the app.
 pub(crate) fn start(handle: AnyWindowHandle, steps_file: PathBuf, out: PathBuf, cx: &mut App) {
@@ -52,6 +54,8 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
         drive.error = Some(format!("making {}: {error}", out.display()));
         return drive;
     }
+    // Files to drop are named from the steps file's folder.
+    let folder = steps_file.parent().unwrap_or(Path::new("."));
     // Draw first, so the first click lands on what the window shows now.
     crate::app::present(handle, cx);
     for (index, step) in steps.iter().enumerate() {
@@ -64,14 +68,19 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
             Step::Menus(name) => save_menus(out, name).map(|()| drive.menus.push(name.clone())),
             Step::Menu(path) => choose_menu(path),
             Step::Tree(name) => save_tree(handle, out, name, cx).await.map(|()| drive.trees.push(name.clone())),
-            Step::Press(target) => press(handle, target, cx).await,
-            Step::Focus(target) => focus(handle, target, cx).await,
+            Step::Press(target) => act::press(handle, target, cx).await,
+            Step::Focus(target) => act::focus(handle, target, cx).await,
             Step::Until(until) => wait_for_node(handle, until, cx).await,
-            Step::Click(click) if click.node.is_some() => match click_point(handle, click, cx).await {
-                Ok(click) => play_input(handle, &Step::Click(click), cx),
-                Err(problem) => Err(problem),
-            },
-            Step::Drag(drag) => self::drag(handle, drag, cx).await,
+            Step::Click(click) => act::click(handle, click, cx).await,
+            Step::Hover(place) => act::hover(handle, place, cx).await,
+            Step::Unhover(target) => act::unhover(handle, target, cx).await,
+            Step::LongPress(press) => act::long_press(handle, press, cx).await,
+            Step::Scroll(scroll) => act::scroll(handle, scroll, cx).await,
+            Step::Drag(drag) => act::drag(handle, drag, cx).await,
+            Step::Clear(target) => act::set_value(handle, target, &NodeValue::Text(String::new()), cx).await,
+            Step::SetValue(set) => act::set_value(handle, &set.node, &set.value, cx).await,
+            Step::Choose(choose) => act::choose(handle, choose, cx).await,
+            Step::Drop(drop) => act::drop_files(handle, drop, folder, cx).await,
             step => play_input(handle, step, cx),
         };
         if let Err(problem) = played {
@@ -87,7 +96,7 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
     drive
 }
 
-fn play_input(handle: AnyWindowHandle, step: &Step, cx: &mut AsyncApp) -> Result<(), String> {
+pub(crate) fn play_input(handle: AnyWindowHandle, step: &Step, cx: &mut AsyncApp) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     if crate::native::play(handle, step, cx)? {
         return Ok(());
@@ -96,51 +105,13 @@ fn play_input(handle: AnyWindowHandle, step: &Step, cx: &mut AsyncApp) -> Result
         .unwrap_or_else(|error| Err(format!("the window is gone: {error}")))
 }
 
-/// Presses the left button at `from`, moves the pointer to `to` with it held,
-/// drawing a frame after each move so drag handlers registered on the way
-/// see the next one, and releases it there.
-async fn drag(handle: AnyWindowHandle, drag: &Drag, cx: &mut AsyncApp) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    if let Some(native) = crate::native::at(handle, drag.from.x, drag.from.y, cx)? {
-        use crate::mac::Mouse;
-        let flags = crate::native::flags(drag.modifiers.as_deref())?;
-        native.mouse(Mouse::Down, drag.from.x, drag.from.y, flags, 1);
-        for index in 1..=drag.moves {
-            frame(handle, cx).await;
-            let at = drag.at(index);
-            native.mouse(Mouse::Dragged, at.x, at.y, flags, 1);
-        }
-        frame(handle, cx).await;
-        native.mouse(Mouse::Up, drag.to.x, drag.to.y, flags, 1);
-        return Ok(());
-    }
-    let modifiers = modifiers(drag.modifiers.as_deref())?;
-    let from = point(px(drag.from.x), px(drag.from.y));
-    let button = MouseButton::Left;
-    dispatch(handle, PlatformInput::MouseMove(MouseMoveEvent { position: from, pressed_button: None, modifiers }), cx)?;
-    let down = MouseDownEvent { button, position: from, modifiers, click_count: 1, first_mouse: false };
-    dispatch(handle, PlatformInput::MouseDown(down), cx)?;
-    for index in 1..=drag.moves {
-        frame(handle, cx).await;
-        let at = drag.at(index);
-        let position = point(px(at.x), px(at.y));
-        dispatch(
-            handle,
-            PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(button), modifiers }),
-            cx,
-        )?;
-    }
-    frame(handle, cx).await;
-    let to = point(px(drag.to.x), px(drag.to.y));
-    dispatch(handle, PlatformInput::MouseUp(MouseUpEvent { button, position: to, modifiers, click_count: 1 }), cx)
-}
-
-async fn frame(handle: AnyWindowHandle, cx: &mut AsyncApp) {
+/// A short pause, then a frame, between the moves of a drag.
+pub(crate) async fn frame(handle: AnyWindowHandle, cx: &mut AsyncApp) {
     cx.background_executor().timer(DRAG_FRAME).await;
     crate::app::present(handle, cx);
 }
 
-fn dispatch(handle: AnyWindowHandle, event: PlatformInput, cx: &mut AsyncApp) -> Result<(), String> {
+pub(crate) fn dispatch(handle: AnyWindowHandle, event: PlatformInput, cx: &mut AsyncApp) -> Result<(), String> {
     cx.update_window(handle, |_, window, cx| {
         window.dispatch_event(event, cx);
     })
@@ -154,55 +125,8 @@ async fn save_tree(handle: AnyWindowHandle, out: &Path, name: &str, cx: &mut Asy
     tree.write(&path).map_err(|error| format!("writing {}: {error}", path.display()))
 }
 
-/// Presses a node, as VoiceOver does: GPUI runs its click handler.
-async fn press(handle: AnyWindowHandle, target: &Target, cx: &mut AsyncApp) -> Result<(), String> {
-    act(handle, target, "press", cx).await
-}
-
-/// Moves the keyboard focus to a node.
-async fn focus(handle: AnyWindowHandle, target: &Target, cx: &mut AsyncApp) -> Result<(), String> {
-    act(handle, target, "focus", cx).await
-}
-
-#[cfg(target_os = "macos")]
-async fn act(handle: AnyWindowHandle, target: &Target, action: &str, cx: &mut AsyncApp) -> Result<(), String> {
-    wake(handle, cx).await?;
-    cx.update_window(handle, |_, window, _| {
-        let accessibility = accessibility(window)?;
-        let node =
-            if action == "press" { accessibility.tree.find_shown(target)? } else { accessibility.tree.find(target)? };
-        if !node.can(action) {
-            let instead = if action == "press" { "; a click on it may work" } else { "" };
-            return Err(format!("{} can't take {action}{instead}", node.describe()));
-        }
-        match action {
-            "press" if !accessibility.press(node) => Err(format!("{} didn't take the press", node.describe())),
-            "press" => Ok(()),
-            _ => {
-                accessibility.focus(node);
-                Ok(())
-            }
-        }
-    })
-    .map_err(|error| format!("the window is gone: {error}"))?
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn act(_: AnyWindowHandle, _: &Target, _: &str, _: &mut AsyncApp) -> Result<(), String> {
-    Err(NO_TREE.into())
-}
-
-/// A click on a node, as a click at the middle of its frame.
-async fn click_point(handle: AnyWindowHandle, click: &Click, cx: &mut AsyncApp) -> Result<Click, String> {
-    let Some(target) = &click.node else {
-        return Ok(click.clone());
-    };
-    let (x, y) = read_tree(handle, cx, |tree| Ok(tree.find_shown(target)?.frame.center())).await?;
-    Ok(Click { x: Some(x), y: Some(y), node: None, ..click.clone() })
-}
-
 /// Waits until a node is in the tree, drawing a frame before each look.
-async fn wait_for_node(handle: AnyWindowHandle, until: &Until, cx: &mut AsyncApp) -> Result<(), String> {
+pub(crate) async fn wait_for_node(handle: AnyWindowHandle, until: &Until, cx: &mut AsyncApp) -> Result<(), String> {
     let start = Instant::now();
     let timeout = Duration::from_millis(until.timeout);
     loop {
@@ -220,18 +144,29 @@ async fn wait_for_node(handle: AnyWindowHandle, until: &Until, cx: &mut AsyncApp
 /// Reads the window's accessibility tree, with GPUI's views and source lines
 /// added, and answers from it.
 #[cfg(target_os = "macos")]
-async fn read_tree<T>(
+pub(crate) async fn read_tree<T>(
     handle: AnyWindowHandle,
     cx: &mut AsyncApp,
     answer: impl FnOnce(&Tree) -> Result<T, String>,
 ) -> Result<T, String> {
+    with_accessibility(handle, cx, |accessibility| answer(&accessibility.tree)).await
+}
+
+/// Reads the window's accessibility tree and acts on its elements, in the
+/// same turn of the run loop they're good for.
+#[cfg(target_os = "macos")]
+pub(crate) async fn with_accessibility<T>(
+    handle: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    answer: impl FnOnce(&crate::mac::Accessibility) -> Result<T, String>,
+) -> Result<T, String> {
     wake(handle, cx).await?;
-    cx.update_window(handle, |_, window, _| answer(&accessibility(window)?.tree))
+    cx.update_window(handle, |_, window, _| answer(&accessibility(window)?))
         .map_err(|error| format!("the window is gone: {error}"))?
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn read_tree<T>(
+pub(crate) async fn read_tree<T>(
     _: AnyWindowHandle,
     _: &mut AsyncApp,
     _: impl FnOnce(&Tree) -> Result<T, String>,
@@ -240,7 +175,7 @@ async fn read_tree<T>(
 }
 
 #[cfg(not(target_os = "macos"))]
-const NO_TREE: &str = "Slate reads the accessibility tree on macOS only";
+pub(crate) const NO_TREE: &str = "Slate reads the accessibility tree on macOS only";
 
 /// The tree as macOS reads it, with GPUI's record of it added.
 #[cfg(target_os = "macos")]
@@ -338,7 +273,7 @@ fn screencapture(window_id: u32, path: &Path) -> Result<(), String> {
     ))
 }
 
-/// Plays a key, mouse or resize step on the window.
+/// Plays a key, click, move or resize step on the window.
 fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
     match step {
         Step::Key(keys) => {
@@ -393,20 +328,6 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
                 cx,
             );
         }
-        Step::Scroll(scroll) => {
-            // GPUI's wheel delta moves the content: down the page is negative.
-            let delta = ScrollDelta::Pixels(point(px(-scroll.dx), px(-scroll.dy)));
-            let position = point(px(scroll.x), px(scroll.y));
-            window.dispatch_event(
-                PlatformInput::ScrollWheel(ScrollWheelEvent {
-                    position,
-                    delta,
-                    modifiers: Modifiers::default(),
-                    touch_phase: TouchPhase::Moved,
-                }),
-                cx,
-            );
-        }
         Step::Resize(to) => {
             // A person can't drag the window below the app's own minimum.
             let to = to.at_least(min_size(window)?);
@@ -414,7 +335,15 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
         }
         Step::Wait(_)
         | Step::Shot(_)
+        | Step::Hover(_)
+        | Step::Unhover(_)
+        | Step::LongPress(_)
+        | Step::Scroll(_)
         | Step::Drag(_)
+        | Step::Clear(_)
+        | Step::SetValue(_)
+        | Step::Choose(_)
+        | Step::Drop(_)
         | Step::Menu(_)
         | Step::Menus(_)
         | Step::Tree(_)
@@ -439,7 +368,7 @@ pub(crate) fn typed(character: char) -> Keystroke {
     Keystroke { modifiers: Modifiers { shift, ..Modifiers::default() }, key, key_char: Some(character.to_string()) }
 }
 
-fn modifiers(text: Option<&str>) -> Result<Modifiers, String> {
+pub(crate) fn modifiers(text: Option<&str>) -> Result<Modifiers, String> {
     let Some(text) = text else {
         return Ok(Modifiers::default());
     };
