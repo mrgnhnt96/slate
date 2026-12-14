@@ -18,7 +18,7 @@ use slate::wire::{ENV_PORT, ENV_TOKEN};
 
 use crate::client::{Client, Failure};
 use crate::report::{Problem, Reporter, Saved, SavedKind, Status, TestReport, millis};
-use crate::run::{Item, Options, Shots, Test};
+use crate::run::{Around, Item, Options, Shots, Span, Test};
 use crate::shoot::{App, launch as launch_app, to_points};
 
 /// The app to launch for each test, and how long to give it.
@@ -47,7 +47,8 @@ pub fn play<W: Write>(
     if let Ok(Launched::Serving(client, app)) = launched {
         // The app draws while it loads; the steps start once that's done.
         std::thread::sleep(Duration::from_millis(launch.wait));
-        let report = crate::run::play(&client, test, dir, out, options, reporter);
+        let report =
+            crate::run::play(&client, test, dir, out, options, reporter, &mut Around::alone(&mut || Span::Run));
         drop(app);
         return report;
     }
@@ -55,12 +56,14 @@ pub fn play<W: Write>(
     reporter.test_start(&test.name, Some(&test.file));
     let result = launched.and_then(|launched| match launched {
         Launched::Serving(..) => unreachable!("played above"),
-        // The app plays only the steps it does itself; record, compare and
-        // value lines are slate's, over a server.
-        Launched::Played(..) if test.records() || test.compares() => Err(format!(
+        // The app plays only the steps it does itself; record, compare,
+        // value lines and before and after blocks are slate's, over a server.
+        Launched::Played(..) if test.records() || test.compares() || !test.hooks.is_empty() => Err(format!(
             "{}: its {} need the app's server, and {} didn't serve",
             test.file,
-            if test.has_flow() {
+            if !test.hooks.is_empty() {
+                "before and after blocks"
+            } else if test.has_flow() {
                 "calls and blocks (for, retry, timeout, on error, precondition)"
             } else if test.has_values() {
                 "value lines (let, and the lines that use values)"

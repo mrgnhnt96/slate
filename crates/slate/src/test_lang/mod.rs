@@ -101,6 +101,10 @@ pub struct File {
     pub tests: Vec<Test>,
     /// The `fn` blocks its tests call.
     pub functions: Vec<Function>,
+    /// The `before` and `after` blocks its tests play in, outermost first:
+    /// the global file's, then the imported files' (a file's imports before
+    /// it), then its own.
+    pub hooks: Vec<Hook>,
     /// The screens, fields and aliases each line names, by line: the names
     /// are put into its selectors as the file is read, so this is what's left
     /// to say which was meant.
@@ -144,6 +148,52 @@ pub struct Function {
     /// The file it's in, when that's one the file read imports: its lines'
     /// numbers are that file's.
     pub from: Option<Arc<Imported>>,
+}
+
+/// `before all {`, `before each {`, `after each {` or `after all {`: lines
+/// played around a file's tests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hook {
+    pub when: When,
+    /// The line `before` or `after` is on.
+    pub line: usize,
+    pub lines: Vec<Line>,
+    /// The file it's in, when that's one the file read imports: its lines'
+    /// numbers are that file's.
+    pub from: Option<Arc<Imported>>,
+    /// From the global file, or a file it imports: its `all` blocks go
+    /// around the whole run, not each file's tests.
+    pub global: bool,
+}
+
+/// When a hook plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    /// Before the first of the tests it goes around.
+    BeforeAll,
+    /// Before each test.
+    BeforeEach,
+    /// After each test, passed or not.
+    AfterEach,
+    /// After the last of the tests it goes around.
+    AfterAll,
+}
+
+impl When {
+    /// As a file writes it: `before each`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            When::BeforeAll => "before all",
+            When::BeforeEach => "before each",
+            When::AfterEach => "after each",
+            When::AfterAll => "after all",
+        }
+    }
+
+    /// Whether it plays around each test, and sees it as `test`.
+    pub fn each(self) -> bool {
+        matches!(self, When::BeforeEach | When::AfterEach)
+    }
 }
 
 /// A file another imports, as its functions keep it.
@@ -352,6 +402,8 @@ pub fn parse_with(name: &str, text: &str, global: Option<Source>, loader: &mut d
 struct Library {
     defs: Defs,
     functions: Vec<Function>,
+    /// Its hooks and its imports', outermost first.
+    hooks: Vec<Hook>,
     /// Its problems, each `name:line:column: …`. What it defines still
     /// counts, so a file that imports it is told of them once, at the import.
     problems: Vec<String>,
@@ -397,8 +449,13 @@ impl Importer<'_> {
             .into_iter()
             .map(|function| Function { from: function.from.or_else(|| Some(from.clone())), ..function })
             .collect();
+        let hooks = file
+            .hooks
+            .into_iter()
+            .map(|hook| Hook { from: hook.from.or_else(|| Some(from.clone())), ..hook })
+            .collect();
         let problems = errors.iter().map(|error| format!("{name}:{error}")).collect();
-        let library = Ok(Rc::new(Library { defs, functions, problems }));
+        let library = Ok(Rc::new(Library { defs, functions, hooks, problems }));
         self.read.insert(name, library.clone());
         library
     }
@@ -414,11 +471,13 @@ fn read(
 ) -> (File, Defs, Vec<Error>) {
     let mut first = Reader::new(text, Defs::of(library.clone()));
     let mut imported = Vec::new();
+    let mut hooks = Vec::new();
     if let Some(global) = global {
         let name = global.name.clone();
         let problems = match importer.library(global) {
             Ok(found) => {
                 imported.extend(found.functions.iter().cloned());
+                hooks.extend(found.hooks.iter().map(|hook| Hook { global: true, ..hook.clone() }));
                 let mut problems = found.problems.clone();
                 problems.extend(first.defs.import(&found.defs));
                 problems
@@ -432,12 +491,13 @@ fn read(
     }
     // What the file imports, then its own screens, aliases and functions,
     // for every test to use.
-    first.imports(importer, &mut imported);
+    first.imports(importer, &mut imported, &mut hooks);
     first.lines = text.lines().enumerate().peekable();
     first.definitions();
     let mut reader = Reader::new(text, first.defs);
     reader.errors = first.errors;
-    let mut file = File { app: None, tests: Vec::new(), functions: Vec::new(), names: BTreeMap::new() };
+    let mut file =
+        File { app: None, tests: Vec::new(), functions: Vec::new(), hooks: Vec::new(), names: BTreeMap::new() };
     while let Some(mut cursor) = reader.next_line() {
         match cursor.peek_word() {
             // Read already.
@@ -461,6 +521,16 @@ fn read(
             Some("fn") => {
                 if let Some(function) = reader.function(cursor) {
                     file.functions.push(function);
+                }
+            }
+            Some("before" | "after") => {
+                if let Some(hook) = reader.hook(cursor) {
+                    if let Some(first) = file.hooks.iter().find(|other| other.when == hook.when) {
+                        let message =
+                            format!("a file has one {} block, and it's on line {}", hook.when.as_str(), first.line);
+                        reader.errors.push(reader.line_error(hook.line, message));
+                    }
+                    file.hooks.push(hook);
                 }
             }
             Some("test") => {
@@ -492,7 +562,9 @@ fn read(
                 let error = if cursor.code() == "}" {
                     cursor.error("this } closes nothing")
                 } else {
-                    cursor.expected("a test (test \"name\" {), the app block (app {), fn, screen, alias or import")
+                    cursor.expected(
+                        "a test (test \"name\" {), the app block (app {), fn, screen, alias, import, or before or after (before each {)",
+                    )
                 };
                 reader.errors.push(error);
             }
@@ -502,6 +574,8 @@ fn read(
         reader.errors.push(reader.line_error(line, message));
     }
     file.functions.extend(imported);
+    hooks.append(&mut file.hooks);
+    file.hooks = hooks;
     file.names = reader.defs.refs.used();
     reader.errors.sort_by_key(|error| (error.line, error.column));
     reader.errors.dedup();
@@ -693,8 +767,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Before the rest: each `import "path"`, its file read and what it
-    /// defines taken in, its functions put in `functions`.
-    fn imports(&mut self, importer: &mut Importer, functions: &mut Vec<Function>) {
+    /// defines taken in, its functions put in `functions` and its hooks in
+    /// `hooks`.
+    fn imports(&mut self, importer: &mut Importer, functions: &mut Vec<Function>, hooks: &mut Vec<Hook>) {
         while let Some(mut cursor) = self.next_line() {
             if cursor.peek_word() != Some("import") {
                 if starts_block(cursor.code()) {
@@ -727,6 +802,14 @@ impl<'a> Reader<'a> {
                                 .cloned()
                                 .collect::<Vec<_>>(),
                         );
+                        // A file imported twice plays its hooks once.
+                        let new: Vec<Hook> = found
+                            .hooks
+                            .iter()
+                            .filter(|hook| !hooks.iter().any(|had| had.when == hook.when && had.from == hook.from))
+                            .cloned()
+                            .collect();
+                        hooks.extend(new);
                         let mut problems = found.problems.clone();
                         problems.extend(self.defs.import(&found.defs));
                         problems
@@ -763,7 +846,7 @@ impl<'a> Reader<'a> {
                     self.skip_block();
                     Ok(())
                 }
-                Some("test" | "app") => {
+                Some("test" | "app" | "before" | "after") => {
                     self.skip_block();
                     Ok(())
                 }
@@ -898,6 +981,44 @@ impl<'a> Reader<'a> {
             }
         });
         fields
+    }
+
+    /// `before each {` and the like, and its lines. The `each` ones know the
+    /// test they play around as `test`.
+    fn hook(&mut self, mut cursor: Cursor<'a>) -> Option<Hook> {
+        let line = cursor.line();
+        let before = cursor.eat("before");
+        if !before {
+            cursor.expect("after").ok()?;
+        }
+        let when = match (before, cursor.peek_word()) {
+            (true, Some("all")) => When::BeforeAll,
+            (true, Some("each")) => When::BeforeEach,
+            (false, Some("each")) => When::AfterEach,
+            (false, Some("all")) => When::AfterAll,
+            _ => {
+                let word = if before { "before" } else { "after" };
+                let error = cursor.expected(&format!("all or each after {word}, like {word} each {{"));
+                self.errors.push(error);
+                self.skip_block();
+                return None;
+            }
+        };
+        cursor.eat(if matches!(when, When::BeforeAll | When::AfterAll) { "all" } else { "each" });
+        if !self.open(&mut cursor, when.as_str()) {
+            self.skip_block();
+            return None;
+        }
+        let mut names = Names::default();
+        if when.each() {
+            names.add("test");
+        }
+        let what = format!("this {} block", when.as_str());
+        let lines = self.lines(line, &what, &mut Ctx { names, handler: false });
+        if let Err((line, message)) = statement::check_names(&lines) {
+            self.errors.push(self.line_error(line, message));
+        }
+        Some(Hook { when, line, lines, from: None, global: false })
     }
 
     /// `fn name(param, param = default) {` and its lines.
@@ -1160,7 +1281,8 @@ impl<'a> Reader<'a> {
 
 /// Whether a line starts a block that goes at the top of a file.
 fn starts_block(code: &str) -> bool {
-    matches!(code.split_whitespace().next(), Some("test" | "app" | "fn" | "screen")) && code.ends_with('{')
+    matches!(code.split_whitespace().next(), Some("test" | "app" | "fn" | "screen" | "before" | "after"))
+        && code.ends_with('{')
 }
 
 /// `name(param, param = default)`, after `fn`: where the name is, the name
@@ -1336,6 +1458,8 @@ fn app_line(app: &mut App, cursor: &mut Cursor) -> Result<(), Error> {
 
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod hook_tests;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]
