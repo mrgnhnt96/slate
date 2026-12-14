@@ -367,7 +367,9 @@ pub fn play<W: Write>(
                             }
                         }
                     }
-                    Item::Step(step) => remote::play_step(client, step, dir).map_err(|problem| problem.of_step(step)),
+                    Item::Step(step) => {
+                        remote::play_step(client, &sent(step, &test.path), dir).map_err(|problem| problem.of_step(step))
+                    }
                     Item::Record { name, encoding } => {
                         let encoding = encoding.unwrap_or(options.encoding);
                         let path = dir.join(format!("{name}.{}", encoding.extension()));
@@ -418,6 +420,21 @@ pub fn play<W: Write>(
     report
 }
 
+/// A step as it goes to the server: the files a `drop` names are named from
+/// the test file's folder, wherever the app runs from.
+fn sent(step: &Step, test_file: &Path) -> Step {
+    let Step::Drop(drop) = step else {
+        return step.clone();
+    };
+    let folder = test_file.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let mut drop = drop.clone();
+    for path in &mut drop.paths {
+        *path = folder.join(&*path).to_string_lossy().into_owned();
+    }
+    Step::Drop(drop)
+}
+
 /// Before the steps: the app answers, does every act form the steps need,
 /// and the folder for what they save is there. Gives which app answered.
 fn prepare(client: &Client, test: &Test, dir: &Path) -> Result<Info, (Option<usize>, Problem)> {
@@ -464,7 +481,8 @@ enum Worker {
         /// Milliseconds to give an app just launched before its first test.
         wait: u64,
     },
-    /// An app launched for each test that plays the steps itself.
+    /// An app launched for each test, driven over its server when it
+    /// serves, or playing the steps itself when it doesn't.
     Launch(Launch),
 }
 
@@ -479,15 +497,7 @@ impl Worker {
     ) -> TestReport {
         match self {
             Worker::Server { client, .. } => play(client, test, dir, out, options, reporter),
-            Worker::Launch(launch) => {
-                reporter.test_start(&test.name, Some(&test.file));
-                let report = crate::drive::play(launch, test, dir, out);
-                for step in &report.steps {
-                    reporter.step(&test.name, step);
-                }
-                reporter.test_end(&report);
-                report
-            }
+            Worker::Launch(launch) => crate::drive::play(launch, test, dir, out, options, reporter),
         }
     }
 }
@@ -530,30 +540,6 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
         wait: settings.wait.value,
         timeout: settings.test.value,
     });
-    if launch.is_some() {
-        let records = tests.iter().find(|test| test.records()).map(|test| test.file.as_str());
-        if let Some(file) = records.or(record.then_some("--record")) {
-            return Err(Exit::config(format!(
-                "{file}: recording needs an app's server: drive with --to, or name the app in slate.toml"
-            )));
-        }
-        if let Some(test) = tests.iter().find(|test| test.compares()) {
-            return Err(Exit::config(format!(
-                "{}: comparing needs an app's server: drive with --to, or name the app in slate.toml",
-                test.file
-            )));
-        }
-        if args.update_baselines {
-            return Err(Exit::config(
-                "--update-baselines needs an app's server: drive with --to, or name the app in slate.toml",
-            ));
-        }
-        if shots == Shots::Every {
-            return Err(Exit::config(
-                "--shots every needs an app's server: drive with --to, or name the app in slate.toml",
-            ));
-        }
-    }
     let count = settings.parallel.value.clamp(1, tests.len().max(1));
     // Held to the end of the run: an instance's lease, and the app with it
     // when it isn't kept.
@@ -722,7 +708,9 @@ pub fn check(paths: &[PathBuf]) -> Result<Code, Exit> {
                 let steps = test.lines.len();
                 println!("✓ {} ({steps} step{})", file.display(), if steps == 1 { "" } else { "s" });
                 if let Err(problem) = server_ready(&test) {
-                    println!("  note: {problem} (fine in an app slate launches, not with --to)");
+                    println!(
+                        "  note: {problem} (an app slate launches plays it itself, with no step times; not with --to)"
+                    );
                 }
             }
             Err(problem) => {
@@ -736,7 +724,7 @@ pub fn check(paths: &[PathBuf]) -> Result<Code, Exit> {
 }
 
 /// Whether each step's selectors can go to an app's server as refs (`remote::selectors`).
-fn server_ready(test: &Test) -> Result<(), String> {
+pub(crate) fn server_ready(test: &Test) -> Result<(), String> {
     for (index, line) in test.lines.iter().enumerate() {
         if let Item::Step(step) = &line.item {
             let body = serde_json::to_value(step).map_err(|error| error.to_string())?;
@@ -773,6 +761,18 @@ mod tests {
             lines: parse(text).unwrap(),
             expanded: None,
         }
+    }
+
+    #[test]
+    fn files_to_drop_go_named_from_the_test_files_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(dir.path()).unwrap();
+        let step: Step =
+            serde_json::from_value(json!({"drop": {"paths": ["files/a.md", "/b.txt"], "node": "files"}})).unwrap();
+        let Step::Drop(drop) = sent(&step, &dir.path().join("t.json")) else { panic!("a drop") };
+        assert_eq!(drop.paths, [folder.join("files/a.md").to_string_lossy().into_owned(), "/b.txt".to_owned()]);
+        let press = Step::Press(slate::tree::Target::Id("send".into()));
+        assert_eq!(sent(&press, Path::new("t.json")), press);
     }
 
     fn options(shots: Shots) -> Options {

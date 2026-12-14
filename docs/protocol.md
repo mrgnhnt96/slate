@@ -2,7 +2,7 @@
 
 The rules an app's built-in Slate server follows, so that `slate` can read and drive a Flutter app on a phone and a GPUI app on a Mac the same way: what each endpoint takes and returns, when the server may open a port, and how the computer launches an app with a token and reaches it.
 
-This page is the spec that the Flutter package, the GPUI server and the `slate` client are built to. None of them serve it yet. Where this page and the code disagree once they ship, one of them is a bug.
+This page is the spec that the Flutter package, the GPUI server and the `slate` client are built to. A GPUI app built in debug serves it from `slate::attach` (`crates/slate/src/server.rs`); release GPUI builds and the Flutter package don't yet. Where this page and the code disagree, one of them is a bug.
 
 **Contents:** [Where the server listens](#where-the-server-listens) · [When the server turns on](#when-the-server-turns-on) · [Launch an app with a token](#launch-an-app-with-a-token) · [Requests](#requests) · [Nodes](#nodes) · [Targets](#targets) · [`GET /info`](#get-info) · [`GET /tree`](#get-tree) · [`POST /act`](#post-act) · [`POST /wait`](#post-wait) · [`GET /shot`](#get-shot) · [Errors](#errors) · [How `slate drive` uses it](#how-slate-drive-uses-it) · [Versions](#versions) · [Launching store builds](#launching-store-builds-with-a-token) · [Limits](#limits)
 
@@ -180,7 +180,7 @@ A node is one element of the app's accessibility tree, in the shape `crates/slat
 
 | Field | Type | What it is | GPUI | Flutter |
 | --- | --- | --- | --- | --- |
-| `ref` | integer | The server's handle for the node, for [targets](#targets). Valid for the tree it came from. | AccessKit `NodeId` | `SemanticsNode.id` |
+| `ref` | integer | The server's handle for the node, for [targets](#targets). Valid for the tree it came from. | AccessKit `NodeId`; a node GPUI's record doesn't pair gets one from the order it was read in | `SemanticsNode.id` |
 | `role` | string | What the node is, as an AccessKit role name: `Button`, `Label`, `TextInput`. | The GPUI `Role` | Mapped, in [Flutter roles](#flutter-roles) |
 | `mac_role` | string, optional | macOS's accessibility role without `AX`: `StaticText`. | Always | Never |
 | `id` | string, optional | The app's own id for it. | `.accessibility_id(...)` | `Semantics(identifier: ...)` |
@@ -213,7 +213,7 @@ The node actions, and the Flutter `SemanticsAction` each comes from:
 | `show` | `showOnScreen` | Scrolls its ancestors until it's in view. |
 | `increase`, `decrease` | `increase`, `decrease` | Moves a slider or stepper one step. |
 
-`tree.rs` already has every field here except `ref` and `hint`, and the actions other than `press` and `focus`; those, and `mac_role` becoming optional, come with the servers. The Mac reader doesn't fill `selected`, `expanded` or `hidden` yet. The `rev` and `window` of a tree response wrap the existing `nodes`.
+`tree.rs` has every field here except `hint`, and the actions other than `press` and `focus`; those, and `mac_role` becoming optional, come with the servers. The Mac reader doesn't fill `selected`, `expanded` or `hidden` yet. The `rev` and `window` of a tree response wrap the existing `nodes`.
 
 ### Flutter roles
 
@@ -255,7 +255,7 @@ no node is "archive"
 
 A steps file's third form, a selector (`{"select": "row in #inbox first"}`, in the [README's selector table](../README.md#selectors)), never goes to the server, which answers it with `400 bad_request`. `slate` reads [`GET /tree`](#get-tree), picks the node with the selector on the computer, and sends its `ref`. The language then lives in one place, the `slate` crate, and the Flutter package doesn't need its own copy.
 
-A `ref` names a node in the tree with the `rev` it came from. A server that can tell the node is still the same one accepts the `ref` in a later tree too. One that can't, or whose node has gone, answers `409 stale`, and `slate` reads the tree again and picks again, once.
+A `ref` names a node in the tree with the `rev` it came from. A server that can tell the node is still the same one accepts the `ref` in a later tree too. One that can't, or whose node has gone, answers `409 stale`, and `slate` reads the tree again and picks again, once. A GPUI server keeps an AccessKit id good for as long as the node lives; a ref it gave from read order (2^52 and up) is good only while `rev` stays the same.
 
 ## `GET /info`
 
@@ -421,7 +421,7 @@ Returns a PNG of the window as it is now, in device pixels.
 curl -H "Authorization: Bearer $TOKEN" -o shot.png http://127.0.0.1:7528/shot
 ```
 
-The body is `image/png`. The header `Slate-Scale` gives the pixels per point, so `slate` can scale the image to points as it does for a `shot` step today. A GPUI app built with the `render` feature draws the window as it does for `slate shoot`; one built without it can't capture itself and answers `501 unsupported`. A Flutter app draws its root layer, which leaves out platform views such as web views and maps; they come out blank.
+The body is `image/png`. The header `Slate-Scale` gives the pixels per point, so `slate` can scale the image to points as it does for a `shot` step today. A GPUI app built with the `render` feature draws the window as it does for `slate shoot`; one built without it, or whose render fails, takes the window with `screencapture -l` from inside the app, and answers `501 unsupported` only when that fails too. A Flutter app draws its root layer, which leaves out platform views such as web views and maps; they come out blank.
 
 ## Errors
 
@@ -448,7 +448,7 @@ Every error is a JSON body with an HTTP status:
 | 422 | `disabled` | The node is disabled. | Wait for it to be enabled. |
 | 422 | `out_of_view` | The node's middle is outside the window or scrolled out of a scroll area. | `show` it or scroll to it first. |
 | 422 | `failed` | The app turned the action down, such as a menu item that's disabled or not there. The message says why. | Read the message. |
-| 501 | `unsupported` | This server doesn't do that act form, or can't take a shot (a GPUI app built without `render`). | Check `act` in [`GET /info`](#get-info). For a shot, `slate` falls back to `screencapture`. |
+| 501 | `unsupported` | This server doesn't do that act form, or can't take a shot. | Check `act` in [`GET /info`](#get-info). |
 | 500 | `internal` | The server failed. | Report it with the message. |
 
 ## How `slate drive` uses it
@@ -465,7 +465,9 @@ Steps files stay as they are. `slate drive` launches the app with a token, a por
 | `shot` | `GET /shot`; `slate` saves it as `<out>/<name>.png`, scaled to points |
 | `tree` | `GET /tree`; `slate` saves its `nodes` as `<out>/<name>.json`, without `rev` and `window` |
 
-When the steps are done or one fails, `slate` writes `drive.json` itself, with the same fields as today, and stops the app. `SLATE_STEPS` and `SLATE_OUT` stay readable by the app, so a steps file still plays the old way while the server is being built.
+When the steps are done or one fails, `slate` writes the [run report](../README.md#run-reports) and stops the app.
+
+`slate drive -- <app>` sets `SLATE_STEPS` and `SLATE_OUT` too, and plays over the server only when the steps file has no selector in a scroll's `until` or a choose's `option`. An app launched with `SLATE_TOKEN` that serves skips `SLATE_STEPS`; one that doesn't serve, a release build or one built with an older `slate`, plays the steps itself as before. `slate` drives whichever answers first, and a test the app played itself says in the report that it has no step times or failure shot, and no recording.
 
 ## Versions
 

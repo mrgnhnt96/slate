@@ -9,13 +9,16 @@ publish.workspace = true
 default = ["gpui"]
 # The part an app calls: hide the window and take the shot. Without it the
 # crate is only the protocol the `slate` command shares with the app.
-gpui = ["dep:gpui-kit", "dep:image"]
+gpui = ["dep:gpui-kit", "dep:image", "dep:async-channel"]
 # Capture inside the app with GPUI's Window::render_to_image (Metal, no Screen
 # Recording permission), with the web views the app hosts drawn in by WebKit. It needs GPUI's test-support feature; without it the
 # `slate` command falls back to `screencapture -l`.
 render = ["gpui", "gpui-kit/test-support"]
 
 [dependencies]
+# Hands the in-app server's requests from its thread to GPUI's main thread.
+# Already in the apps' lock files through GPUI.
+async-channel = { version = "2", optional = true }
 gpui-kit = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 regex.workspace = true

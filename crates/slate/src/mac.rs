@@ -405,6 +405,26 @@ fn string(text: Id) -> String {
     }
 }
 
+/// The main bundle's `CFBundleIdentifier`, `CFBundleName`,
+/// `CFBundleShortVersionString` and `CFBundleVersion`, each empty when the
+/// app has no `Info.plist` or doesn't set it, like an example run by Cargo.
+pub fn bundle_info() -> [String; 4] {
+    // SAFETY: the main bundle and its info dictionary live as long as the
+    // app; `objectForInfoDictionaryKey:` gives nil or an object it owns.
+    unsafe {
+        let bundle: Id = msg_send![class!(NSBundle), mainBundle];
+        let value = |key: &str| -> String {
+            if bundle.is_null() {
+                return String::new();
+            }
+            let value: Id = msg_send![bundle, objectForInfoDictionaryKey: ns_string(key)];
+            let is_string: BOOL = if value.is_null() { NO } else { msg_send![value, isKindOfClass: class!(NSString)] };
+            if is_string == YES { string(value) } else { String::new() }
+        };
+        ["CFBundleIdentifier", "CFBundleName", "CFBundleShortVersionString", "CFBundleVersion"].map(value)
+    }
+}
+
 fn ns_string(text: &str) -> Id {
     let text = CString::new(text.replace('\0', "")).expect("no NUL is left");
     // SAFETY: `stringWithUTF8String:` copies the C string.

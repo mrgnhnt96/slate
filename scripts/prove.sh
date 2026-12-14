@@ -175,7 +175,7 @@ watched drive-checks target/release/slate drive --steps crates/slate/examples/he
 
 echo "an until that runs out says what it saw:"
 if target/release/slate drive --steps crates/slate/examples/hello.checks-miss.json \
-  --out "$out/drive-checks-miss" --size 800x500 --wait 0 -- "$out/render/hello" 2> "$out/drive-checks-miss.log"; then
+  --out "$out/drive-checks-miss" --size 800x500 --wait 0 -- "$out/render/hello" > "$out/drive-checks-miss.log" 2>&1; then
   echo "FAIL: the until for a node that isn't there didn't fail" >&2
   exit 1
 fi

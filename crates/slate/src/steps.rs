@@ -1044,7 +1044,7 @@ impl Step {
         }
     }
 
-    fn check(&self) -> Result<(), String> {
+    pub(crate) fn check(&self) -> Result<(), String> {
         let modifiers = |text: &Option<String>| text.as_deref().map(Modifiers::parse).transpose().map(drop);
         match self {
             Step::Key(keys) if keys.split_whitespace().next().is_none() => Err("no keys to press".into()),
