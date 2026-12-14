@@ -41,10 +41,14 @@
 //! GPUI builds with AccessKit for VoiceOver, and press, focus, click or wait
 //! for them by accessibility id or role and label ([`tree`]), or by a
 //! selector like `row in #inbox :has(#unread-dot) first` ([`select`]).
+//! An `expect` step checks a node once and an `until` step waits for it:
+//! that it's enabled, focused, holds some text, has a number in a range, or
+//! that a target matches so many nodes ([`check`]).
 //!
 //! All the unsafe code (the AppKit calls) lives in this crate, so apps can
 //! keep `unsafe_code = "forbid"`.
 
+pub mod check;
 pub mod keys;
 pub mod menus;
 pub mod protocol;

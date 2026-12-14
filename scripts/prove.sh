@@ -11,7 +11,11 @@
 # checks the tree it saved shows what the steps did, and a third time with
 # crates/slate/examples/hello.actions.json (hover, double, right and % clicks,
 # long press, unhover, set and clear values, a dropdown, a drag between nodes,
-# a file drop and scrolls, all by node). While each run goes, it asks System Events for the frontmost app every
+# a file drop and scrolls, all by node), and a fourth with
+# crates/slate/examples/hello.checks.json (expect and until on states, text,
+# counts and numbers), then crates/slate/examples/hello.checks-miss.json, an
+# until that must time out naming the nodes nearest what it waited for.
+# While each run goes, it asks System Events for the frontmost app every
 # 100 ms and fails if the example ever becomes frontmost (it reports any other
 # change, which comes from some other app), and it checks with CGWindowList
 # that the window sits below the desktop.
@@ -165,4 +169,19 @@ if ! grep -A3 '"id": "message"' "$out/drive-actions/after.json" | grep -q '"valu
   echo "FAIL: drive-actions/after.json doesn't show the field's text set by node" >&2
   exit 1
 fi
-echo "ok: $out/render.png, $out/screencapture.png and the shots in $out/drive, $out/drive-screencapture, $out/drive-nodes and $out/drive-actions"
+echo "drive the checks (expect and until: states, text, counts and numbers):"
+watched drive-checks target/release/slate drive --steps crates/slate/examples/hello.checks.json \
+  --out "$out/drive-checks" --size 800x500 --wait 0 -- "$out/render/hello"
+
+echo "an until that runs out says what it saw:"
+if target/release/slate drive --steps crates/slate/examples/hello.checks-miss.json \
+  --out "$out/drive-checks-miss" --size 800x500 --wait 0 -- "$out/render/hello" 2> "$out/drive-checks-miss.log"; then
+  echo "FAIL: the until for a node that isn't there didn't fail" >&2
+  exit 1
+fi
+if ! grep -q 'no node is "clickr" after 600 ms; nearest: Button "Clicked 0 times" (id "clicker")' "$out/drive-checks-miss.log"; then
+  echo "FAIL: the until's timeout doesn't name the nearest node:" >&2
+  cat "$out/drive-checks-miss.log" >&2
+  exit 1
+fi
+echo "ok: $out/render.png, $out/screencapture.png and the shots in $out/drive, $out/drive-screencapture, $out/drive-nodes, $out/drive-actions and $out/drive-checks"

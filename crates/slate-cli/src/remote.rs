@@ -4,15 +4,18 @@
 //!
 //! Selectors never go to the server: `slate` reads `GET /tree`, picks the
 //! node on the Mac and sends its `ref`, and waits on one by watching the
-//! tree's `rev`.
+//! tree's `rev`. Checks don't either: an `expect` reads the tree once and an
+//! `until` with a condition reads it each time it changes, checking it on
+//! the Mac ([`slate::check`]).
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use serde_json::{Value, json};
+use slate::check::{self, Check, Condition, Miss};
 use slate::select::Selector;
-use slate::steps::{Step, Until};
+use slate::steps::{POLL, Step, Until};
 use slate::tree::{Target, Tree};
 use slate::wire::Info;
 
@@ -22,9 +25,10 @@ use crate::shoot::to_points;
 use crate::{ActArgs, ShotArgs, TreeArgs};
 
 /// The steps that aren't act forms, and the command or step to use instead.
-const NOT_ACTS: [(&str, &str); 4] = [
+const NOT_ACTS: [(&str, &str); 5] = [
     ("wait", "a wait is the client's own sleep; put it in a steps file for slate drive --to"),
     ("until", "use an until step in a steps file for slate drive --to"),
+    ("expect", "use an expect step in a steps file for slate drive --to, or check slate tree"),
     ("shot", "use slate shot"),
     ("tree", "use slate tree"),
 ];
@@ -119,29 +123,46 @@ pub fn act(client: &Client, body: &Value) -> Result<Value, String> {
     unreachable!("the second attempt returns")
 }
 
-/// Waits for a node: a selector by watching the tree, any other target on
-/// the server with `POST /wait`.
+/// Waits for what `until` waits for. A node by id, or by role and label,
+/// waits on the server with `POST /wait`; a selector or a condition is
+/// checked on the Mac against `GET /tree`, again each time the tree changes
+/// and at least every [`POLL`].
 pub fn until(client: &Client, until: &Until) -> Result<(), String> {
-    let Target::Select(selector) = &until.node else {
+    if until.condition == Condition::Exists && !matches!(until.node, Target::Select(_)) {
         let body = json!({ "node": until.node, "timeout": until.timeout });
-        return client.wait(&body).map(drop).map_err(String::from);
-    };
+        return match client.wait(&body) {
+            Ok(_) => Ok(()),
+            Err(failure) if failure.code() == Some("timeout") => {
+                let nearest =
+                    client.tree().map(|answer| check::nearest(&until.node, &answer.tree())).unwrap_or_default();
+                let miss = Miss { reason: format!("no node is {}", until.node.describe()), nearest };
+                Err(miss.after(until.timeout))
+            }
+            Err(failure) => Err(failure.into()),
+        };
+    }
     let deadline = Instant::now() + Duration::from_millis(until.timeout);
     loop {
         let answer = client.tree()?;
-        if !answer.tree().select(selector).is_empty() {
+        let Err(miss) = until.evaluate(&answer.tree()) else {
             return Ok(());
-        }
+        };
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(format!("no node is {selector} after {} ms", until.timeout));
+            return Err(miss.after(until.timeout));
         }
-        match client.wait(&json!({ "changed": answer.rev, "timeout": left.as_millis() as u64 })) {
+        let look = left.min(POLL).as_millis().max(1) as u64;
+        match client.wait(&json!({ "changed": answer.rev, "timeout": look })) {
             Ok(_) => {}
             Err(failure) if failure.code() == Some("timeout") => {}
             Err(failure) => return Err(failure.into()),
         }
     }
+}
+
+/// Checks a node once, against the tree as the server reads it now.
+pub fn expect(client: &Client, check: &Check) -> Result<(), String> {
+    check.evaluate(&client.tree()?.tree()).map_err(|miss| miss.to_string())
 }
 
 /// `GET /shot`, scaled from device pixels to points.
@@ -213,6 +234,7 @@ fn play_step(client: &Client, step: &Step, out: &Path, saved: &mut Vec<String>) 
     match step {
         Step::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
         Step::Until(wanted) => until(client, wanted)?,
+        Step::Expect(check) => expect(client, check)?,
         Step::Shot(name) => {
             let image = shot(client)?;
             let path = save(name, "png", saved);
@@ -412,7 +434,7 @@ mod tests {
     fn until_waits_on_the_server_for_ids_and_on_the_tree_for_selectors() {
         let fake = server(&[]);
         let client = Client::new(fake.port, "t");
-        until(&client, &Until { node: Target::Id("send".into()), timeout: 900 }).unwrap();
+        until(&client, &Until::exists(Target::Id("send".into()), 900)).unwrap();
         assert_eq!(fake.lines(), [r#"POST /wait {"node":"send","timeout":900}"#]);
 
         let revs = Mutex::new(vec![12, 13]);
@@ -429,7 +451,7 @@ mod tests {
             _ => Reply::json(200, json!({"rev": 13})),
         });
         let client = Client::new(fake.port, "t");
-        let wanted = Until { node: Target::Select("listitem in #inbox".parse().unwrap()), timeout: 5000 };
+        let wanted = Until::exists(Target::Select("listitem in #inbox".parse().unwrap()), 5000);
         until(&client, &wanted).unwrap();
         let lines = fake.lines();
         assert_eq!(lines[0], "GET /tree");
@@ -444,10 +466,65 @@ mod tests {
             _ => Reply::error(408, "timeout", "the tree didn't change"),
         });
         let client = Client::new(fake.port, "t");
-        let wanted = Until { node: Target::Select("#archive".parse().unwrap()), timeout: 100 };
+        let wanted = Until::exists(Target::Select("#archive".parse().unwrap()), 100);
         let started = Instant::now();
         assert_eq!(until(&client, &wanted).unwrap_err(), "no node is #archive after 100 ms");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn until_a_node_by_id_that_never_shows_names_the_nearest() {
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /tree" => Reply::json(200, fake::tree()),
+            _ => Reply::error(408, "timeout", "no node is \"sned\" after 100 ms"),
+        });
+        let client = Client::new(fake.port, "t");
+        let problem = until(&client, &Until::exists(Target::Id("sned".into()), 100)).unwrap_err();
+        assert_eq!(problem, r#"no node is "sned" after 100 ms; nearest: Button "Send" (id "send") at 10,20"#);
+    }
+
+    #[test]
+    fn until_a_condition_checks_the_tree_each_time_it_changes() {
+        let revs = Mutex::new(vec![12, 13]);
+        let fake = Fake::start(move |request| match request.line().as_str() {
+            "GET /tree" => {
+                let mut tree = fake::tree();
+                let rev = revs.lock().unwrap().remove(0);
+                tree["rev"] = rev.into();
+                tree["nodes"][0]["children"][0]["enabled"] = (rev == 13).into();
+                Reply::json(200, tree)
+            }
+            _ => Reply::json(200, json!({"rev": 13})),
+        });
+        let client = Client::new(fake.port, "t");
+        let wanted: Until = serde_json::from_value(json!({"node": "send", "is": "enabled"})).unwrap();
+        until(&client, &wanted).unwrap();
+        let lines = fake.lines();
+        assert_eq!(lines[0], "GET /tree");
+        assert_eq!(lines[1], r#"POST /wait {"changed":12,"timeout":250}"#);
+        assert_eq!(lines[2], "GET /tree");
+
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /tree" => Reply::json(200, fake::tree()),
+            _ => Reply::error(408, "timeout", "the tree didn't change"),
+        });
+        let client = Client::new(fake.port, "t");
+        let wanted: Until = serde_json::from_value(json!({"node": "send", "is": "disabled", "timeout": 100})).unwrap();
+        let problem = until(&client, &wanted).unwrap_err();
+        assert_eq!(problem, r#"Button "Send" (id "send") at 10,20 is enabled after 100 ms"#);
+    }
+
+    #[test]
+    fn expect_checks_the_tree_once() {
+        let fake = server(&[]);
+        let client = Client::new(fake.port, "t");
+        let check = |json: Value| expect(&client, &serde_json::from_value(json).unwrap());
+        check(json!({"node": "send", "text": "Send"})).unwrap();
+        check(json!({"node": {"select": "listitem in #inbox"}, "count": 2})).unwrap();
+        let problem = check(json!({"node": {"select": "listitem"}, "count": {"at_least": 3}})).unwrap_err();
+        assert!(problem.starts_with("2 nodes are listitem: ListItem \"Lunch?\""), "{problem}");
+        assert_eq!(fake.lines(), ["GET /tree", "GET /tree", "GET /tree"]);
+        assert!(act(&client, &json!({"expect": "send"})).unwrap_err().contains("expect step"));
     }
 
     #[test]
@@ -503,7 +580,7 @@ mod tests {
             fake.lines(),
             [
                 "GET /info",
-                r#"POST /wait {"node":"send","timeout":5000}"#,
+                r#"POST /wait {"node":"send","timeout":10000}"#,
                 r#"POST /act {"press":"send"}"#,
                 r#"POST /act {"focus":{"label":"Send","role":"button"}}"#,
                 "GET /tree",

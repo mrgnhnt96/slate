@@ -382,7 +382,7 @@ These are the steps a steps file has today, with the same JSON and meaning as in
 | `{"menus": "name"}` | Yes | No |
 | `{"resize": "1024x700"}` | Yes | No |
 
-A form the server doesn't do gets `501 unsupported`, and [`GET /info`](#get-info) lists the ones it does. The steps `wait`, `until`, `shot` and `tree` aren't act forms; [How `slate drive` uses it](#how-slate-drive-uses-it) says what takes their place. Sending one gets `400 bad_request`, naming the endpoint to use.
+A form the server doesn't do gets `501 unsupported`, and [`GET /info`](#get-info) lists the ones it does. The steps `wait`, `until`, `expect`, `shot` and `tree` aren't act forms; [How `slate drive` uses it](#how-slate-drive-uses-it) says what takes their place. Sending one gets `400 bad_request`, naming the endpoint to use.
 
 ### Menus
 
@@ -459,7 +459,8 @@ Steps files stay as they are. `slate drive` launches the app with a token, a por
 | --- | --- |
 | `key`, `type`, `click`, `move`, `scroll`, `drag`, `menu`, `resize`, `press`, `focus` | `POST /act`, with the step as the body |
 | `menus` | `POST /act`; `slate` saves the answer's `menus` as `<out>/<name>.json` |
-| `until` | `POST /wait` with its `node` and `timeout` |
+| `until` | `POST /wait` with its `node` and `timeout`. One with a selector or a [condition](../README.md#checks) reads `GET /tree` and checks it on the computer, then sends `{"changed": <rev>}` (at most 250 ms) and reads again, until it holds or the step's `timeout` runs out |
+| `expect` | `GET /tree`, checked on the computer |
 | `wait` | Nothing: `slate` sleeps |
 | `shot` | `GET /shot`; `slate` saves it as `<out>/<name>.png`, scaled to points |
 | `tree` | `GET /tree`; `slate` saves its `nodes` as `<out>/<name>.json`, without `rev` and `window` |
