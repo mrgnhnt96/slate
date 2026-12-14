@@ -803,6 +803,7 @@ pub fn cleanup_command(args: &CleanupArgs) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::zombie_processes, reason = "the code under test stops these processes by pid, as it does apps")]
 mod tests {
     use super::*;
     use crate::config::{Flags, Layer, Sources};

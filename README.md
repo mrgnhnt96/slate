@@ -221,7 +221,7 @@ slate disconnect --as phone                             # drops the forward and 
 
 ### Screenshot baselines
 
-A `compare` step checks what the app draws against a picture saved earlier. It takes the app's server, so it needs `--to`.
+A `compare` step checks what the app draws against a picture saved earlier. It takes the app's server, so it needs `--to` or slate.toml's app run as instances.
 
 ```json
 [
@@ -278,9 +278,9 @@ A step fails or the run has an error, and they're counted apart. A failure is th
 | `1` | A test failed. |
 | `2` | A steps file, or the command line, doesn't read. |
 | `3` | slate couldn't launch, connect to or keep reaching the app; any error in a test. |
-| `4` | The options or a saved connection aren't right, such as `--video mp4` without ffmpeg, or recording without `--to`. |
+| `4` | The options, slate.toml or a saved connection aren't right, such as `--video mp4` without ffmpeg, a variable with no value, or recording with an app launched after `--`. |
 
-Through a server (`--to`), slate also captures the app itself. An app slate launches only saves its own `shot` steps, so there `--record`, `--shots every` and recording steps are a config error:
+Through a server (`--to`, or slate.toml's app run as instances), slate also captures the app itself. An app slate launches only saves its own `shot` steps, so there `--record`, `--shots every` and recording steps are a config error:
 
 | Option | Default | What it does |
 | --- | --- | --- |
@@ -304,6 +304,63 @@ A steps file can record part of a test itself, with two steps slate plays rather
 
 ```sh
 slate check tests/
+```
+
+## A project file, app instances and parallel runs
+
+A `slate.toml` holds what a run of a project needs, so the command line doesn't have to:
+
+```toml
+[app]
+path = "target/debug/my-app"   # read from this file's folder; a bare name is looked up on the PATH
+args = ["--data", "${data}"]
+size = "1280x820"
+port = 7600                    # the first port to try; the next free one when it's taken
+reuse = true                   # keep the app running after a run, and reuse it while it answers
+shown = false                  # hidden under SLATE=1 unless true
+env = { MODE = "test" }
+
+[timeouts]                     # milliseconds
+launch = 30000                 # for the app's server to answer once launched
+wait = 1000                    # from launching to the first step
+test = 30000                   # for each test of an app launched after --
+
+[seed]
+dir = "fixtures/data"          # copied into the instance's own data folder, ${data}
+copy = "each"                  # before each launch, or "once": the first time only
+
+[run]
+shots = "failure"              # failure, every or never
+record = false
+video = "auto"                 # auto, gif or mp4
+parallel = 2                   # at most 10
+
+[vars.user]
+description = "The test account"
+default = "ada"
+
+[vars.password]
+description = "The test account's password"
+secret = true                  # never printed: shown as [secret password]
+env = "TEST_PASSWORD"          # fills it when nothing else does (SLATE_VAR_PASSWORD when left out)
+```
+
+Each setting comes from the first of: the command's flag, the project file (`--config`, or the nearest `slate.toml` in the current folder or above), a `slate.toml` in a test file's own folder, and, for variables only, the environment, which fills gaps and never overrides. `slate config [tests…]` prints every setting and where it came from, secrets as `[secret]`.
+
+Steps files and the app's arguments and environment take `${name}`: a variable, given with `--var name=value`, a default or its environment variable (`$$` is a `$`). The app's own also take `${data}` (the instance's data folder, also in `$SLATE_DATA`), `${port}` and `${slot}`. A secret's value is swapped for `[secret <name>]` in everything slate prints and saves in the reports, wherever it shows up.
+
+`slate drive` without `--to` or an app after `--` runs slate.toml's app as instances and drives each through its server (`SLATE_TOKEN` and `SLATE_PORT`, as `slate connect --mac` does). An app after `--` is launched for each test and plays the steps itself, as before.
+
+```sh
+slate drive --steps tests/*.json --out run --parallel 4 --var password=hunter2
+```
+
+`--parallel N` launches N hidden instances (at most 10), shares the tests out from one queue, a test to an instance at a time, and tells them as one run with one report; with an app after `--` it launches N at once. Each instance is leased while a run drives it, so two runs at once never share one: the second launches its own. An instance launched for one run is quit when it ends, and when slate itself is killed a watcher it started quits it. With `reuse = true` instances are kept and the next run reuses the ones that still answer; `--fresh` launches new ones anyway. Instances, their logs and data folders live in `~/.slate/instances` (or `$SLATE_HOME/instances`).
+
+```sh
+slate up --count 4     # launch (or reuse) 4 instances and keep them for the runs to come
+slate health           # does each instance answer? exits 3 when one doesn't; --to NAME checks a connection
+slate cleanup          # quit the instances slate launched that no run is using; --all too, --data their data folders
 ```
 
 ## Add Slate to an app
