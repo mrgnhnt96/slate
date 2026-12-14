@@ -1,0 +1,20 @@
+// Functions hello.slate imports. home and counter are global.slate's; an
+// imported file reads its names only through its own imports.
+
+import "../global.slate"
+
+fn reset() {
+  wait for #lazy is visible within 3s
+  scroll #rows to top
+  clear #message
+}
+
+fn clicks() {
+  wait for text(counter) matches /^Clicked \d+ times$/
+}
+
+fn greet(who, greeting = "Hi") {
+  clear home.field
+  type greeting + ", " + who into home.field
+  expect text(home.field) == greeting + ", " + who
+}

@@ -1,61 +1,119 @@
-// The feature checklist against kaepora-mac on its sample mailbox. Its tree is
-// one Window node (the app gives no element an id and a role), so this file
-// drives it by keys, points, its menu bar and pictures; checklist/prove.sh
-// runs it hidden with slate.toml beside it.
+// The feature checklist against kaepora-mac on its sample mailbox, driven by
+// the ids and roles its main window gives Slate. Account and thread ids carry
+// keys the sample makes up on each run, so those are picked by label.
+// checklist/prove.sh runs it hidden, with slate.toml and global.slate beside it.
 
-alias win = window
+fn opened(subject) {
+  wait for text(mail.reading) == subject within 3s
+  expect mail.reading.reply is enabled
+}
 
-screen mail = window
-
-fn open_next(times = 1) {
-  for i in 1..times {
-    press j
-  }
-  press enter
-  wait 300ms
+fn all_mail(rows = 9) {
+  click #filter-all
+  wait for #filter-all is checked within 2s
+  wait for count(listitem in threads) == rows within 2s
 }
 
 test "baselines" @visual {
-  wait for window within 10s
+  wait for threads within 10s
+  click listitem ^"Priya Shah" in threads
+  opened("Fence repair quote")
   wait 1s
   compare "inbox" tolerance 16 allow 3%
+  compare "filters" of #filters tolerance 16 allow 3%
   menu "View > Hide Sidebar"
-  wait 300ms
+  // The hidden sidebar's list stays in the tree, so wait for the search
+  // field to move over into its place.
+  wait for #search[x=64] within 2s
   compare "no-sidebar" tolerance 16 allow 3%
   menu "View > Show Sidebar"
+  wait for #search[x=296] within 2s
 }
 
-test "window selectors" @selectors {
-  wait for window within 10s
-  expect window is enabled
-  expect window is visible
-  expect count(*) == 1
-  expect count(window > *) == 0
-  expect count(*:is(window, #nope)) == 1
-  expect count(window:not([hidden])) == 1
-  expect count([width=1280]) == 1
+test "selectors" @selectors {
+  wait for threads within 10s
+  expect #new-message
+  expect button "New message"
+  expect button ^"1 open message"
+  expect count(listitem "Inbox" in #mailboxes) == 3
+  expect count(listitem ~"mail" in #mailboxes) == 1
+  expect count(button /^(Family|Gmail|iCloud|Outlook)$/) == 4
+  expect count(radiobutton in #filters) == 4
+  expect count(#filters > radiobutton) == 4
+  expect #filter-all[checked]
+  expect count(radiobutton[checked]) == 1
+  expect count(radiobutton[!checked]) == 3
+  expect count([actions="press"] in #reading) == 5
+  expect count(listitem in threads) == 9
+  expect text(listitem in threads first) starts with "Priya Shah"
+  expect text(listitem in threads last) starts with "Dr. Okafor"
+  expect text(listitem in threads nth 4) starts with "Alex Rivera"
+  expect text(listitem in threads nth-last 2) starts with "Riverside Library"
+  expect count(listitem in threads 2..4) == 3
+  expect count(listitem in threads even) == 4
+  expect text(listitem ^"Priya Shah" + listitem) starts with "The Weekly Owl"
+  expect node(parent of #reply).id == "reading"
+  expect count(group:has(> #trash)) == 1
+  expect count(list:has(> listitem ^"Grandma Jo")) == 1
+  expect count(button:not([enabled])) == 0
+  expect count(*:is(#reply, #move, #nope)) == 2
+  expect count(radiobutton:parent-is(#filters)) == 4
+  expect count(#flag, #more, #nope) == 2
+  expect count([width=359] in threads) == 9
+  expect count(listitem[x=8] in #mailboxes) > 0
   expect count(win) == 1
+  expect text(mail.list.first) starts with "Priya Shah"
+  expect node(mail.reading.reply).label == "Reply"
 }
 
 test "actions" @actions {
-  wait for window within 10s
-  press j j
-  press enter
-  wait 300ms
-  press left
-  press right
-  press cmd-shift-a
-  press escape
+  wait for threads within 10s
+  hover #reply
+  unhover #reply
   move to 640, 400
-  click at 400, 160
-  double click at 400, 230
-  right click at 900, 120
+  click listitem ^"Alex Rivera" in threads
+  wait for text(#reading) == "Saturday carpool" within 3s
+  double click listitem ^"Grandma Jo" in threads
+  wait for text(#reading) == "Thanksgiving plans" within 3s
+  right click listitem ^"Valley Water" in threads
   press escape
+  click #filter-unread
+  wait for #filter-unread is checked within 2s
+  wait for count(listitem in threads) == 2 within 2s
+  all_mail()
+  click #search
+  type "fence" into #search
+  wait for count(listitem in threads) == 1 within 3s
+  clear #search
+  wait for count(listitem in threads) == 9 within 3s
+  set #search to "carpool"
+  wait for count(listitem in threads) == 1 within 3s
+  press escape
+  clear #search
+  focus #filters
+  press cmd-f
+  wait for #search is focused within 2s
+  press escape
+  scroll threads to bottom
+  expect listitem ^"Dr. Okafor" is visible
+  scroll threads to top
+  scroll #mailboxes down 1
+  scroll #mailboxes by 0, -200
   scroll at 400, 500 down 2
-  scroll at 400, 500 by 0, -200
-  scroll at 400, 500 to top
   drag at 400, 300 by 0, 40 over 150ms
-  long press at 120, 156 for 900ms
+  long press #filter-all for 600ms
+  wait for #filter-all is checked within 2s
+  click listitem ^"Priya Shah" in threads
+  click #reply
+  wait for #reply-text within 3s
+  type "Thanks, Priya" into #reply-text
+  expect text(#reply-text) == "Thanks, Priya"
+  scroll until #cancel-reply within 3s
+  click #cancel-reply
+  wait for #discard-reply within 2s
+  expect #keep-reply is focused
+  click #discard-reply
+  wait for #reply-text is hidden within 3s
   menu "View > Hide Sidebar"
   wait 300ms
   menus "sidebar-hidden"
@@ -68,16 +126,58 @@ test "actions" @actions {
   shot "after-actions"
 }
 
-test "waits and values" @values {
+test "waits and expects" @waits {
   wait 200ms
-  wait for window is enabled within 5s
-  let nodes = find * { role: .role, enabled: .enabled }
-  expect nodes | count == 1
-  expect nodes.role == ["Window"]
-  expect nodes | filter .enabled == true | count == 1
-  let win_node = node(window)
-  expect win_node.role == "Window"
-  expect win_node.enabled == true
+  wait for threads is visible within 10s
+  expect #new-message is enabled
+  expect #trash is not disabled
+  expect #filter-all is checked
+  expect #filter-flagged is not checked
+  click #filter-flagged
+  wait for #filter-flagged is checked within 2s
+  expect #filter-all is not checked
+  all_mail()
+  focus #search
+  expect #search is focused
+  expect #search is empty
+  focus #filters
+  expect #search is not focused
+  expect listitem ^"Priya Shah" is visible
+  expect listitem ^"Dr. Okafor" is not visible
+  expect #reply-text is hidden
+  expect text(#reading) == "Fence repair quote"
+  expect text(#reading) != "Saturday carpool"
+  expect text(#reading) contains "repair"
+  expect text(#reading) not contains "carpool"
+  expect text(#reading) starts with "Fence"
+  expect text(#reading) matches /^fence \w+ quote$/i
+  expect text(#reading) not matches /\d/
+  expect count(listitem in threads) == 9
+  expect count(listitem in threads) between 5 and 12
+  expect count(listitem in threads) > 8
+  expect count(listitem in threads) < 10
+}
+
+test "values and data" @values {
+  wait for threads within 10s
+  let found = find listitem in threads { id: .id, name: .label }
+  expect found | count == 9
+  expect found.id | filter it starts with "conversation-" | count == 9
+  let grandma = found | filter .name starts with "Grandma" | first
+  expect grandma.name == "Grandma Jo, Thanksgiving plans"
+  let names = found | map .name | sort
+  expect names | first starts with "Alex Rivera"
+  let boxes = find listitem in #mailboxes { name: .label }
+  expect boxes | filter .name == "Inbox" | count == 3
+  let subject = grandma.name | capture /, (.*)$/
+  click listitem ^"Grandma Jo" in threads
+  opened(subject)
+  expect text(#reading) == subject
+  let all = count(listitem in threads)
+  click #filter-unread
+  wait for #filter-unread is checked within 2s
+  wait for count(listitem in threads) < all within 2s
+  all_mail()
   let theme = random ["Familiar Theme", "Aurora Theme", "Night Watch Theme"]
   expect theme matches /Theme$/
   let seeded = shell text "ls -a seed/no-mail | wc -l" | trim | as number
@@ -86,24 +186,31 @@ test "waits and values" @values {
 
 test "reuse and control flow" @flow {
   wait for mail within 10s
-  open_next()
-  open_next(2)
-  for key in ["left", "right"] {
-    press escape
+  click listitem ^"Alex Rivera" in threads
+  opened("Saturday carpool")
+  let rows = find listitem in threads { name: .label }
+  for want in ["Grandma Jo", "Valley Water"] {
+    expect rows | filter .name starts with want | count == 1
   }
+  for row in listitem in threads 1..3 {
+    expect row.id starts with "conversation-"
+  }
+  click #filter-unread
+  wait for #filter-unread is checked within 2s
+  all_mail(rows | count)
   retry 2 times {
-    press escape
-    expect win is enabled
+    click listitem ^"Priya Shah" in threads
+    opened("Fence repair quote")
   }
   timeout 10s {
-    open_next(1)
+    wait for #reply is enabled within 5s
   }
   precondition {
     check {
-      expect win is enabled
+      expect #filter-all is checked
     }
     setup {
-      press escape
+      all_mail()
     }
   }
   on error {

@@ -4,6 +4,8 @@
 # them every command and option the checklist names (formats, exit codes,
 # config, instances, parallel runs, seed replay, secrets, baselines,
 # breakpoints, the id doctor, the language server and the VS Code extension).
+# Both suites take their names from a global.slate beside slate.toml, and
+# hello.slate its functions from lib/helpers.slate.
 # Each check writes one line to <out>/results.tsv: item, app, pass|fail, what
 # it saw. Exits 1 when any check fails.
 #
@@ -131,6 +133,14 @@ printf 'test "broken" {\n  tap #a nth\n}\n' > "$out/broken/broken.slate"
 rc=$?
 [ $rc = 2 ] && record "exit 2: doesn't read" all pass "slate check on a broken file exits 2" \
   || record "exit 2: doesn't read" all fail "exit $rc"
+mkdir -p "$out/circle"
+printf 'import "b.slate"\ntest "t" {\n  wait 1ms\n}\n' > "$out/circle/a.slate"
+printf 'import "a.slate"\n' > "$out/circle/b.slate"
+"$slate" check "$out/circle/a.slate" > "$out/logs/circle.log" 2>&1
+rc=$?
+[ $rc = 2 ] && grep -q "files can't import in a circle" "$out/logs/circle.log" \
+  && record "import errors" all pass "an import circle is told at the import line, exit 2" \
+  || record "import errors" all fail "exit $rc"
 
 cd "$here/hello"
 
@@ -147,6 +157,12 @@ suite_items hello "$out/hello-full"
 grep -q ' → alias (line ' "$out/logs/hello-full.log" && grep -q ' → field (line ' "$out/logs/hello-full.log" \
   && record "resolution logging" hello pass "verbose says what each alias and screen field became" \
   || record "resolution logging" hello fail "no resolution lines in verbose output"
+grep -q ' line [0-9]* of lib/helpers.slate$' "$out/logs/hello-full.log" \
+  && grep -q ' → function (line [0-9]* of lib/helpers.slate)' "$out/logs/hello-full.log" \
+  && grep -q ' → alias (line [0-9]* of global.slate)' "$out/logs/hello-full.log" \
+  && grep -q ' → field (line [0-9]* of global.slate)' "$out/logs/hello-full.log" \
+  && record "imports, global file" hello pass "functions from an imported file, aliases and screens from global.slate, each told at its own file's line" \
+  || record "imports, global file" hello fail "no steps or names from lib/helpers.slate and global.slate"
 for file in report.html report.json junit.xml; do
   [ -s "$out/hello-full/$file" ] || missing_report=1
 done
@@ -289,7 +305,7 @@ launched="$(grep -c launched "$out/logs/parallel.log")"
 
 echo "hello: baselines accepted"
 mkdir -p "$out/baselines-new"
-cp hello.slate "$out/baselines-new/"
+cp -R hello.slate global.slate lib "$out/baselines-new/"
 drive bl-update --steps "$out/baselines-new/hello.slate" --tags visual --config "$here/hello/slate.toml" --update-baselines
 saved="$(ls "$out/baselines-new/baselines/gpui-macos/"*.png 2>/dev/null | wc -l | tr -d ' ')"
 drive bl-again --steps "$out/baselines-new/hello.slate" --tags visual --config "$here/hello/slate.toml"
@@ -309,6 +325,13 @@ printf 'stop\n' | "$slate" drive --out "$out/break-stop" --steps hello.slate --t
   --break-at "hello.slate:$((line + 1))" > "$out/break-stop.ndjson" 2>> "$out/logs/break.log"
 grep -q '"event":"test_end".*"skipped"' "$out/break-stop.ndjson" \
   && record "breakpoint stop" hello pass "stop ends the run there" || record "breakpoint stop" hello fail "not stopped"
+helper="$(grep -n '^  clear home.field' lib/helpers.slate | cut -d: -f1)"
+printf 'resume\n' | "$slate" drive --out "$out/break-import" --steps hello.slate --tags debug \
+  --break-at "lib/helpers.slate:$helper" > "$out/break-import.ndjson" 2>> "$out/logs/break.log"
+rc=$?
+[ $rc = 0 ] && grep -q "\"event\":\"paused\",\"file\":\"lib/helpers.slate\",\"line\":$helper," "$out/break-import.ndjson" \
+  && record "breakpoint in an imported file" hello pass "paused at lib/helpers.slate:$helper, inside greet()" \
+  || record "breakpoint in an imported file" hello fail "exit $rc"
 
 echo "hello: id doctor"
 printf '// nothing to skip in hello\n#nope\n' > "$out/skip.txt"
@@ -328,8 +351,8 @@ check "id doctor findings, --skip" hello "unit tests: duplicates, missing ids, s
   cargo test --quiet --manifest-path "$root/Cargo.toml" -p slate-cli doctor
 
 echo "editor"
-check "language server" all "diagnostics, definition, completion over stdio" -- \
-  python3 "$here/lsp_probe.py" "$root/target/release/slate-lsp" "$here/hello/hello.slate"
+check "language server" all "diagnostics (global.slate's names read), definition, completion over stdio" -- \
+  python3 "$here/lsp_probe.py" "$root/target/release/slate-lsp" "$here/kaepora/kaepora.slate" "all_mail("
 check "VS Code extension, tree inspector" all "the extension's tests (grammar, runs, debug adapter, app tree)" -- \
   sh -c "cd '$root/editors/vscode' && npm ci --no-audit --no-fund --silent && npm test"
 
@@ -338,13 +361,17 @@ if command -v kaepora-mac > /dev/null; then
   echo "kaepora: the whole suite, hidden"
   hidden kaepora-mac kae-full drive kae-full --steps kaepora.slate --format verbose
   if [ $rc = 0 ] && all_passed "$out/kae-full"; then
-    record "run kaepora.slate" kaepora pass "5 tests passed, exit 0"
+    record "run kaepora.slate" kaepora pass "6 tests passed, exit 0"
   else
     record "run kaepora.slate" kaepora fail "exit $rc"
   fi
   suite_items kaepora "$out/kae-full"
   [ "$hidden" = hidden ] && record "hidden" kaepora pass "never frontmost; window below the desktop" \
     || record "hidden" kaepora fail "$hidden"
+  grep -q ' → alias (line [0-9]* of global.slate)' "$out/logs/kae-full.log" \
+    && grep -q ' → field (line [0-9]* of global.slate)' "$out/logs/kae-full.log" \
+    && record "global file" kaepora pass "aliases and the mail screen from global.slate" \
+    || record "global file" kaepora fail "no names from global.slate"
   ls -d "$out/home/instances/"kaepora-mac-*.data/no-mail > /dev/null 2>&1 \
     && record "seed data dir" kaepora pass "KAEPORA_HOME seeded empty from seed/no-mail" \
     || record "seed data dir" kaepora fail "no seeded no-mail folder"
@@ -360,6 +387,11 @@ if command -v kaepora-mac > /dev/null; then
   [ $rc = 0 ] && grep -q '"event":"paused"' "$out/kae-break.ndjson" \
     && record "breakpoints over stdin" kaepora pass "paused, resumed to a pass" \
     || record "breakpoints over stdin" kaepora fail "exit $rc"
+  "$slate" doctor ids --steps kaepora.slate --exclude-tags visual --out "$out/kae-doctor" --json > "$out/kae-doctor.json" 2> "$out/logs/kae-doctor-steps.log"
+  rc=$?
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["screens"]>10 and not d["duplicates"] and not d["missing"]' "$out/kae-doctor.json" && [ $rc = 0 ] \
+    && record "id doctor (steps)" kaepora pass "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["screens"])' "$out/kae-doctor.json") screens the tests pass through, no findings" \
+    || record "id doctor (steps)" kaepora fail "exit $rc"
   mkdir -p "$out/kae-home"
   "$slate" connect --mac --as checklist-kaepora --size 1280x820 -- env KAEPORA_HOME="$out/kae-home" \
     kaepora-mac --sample "$out/kae-home/sample" --theme c > "$out/logs/kae-connect.log" 2>&1
@@ -368,12 +400,9 @@ if command -v kaepora-mac > /dev/null; then
   "$slate" tree --to checklist-kaepora > "$out/kae-tree.json" 2>> "$out/logs/kae-connect.log"
   "$slate" disconnect --as checklist-kaepora >> "$out/logs/kae-connect.log" 2>&1
   nodes="$(grep -c '"role"' "$out/kae-tree.json")"
-  if [ "$nodes" -le 1 ]; then
-    record "id doctor (--to)" kaepora fail "blocked: the tree is $nodes bare Window node, so there is nothing to check (doctor says: $(tail -1 "$out/logs/kae-doctor.log"))"
-  else
-    [ $rc = 0 ] && record "id doctor (--to)" kaepora pass "$(tail -1 "$out/logs/kae-doctor.log")" \
-      || record "id doctor (--to)" kaepora fail "$(tail -1 "$out/logs/kae-doctor.log")"
-  fi
+  [ $rc = 0 ] && [ "$nodes" -gt 20 ] && grep -q '"conversations"' "$out/kae-tree.json" \
+    && record "id doctor (--to)" kaepora pass "$nodes nodes; $(tail -1 "$out/logs/kae-doctor.log")" \
+    || record "id doctor (--to)" kaepora fail "exit $rc, $nodes nodes: $(tail -1 "$out/logs/kae-doctor.log")"
   "$slate" cleanup --all > /dev/null 2>&1
 else
   record "kaepora" kaepora fail "kaepora-mac isn't on the PATH"

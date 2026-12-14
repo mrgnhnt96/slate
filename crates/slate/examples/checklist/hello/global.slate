@@ -1,0 +1,12 @@
+// Imported by every .slate file beside slate.toml before its own imports:
+// the names each test uses.
+
+alias counter = #clicker
+alias rowlist = #rows
+screen home, main = window {
+  field = #message
+  list = #rows {
+    top = #row-1
+    bottom = listitem last
+  }
+}

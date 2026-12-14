@@ -1,0 +1,15 @@
+// Imported by every .slate file beside slate.toml: kaepora's main window.
+
+alias win = window
+alias threads = #conversations
+
+screen mail = window {
+  sidebar = #mailboxes
+  search = #search
+  list = #conversations {
+    first = listitem first
+  }
+  reading = #reading {
+    reply = #reply
+  }
+}

@@ -1,35 +1,12 @@
 // The feature checklist against the hello example: one test for each part of
-// it. checklist/prove.sh runs it hidden, with slate.toml beside it.
+// it. checklist/prove.sh runs it hidden, with slate.toml beside it; its names
+// come from global.slate and its functions from lib/helpers.slate.
 
 app {
   size 800x500
 }
 
-alias counter = #clicker
-alias rowlist = #rows
-screen home, main = window {
-  field = #message
-  list = #rows {
-    top = #row-1
-    bottom = listitem last
-  }
-}
-
-fn reset() {
-  wait for #lazy is visible within 3s
-  scroll #rows to top
-  clear #message
-}
-
-fn clicks() {
-  wait for text(counter) matches /^Clicked \d+ times$/
-}
-
-fn greet(who, greeting = "Hi") {
-  clear home.field
-  type greeting + ", " + who into home.field
-  expect text(home.field) == greeting + ", " + who
-}
+import "lib/helpers.slate"
 
 test "baselines" @visual {
   reset()
