@@ -1,0 +1,112 @@
+// The feature checklist against kaepora-mac on its sample mailbox. Its tree is
+// one Window node (the app gives no element an id and a role), so this file
+// drives it by keys, points, its menu bar and pictures; checklist/prove.sh
+// runs it hidden with slate.toml beside it.
+
+alias win = window
+
+screen mail = window
+
+fn open_next(times = 1) {
+  for i in 1..times {
+    press j
+  }
+  press enter
+  wait 300ms
+}
+
+test "baselines" @visual {
+  wait for window within 10s
+  wait 1s
+  compare "inbox" tolerance 16 allow 3%
+  menu "View > Hide Sidebar"
+  wait 300ms
+  compare "no-sidebar" tolerance 16 allow 3%
+  menu "View > Show Sidebar"
+}
+
+test "window selectors" @selectors {
+  wait for window within 10s
+  expect window is enabled
+  expect window is visible
+  expect count(*) == 1
+  expect count(window > *) == 0
+  expect count(*:is(window, #nope)) == 1
+  expect count(window:not([hidden])) == 1
+  expect count([width=1280]) == 1
+  expect count(win) == 1
+}
+
+test "actions" @actions {
+  wait for window within 10s
+  press j j
+  press enter
+  wait 300ms
+  press left
+  press right
+  press cmd-shift-a
+  press escape
+  move to 640, 400
+  click at 400, 160
+  double click at 400, 230
+  right click at 900, 120
+  press escape
+  scroll at 400, 500 down 2
+  scroll at 400, 500 by 0, -200
+  scroll at 400, 500 to top
+  drag at 400, 300 by 0, 40 over 150ms
+  long press at 120, 156 for 900ms
+  menu "View > Hide Sidebar"
+  wait 300ms
+  menus "sidebar-hidden"
+  menu "View > Show Sidebar"
+  menus "sidebar-shown"
+  menu "View > Aurora Theme"
+  menu "View > Night Watch Theme"
+  resize 1100x760
+  resize 1280x820
+  shot "after-actions"
+}
+
+test "waits and values" @values {
+  wait 200ms
+  wait for window is enabled within 5s
+  let nodes = find * { role: .role, enabled: .enabled }
+  expect nodes | count == 1
+  expect nodes.role == ["Window"]
+  expect nodes | filter .enabled == true | count == 1
+  let win_node = node(window)
+  expect win_node.role == "Window"
+  expect win_node.enabled == true
+  let theme = random ["Familiar Theme", "Aurora Theme", "Night Watch Theme"]
+  expect theme matches /Theme$/
+  let seeded = shell text "ls -a seed/no-mail | wc -l" | trim | as number
+  expect seeded >= 3
+}
+
+test "reuse and control flow" @flow {
+  wait for mail within 10s
+  open_next()
+  open_next(2)
+  for key in ["left", "right"] {
+    press escape
+  }
+  retry 2 times {
+    press escape
+    expect win is enabled
+  }
+  timeout 10s {
+    open_next(1)
+  }
+  precondition {
+    check {
+      expect win is enabled
+    }
+    setup {
+      press escape
+    }
+  }
+  on error {
+    shot "flow-failed"
+  }
+}

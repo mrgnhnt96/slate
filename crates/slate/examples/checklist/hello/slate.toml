@@ -1,0 +1,36 @@
+# The checklist suite's project file for the hello example. Build the example
+# first: cargo build -p slate --example hello --features render
+# A debug build, since it serves under SLATE=1 without a token.
+
+[app]
+path = "../../../../../target/debug/examples/hello"
+args = ["--data", "${data}"]
+size = "1024x640"
+port = 7650
+reuse = false
+shown = false
+env = { CHECKLIST_USER = "${user}" }
+
+[timeouts]
+launch = 30000
+wait = 500
+test = 60000
+
+[seed]
+dir = "seed"
+copy = "each"
+
+[run]
+shots = "failure"
+record = false
+video = "gif"
+parallel = 1
+
+[vars.user]
+description = "Who the suite types as"
+default = "Ada"
+
+[vars.password]
+description = "A secret the suite types; never printed"
+secret = true
+env = "CHECKLIST_PASSWORD"

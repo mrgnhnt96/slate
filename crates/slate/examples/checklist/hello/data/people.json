@@ -1,0 +1,5 @@
+[
+  { "name": "Ann", "team": "red", "age": 31 },
+  { "name": "Bo", "team": "blue", "age": 27 },
+  { "name": "Cy", "team": "blue", "age": 45 }
+]

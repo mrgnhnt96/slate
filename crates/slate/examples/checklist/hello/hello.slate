@@ -1,0 +1,294 @@
+// The feature checklist against the hello example: one test for each part of
+// it. checklist/prove.sh runs it hidden, with slate.toml beside it.
+
+app {
+  size 800x500
+}
+
+alias counter = #clicker
+alias rowlist = #rows
+screen home, main = window {
+  field = #message
+  list = #rows {
+    top = #row-1
+    bottom = listitem last
+  }
+}
+
+fn reset() {
+  wait for #lazy is visible within 3s
+  scroll #rows to top
+  clear #message
+}
+
+fn clicks() {
+  wait for text(counter) matches /^Clicked \d+ times$/
+}
+
+fn greet(who, greeting = "Hi") {
+  clear home.field
+  type greeting + ", " + who into home.field
+  expect text(home.field) == greeting + ", " + who
+}
+
+test "baselines" @visual {
+  reset()
+  wait for text(#status) == "Loaded after open" within 3s
+  clear #message
+  set #volume to 50
+  compare "cards" of #blue tolerance 8
+  compare "form" of #rows tolerance 12 allow 2% mask #row-1 mask #row-2
+  compare "window" tolerance 16 allow 5% mask #status mask #lazy mask #clicker mask #pad mask #fruit mask #volume mask #message mask bins
+}
+
+alias bins = *:is(#bin-a, #bin-b, #files, #chip)
+
+test "selectors" @selectors {
+  reset()
+  wait for #lazy is visible within 3s
+  expect #message
+  expect button ^"Clicked"
+  expect text(listitem "Row 3") == "Row 3"
+  expect count(listitem ~"row 1") == 11
+  expect count(listitem ^"Row 2") == 6
+  expect count(listitem /^row \d$/i) == 9
+  expect count([value]) == 1
+  expect count([!value] in #rows) == 24
+  expect count([actions="set_value"]) == 1
+  expect count([y=199.5]) == 1
+  expect count([width=368] in #rows) == 24
+  expect count([enabled] in #rows) == 24
+  expect #message[focused]
+  expect #clicker[!focused]
+  expect count(listitem in #rows) == 24
+  expect count(#rows > listitem) == 24
+  expect count(window > listitem) == 0
+  expect text(listitem "Row 1" + listitem) == "Row 2"
+  expect node(parent of #row-1).id == "rows"
+  expect text(listitem in #rows first) == "Row 1"
+  expect text(listitem in #rows last) == "Row 24"
+  expect text(listitem in #rows nth 3) == "Row 3"
+  expect text(listitem in #rows nth-last 2) == "Row 23"
+  expect count(listitem in #rows 2..4) == 3
+  expect count(listitem in #rows odd) == 12
+  expect text(listitem in #rows even first) == "Row 2"
+  expect count(list:has(#row-3)) == 1
+  expect count(list:has(> listitem)) == 1
+  expect count(button:not([enabled])) == 0
+  expect count(*:is(#pad, #chip)) == 2
+  expect count(listitem:parent-is(#rows)) == 24
+  expect count(#pad, #chip, #nope) == 2
+  expect count([hidden]) == 0
+  expect #row-24[clipped]
+  expect count([clipped] in #rows) > 0
+  expect count(listitem in rowlist) == 24
+  expect text(home.list.top) == "Row 1"
+  expect text(main.list.bottom) == "Row 24"
+}
+
+test "actions" @actions {
+  wait for #pad within 3s
+  hover #pad
+  wait for "Pad: hovered"
+  double click #pad
+  wait for "Pad: double clicked"
+  right click #pad
+  wait for "Pad: right clicked"
+  long press #pad for 900ms
+  wait for "Pad: held"
+  wait 600ms
+  click #pad
+  wait for "Pad: clicked"
+  wait 600ms
+  triple click #pad
+  wait for "Pad: triple clicked"
+  unhover #pad
+  wait for "Pad: left"
+  move to 40, 20
+  click #row-3 with cmd
+  middle click #row-5
+
+  click #volume at 30%
+  wait for number(#volume) == 30
+  click #volume at 80%, 50%
+  wait for number(#volume) == 80
+  set #volume to 45
+  expect number(#volume) == 45
+
+  type "to be cleared" into #message
+  clear #message
+  wait for #message is empty
+  set #message to "Set by node"
+  expect text(#message) == "Set by node"
+
+  press cmd-k
+  press cmd-k
+  focus #rows
+  press j j k
+
+  choose menuitem "Pear" from #fruit within 3s
+  wait for "Fruit: Pear"
+
+  drag #chip to #bin-b over 200ms
+  wait for "Bin B: chip"
+  drag #chip by 120, 0 over 150ms
+  wait for "Bin A: chip"
+  drag at 48, 377 to #bin-b at 50%
+  wait for "Bin B: chip"
+  drop "../../files/notes.md", "../../files/todo.txt" on #files
+  wait for "Dropped: notes.md, todo.txt"
+
+  scroll until #row-20 within 5s
+  expect #row-20 is visible
+  scroll #rows to top
+  expect #row-1 is visible
+  scroll #rows down 2
+  scroll #rows by 0, 120
+  scroll #rows to bottom
+  expect #row-24 is visible
+  scroll #rows up 3
+
+  resize 700x460
+  resize 800x500
+  shot "after-actions"
+}
+
+test "waits and expects" @waits {
+  reset()
+  wait 200ms
+  wait for #status is visible within 3s
+  wait for text(#status) == "Loaded after open" within 3s
+  expect #clicker is enabled
+  expect #clicker is not disabled
+  expect #clicker is not checked
+  focus #rows
+  expect #message is not focused
+  focus #message
+  expect #message is focused
+  expect #row-1 is visible
+  expect #row-24 is not visible
+  expect #nope is hidden
+  clear #message
+  expect #message is empty
+  type "Checked by Slate"
+  expect text(#message) == "Checked by Slate"
+  expect text(#message) != "Checked"
+  expect text(#message) contains "by"
+  expect text(#message) not contains "Flutter"
+  expect text(#message) starts with "Checked"
+  expect text(#message) matches /^checked \w+ slate$/i
+  expect text(#message) not matches /\d/
+  expect #message is not empty
+  expect count(listitem in #rows) == 24
+  expect count(listitem in #rows) >= 20
+  expect count(listitem in #rows) <= 24
+  expect count(listitem in #rows) > 23
+  expect count(listitem in #rows) < 25
+  expect count(listitem in #rows) between 1 and 30
+  set #volume to 40
+  wait for number(#volume) == 40 within 2s
+  expect number(#volume) > 30
+  expect number(#volume) < 50
+  expect number(#volume) between 39 and 41
+}
+
+test "values and data" @values {
+  reset()
+  wait for #message within 3s
+  let rows = count(listitem in #rows)
+  expect rows == 24
+  let volume = number(#volume)
+  let found = find listitem in #rows { id: .id, name: .label }
+  expect found | count == rows
+  expect found.name contains "Row 24"
+  let tens = found | filter .name matches /0$/ | map .id
+  expect tens == ["row-10", "row-20"]
+  let last = found | sort by .name desc | first
+  expect last.id == "row-9"
+  let doubled = [1, 2, 3] | map it * 2
+  expect doubled == [2, 4, 6]
+
+  tap counter
+  clicks()
+  let before = text(counter) | capture /(\d+)/ | as number
+  tap counter
+  wait for text(counter) == "Clicked " + (before + 1) + " times" within 2s
+  set #volume to volume / 2
+  expect number(#volume) == volume / 2
+
+  let words = "  Mixed Case  " | trim
+  expect words | upper == "MIXED CASE"
+  expect words | lower == "mixed case"
+  expect words | replace /Case/ with "Up" == "Mixed Up"
+  expect "a\nb\n\nc" | lines | count == 3
+  expect 12 | as text == "12"
+
+  let record = {name: "Ann", age: 31}
+  expect record.age + 1 == 32
+  let people = shell json "cat data/people.json"
+  expect people | filter .team == "blue" | map .name == ["Bo", "Cy"]
+  let teams = shell csv "printf 'name,team\nAnn,red\nBo,blue\n'"
+  expect teams | filter .team == "red" | map .name == ["Ann"]
+  let echoed = shell text "printf 'hello'"
+  expect echoed == "hello"
+
+  let greeting = random ["Hi", "Hello", "Hey"]
+  let roll = random between 1 and 6
+  let who = random people
+  expect roll between 1 and 6
+  type greeting + " " + who.name + " #" + roll into #message
+  expect text(#message) starts with greeting
+
+  set #message to "${user}"
+  expect text(#message) == "${user}"
+  set #message to "${password}"
+  expect text(#message) == "${password}"
+  clear #message
+}
+
+test "reuse and control flow" @flow {
+  reset()
+  wait for #message within 3s
+  greet("${user}")
+  greet("Bo", "Hello")
+  for who in ["Cy", "Di"] {
+    greet(who, "Hey")
+  }
+  let labels = find listitem in #rows 1..3 | map .label
+  for i in 1..3 {
+    expect labels contains "Row " + i
+  }
+  for row in listitem in #rows 1..4 {
+    expect row.label starts with "Row "
+  }
+  for item in find listitem in home.list 1..2 {
+    expect item.id starts with "row-"
+  }
+  let start = text(counter) | capture /(\d+)/ | as number
+  retry 3 times {
+    tap counter
+    expect text(counter) | capture /(\d+)/ | as number >= start + 2
+  }
+  timeout 5s {
+    wait for #status is visible within 10s
+  }
+  tap counter timeout 2s
+  precondition {
+    check {
+      expect text(#message) == "ready"
+    }
+    setup {
+      set #message to "ready"
+    }
+  }
+  on error {
+    shot "flow-failed"
+  }
+}
+
+test "debug and resolution" @debug {
+  wait for #message within 3s
+  tap counter
+  greet("breakpoint")
+  expect text(home.list.top) == "Row 1"
+}

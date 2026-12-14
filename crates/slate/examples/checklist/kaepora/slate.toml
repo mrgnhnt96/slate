@@ -1,0 +1,26 @@
+# The checklist suite's project file for kaepora-mac on its sample mailbox,
+# never a real account: KAEPORA_HOME is an empty folder in the instance's
+# data. kaepora-mac is looked up on the PATH; checklist/prove.sh puts a debug
+# build linked against this slate first on it.
+
+[app]
+path = "kaepora-mac"
+args = ["--sample", "${data}/sample", "--theme", "c"]
+size = "1280x820"
+port = 7660
+reuse = false
+shown = false
+env = { KAEPORA_HOME = "${data}/no-mail", KAEPORA_THEME = "dark", KAEPORA_W = "1280", KAEPORA_H = "820" }
+
+[timeouts]
+launch = 60000
+wait = 1500
+test = 90000
+
+[seed]
+dir = "seed"
+copy = "each"
+
+[run]
+shots = "failure"
+video = "gif"
