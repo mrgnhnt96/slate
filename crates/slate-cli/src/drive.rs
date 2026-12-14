@@ -14,6 +14,9 @@ use crate::shoot::{App, launch, to_points};
 pub fn run(args: &DriveArgs) -> Result<(), String> {
     // Read the steps here too, so a bad file is reported before the app starts.
     let steps = steps::read(&args.steps)?;
+    if let Some(name) = &args.to {
+        return crate::remote::drive_command(&steps, name, &args.out, Duration::from_millis(args.wait));
+    }
     let steps_file =
         std::fs::canonicalize(&args.steps).map_err(|error| format!("reading {}: {error}", args.steps.display()))?;
     let dir = tempfile::Builder::new()
@@ -135,6 +138,7 @@ mod tests {
             size: None,
             wait: 0,
             timeout: 100,
+            to: None,
             app: vec!["/nonexistent/app".into()],
         };
         let problem = run(&args).unwrap_err();

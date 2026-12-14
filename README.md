@@ -174,6 +174,31 @@ For the steps to behave as they would for a person, GPUI has to treat the hidden
 
 The same subclass says the window can be seen: its `occlusionState` answers visible. A web view stops drawing in a window macOS reports as covered, as one below the desktop is, so without this every shot after the first shows the web view blank.
 
+## Drive an app through its own server
+
+An app with a built-in Slate server (a Flutter app with `slate_flutter`, on a phone or the Mac) is driven without launching it under `slate drive`. [`docs/protocol.md`](docs/protocol.md) is what the server speaks. `slate connect` starts the app with a fresh token, reaches its port and saves the connection under a name (`app` unless you pass `--as`):
+
+```sh
+slate connect --android com.example.app --as phone           # adb: am start with the token, then adb forward
+slate connect --simulator com.example.app --as sim          # xcrun simctl launch, on a free Mac port
+slate connect --ios com.example.app --udid <udid> --as dev   # xcrun devicectl launch, then iproxy
+slate connect --mac --as mac -- target/release/my-app        # hidden under SLATE=1; --shown to show it
+```
+
+To reach an app that's serving already, such as a debug build that printed `slate: serving on 127.0.0.1:7528 with token …`, add `--attach --token <token>` (and `--port` for a Mac app). Then:
+
+```sh
+slate tree --to phone                                   # the tree as JSON; --out to save it
+slate tree --to phone --select 'listitem in #inbox'     # the nodes a selector picks, with their refs
+slate act --to phone '{"press": {"select": "button \"Send\""}}'
+slate act --to phone '{"set_text": {"node": "name", "text": "Ada"}}'
+slate shot --to phone --out now.png                     # scaled to points
+slate drive --to phone --steps login.json --out shots   # the same steps files, minus --size and the app
+slate disconnect --as phone                             # drops the forward and stops the app; --keep-app leaves it
+```
+
+`slate drive --to` checks first that the server does every step in the file (`GET /info` lists them) and plays none if it doesn't. Selectors never go to the server: slate reads the tree, picks the node and sends its `ref`, and an `until` with a selector watches the tree change until one matches. A node a step waits for on the server, a scroll's `until` or a choose's `option`, has to be given by id or by role and label. Connections live in `~/.slate/connections` (or `$SLATE_HOME/connections`), readable only by you, since each holds its app's token.
+
 ## Add Slate to an app
 
 ```toml

@@ -51,6 +51,7 @@ pub mod protocol;
 pub mod select;
 pub mod steps;
 pub mod tree;
+pub mod wire;
 
 pub use protocol::{Config, Shot, Size};
 

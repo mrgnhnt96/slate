@@ -1,0 +1,188 @@
+//! What an app's built-in server and the `slate` command send each other
+//! over HTTP, as `docs/protocol.md` specifies: the launch variables, the
+//! answers to `GET /info` and `GET /tree`, and the error body. No GPUI in
+//! here, so the command, the GPUI server and tests share it.
+
+use serde::{Deserialize, Serialize};
+
+use crate::tree::{Node, Tree};
+
+/// The protocol version this crate speaks, `protocol` in [`Info`].
+pub const PROTOCOL: u32 = 1;
+
+/// `SLATE_TOKEN=<token>`: the token every request must carry, read at launch.
+pub const ENV_TOKEN: &str = "SLATE_TOKEN";
+/// `SLATE_PORT=<port>`: the loopback port an iOS or macOS server binds.
+pub const ENV_PORT: &str = "SLATE_PORT";
+
+/// The first port a server without `SLATE_PORT` tries.
+pub const FIRST_PORT: u16 = 7528;
+/// The last port a server without `SLATE_PORT` tries.
+pub const LAST_PORT: u16 = 7537;
+
+/// The header on a `GET /shot` answer that gives the pixels per point.
+pub const SCALE_HEADER: &str = "Slate-Scale";
+
+/// The Android abstract socket a package's server listens on:
+/// `slate_com.example.app`, without the `@`.
+pub fn android_socket(package: &str) -> String {
+    format!("slate_{package}")
+}
+
+/// Whether a token is one a server takes: 32 to 256 letters, digits, `-` or
+/// `_`.
+pub fn token_is_valid(token: &str) -> bool {
+    (32..=256).contains(&token.len()) && token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+/// The answer to `GET /info`: which app answered and what its server does.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Info {
+    pub protocol: u32,
+    /// The package or crate and its version: `slate_flutter 0.1.0`.
+    pub server: String,
+    /// `flutter` or `gpui`.
+    pub kit: String,
+    /// `android`, `ios` or `macos`.
+    pub platform: String,
+    pub app: App,
+    pub pid: u32,
+    /// `debug`, `profile` or `release`.
+    pub mode: String,
+    pub window: Window,
+    /// The `POST /act` forms the server does, by their key. `scroll` is the
+    /// wheel turn at a point and `scroll_node` the node form.
+    #[serde(default)]
+    pub act: Vec<String>,
+}
+
+impl Info {
+    /// Whether the server does an act form, by its key in [`Info::act`].
+    pub fn does(&self, form: &str) -> bool {
+        self.act.iter().any(|can| can == form)
+    }
+
+    /// How the app reads in messages: `Example (com.example.app) 1.2.0, flutter
+    /// on ios, release`.
+    pub fn describe(&self) -> String {
+        let app = format!("{} ({})", self.app.name, self.app.id);
+        let app = if self.app.version.is_empty() { app } else { format!("{app} {}", self.app.version) };
+        format!("{app}, {} on {}, {}", self.kit, self.platform, self.mode)
+    }
+}
+
+/// The app that answered, in [`Info`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct App {
+    /// The bundle id or package name.
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub build: String,
+}
+
+/// The window's size in points and its pixels per point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Window {
+    pub width: f32,
+    pub height: f32,
+    pub scale: f32,
+}
+
+/// The answer to `GET /tree`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TreeAnswer {
+    /// Goes up by at least one whenever the tree changes.
+    pub rev: u64,
+    pub window: Window,
+    pub nodes: Vec<Node>,
+}
+
+impl TreeAnswer {
+    /// The nodes as a [`Tree`], the way a `tree` step saves it.
+    pub fn tree(&self) -> Tree {
+        Tree { nodes: self.nodes.clone() }
+    }
+}
+
+/// The body of every error answer: `{"error": {"code": ..., "message": ...}}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub error: ErrorDetail,
+}
+
+/// `code` is for programs and stays the same across versions; `message` is
+/// for people.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ErrorDetail {
+    pub code: String,
+    pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_info_the_protocol_page_shows() {
+        let info: Info = serde_json::from_str(
+            r#"{
+              "protocol": 1,
+              "server": "slate_flutter 0.1.0",
+              "kit": "flutter",
+              "platform": "ios",
+              "app": { "id": "com.example.app", "name": "Example", "version": "1.2.0", "build": "15" },
+              "pid": 4182,
+              "mode": "release",
+              "window": { "width": 393.0, "height": 852.0, "scale": 3.0 },
+              "act": ["press", "focus", "type"],
+              "later": "a field this client doesn't know"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(info.protocol, PROTOCOL);
+        assert_eq!(info.window, Window { width: 393., height: 852., scale: 3. });
+        assert!(info.does("press") && !info.does("key"));
+        assert_eq!(info.describe(), "Example (com.example.app) 1.2.0, flutter on ios, release");
+        let mut unversioned = info.clone();
+        unversioned.app.version.clear();
+        assert_eq!(unversioned.describe(), "Example (com.example.app), flutter on ios, release");
+    }
+
+    #[test]
+    fn reads_a_tree_with_refs_and_flutter_nodes_without_a_mac_role() {
+        let answer: TreeAnswer = serde_json::from_str(
+            r#"{
+              "rev": 12,
+              "window": { "width": 393.0, "height": 852.0, "scale": 3.0 },
+              "nodes": [{
+                "ref": 1, "role": "GenericContainer",
+                "frame": { "x": 0.0, "y": 0.0, "width": 393.0, "height": 852.0 },
+                "enabled": true, "focused": false,
+                "children": [{
+                  "ref": 41, "role": "Button", "id": "send", "label": "Send", "hint": "Sends it",
+                  "frame": { "x": 10.0, "y": 20.0, "width": 100.0, "height": 40.0 },
+                  "enabled": true, "focused": false, "actions": ["press", "focus"]
+                }]
+              }]
+            }"#,
+        )
+        .unwrap();
+        let send = &answer.nodes[0].children[0];
+        assert_eq!((send.node_ref, send.hint.as_deref(), send.mac_role.as_str()), (Some(41), Some("Sends it"), ""));
+        let saved = serde_json::to_value(answer.tree()).unwrap();
+        assert_eq!(saved["nodes"][0]["children"][0]["ref"], 41);
+        assert!(saved["nodes"][0].get("mac_role").is_none(), "an empty mac_role isn't written");
+    }
+
+    #[test]
+    fn tokens_are_32_to_256_safe_characters() {
+        assert!(token_is_valid(&"a".repeat(32)));
+        assert!(token_is_valid(&format!("{}-_9", "Z".repeat(30))));
+        assert!(!token_is_valid(&"a".repeat(31)));
+        assert!(!token_is_valid(&"a".repeat(257)));
+        assert!(!token_is_valid(&format!("{} ", "a".repeat(40))));
+    }
+}
