@@ -71,6 +71,9 @@ class SlateFlutterPlugin :
         waiting.clear()
     }
 
+    /** Android serves on a Unix socket named for the package, so no port is ever asked for. */
+    override fun launchPort(): String? = null
+
     override fun appInfo(): AppInfo {
         val context = context ?: throw FlutterError("detached", "The plugin isn't attached to an engine", null)
         val packages = context.packageManager

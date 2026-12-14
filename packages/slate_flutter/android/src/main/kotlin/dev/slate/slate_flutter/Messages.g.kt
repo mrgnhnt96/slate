@@ -283,6 +283,12 @@ interface SlateHostApi {
    * runs `main` before any activity does still gets the token.
    */
   fun launchToken(callback: (Result<String?>) -> Unit)
+  /**
+   * The port the computer asked for, or null: iOS's launch environment
+   * `SLATE_PORT`, which Dart's `Platform.environment` can't see because
+   * it's empty on iOS. Android serves on a Unix socket and answers null.
+   */
+  fun launchPort(): String?
 
   companion object {
     /** The codec used by SlateHostApi. */
@@ -321,6 +327,21 @@ interface SlateHostApi {
                 reply.reply(MessagesPigeonUtils.wrapResult(data))
               }
             }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.slate_flutter.SlateHostApi.launchPort$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.launchPort())
+            } catch (exception: Throwable) {
+              MessagesPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
           }
         } else {
           channel.setMessageHandler(null)

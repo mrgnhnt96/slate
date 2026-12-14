@@ -31,13 +31,10 @@ abstract final class SlateServer {
   @visibleForTesting
   static bool debugBuild = kDebugMode;
 
-  /// Where the server learns the app's id and the launch token.
+  /// Where the server learns the app's id, the launch token and the port
+  /// asked for.
   @visibleForTesting
   static SlateHostApi host = SlateHostApi();
-
-  /// Where the server reads `SLATE_PORT`.
-  @visibleForTesting
-  static Map<String, String> environment = Platform.environment;
 
   /// The server, while it serves.
   @visibleForTesting
@@ -100,12 +97,14 @@ abstract final class SlateServer {
   }
 
   /// Android: the abstract Unix socket `@slate_<package>`. iOS: loopback
-  /// TCP on `SLATE_PORT`, or the first free port from 7528 to 7537.
+  /// TCP on `SLATE_PORT`, or the first free port from 7528 to 7537. The
+  /// port comes from the platform side: `Platform.environment` is empty on
+  /// iOS.
   static Future<ServerSocket> _bind(AppInfo app) async {
     if (Platform.isAndroid) {
       return ServerSocket.bind(InternetAddress('@slate_${app.id}', type: InternetAddressType.unix), 0);
     }
-    final asked = environment['SLATE_PORT'];
+    final asked = await host.launchPort();
     if (asked != null) {
       final port = int.tryParse(asked);
       if (port == null || port < 1 || port > 65535) throw const NotServing('SLATE_PORT must be a port number');

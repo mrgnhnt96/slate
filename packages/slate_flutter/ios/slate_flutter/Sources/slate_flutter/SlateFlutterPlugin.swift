@@ -2,7 +2,7 @@ import Flutter
 import UIKit
 
 /// Tells the Dart server which app it's in, for `GET /info`, and the token
-/// the computer launched it with.
+/// and port the computer launched it with.
 public class SlateFlutterPlugin: NSObject, FlutterPlugin, SlateHostApi {
   public static func register(with registrar: FlutterPluginRegistrar) {
     SlateHostApiSetup.setUp(binaryMessenger: registrar.messenger(), api: SlateFlutterPlugin())
@@ -24,5 +24,11 @@ public class SlateFlutterPlugin: NSObject, FlutterPlugin, SlateHostApi {
   /// `SIMCTL_CHILD_SLATE_TOKEN`.
   func launchToken(completion: @escaping (Result<String?, Error>) -> Void) {
     completion(.success(ProcessInfo.processInfo.environment["SLATE_TOKEN"]))
+  }
+
+  /// The launch environment's `SLATE_PORT`, set the same way as the token.
+  /// Dart reads it from here because `Platform.environment` is empty on iOS.
+  func launchPort() throws -> String? {
+    ProcessInfo.processInfo.environment["SLATE_PORT"]
   }
 }

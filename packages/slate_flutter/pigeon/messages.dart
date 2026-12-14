@@ -41,4 +41,9 @@ abstract class SlateHostApi {
   /// runs `main` before any activity does still gets the token.
   @asyncCallback
   String? launchToken();
+
+  /// The port the computer asked for, or null: iOS's launch environment
+  /// `SLATE_PORT`, which Dart's `Platform.environment` can't see because
+  /// it's empty on iOS. Android serves on a Unix socket and answers null.
+  String? launchPort();
 }

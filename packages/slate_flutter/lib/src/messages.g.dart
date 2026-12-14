@@ -225,4 +225,25 @@ class SlateHostApi {
     );
     return pigeonVar_replyValue as String?;
   }
+
+  /// The port the computer asked for, or null: iOS's launch environment
+  /// `SLATE_PORT`, which Dart's `Platform.environment` can't see because
+  /// it's empty on iOS. Android serves on a Unix socket and answers null.
+  Future<String?> launchPort() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.slate_flutter.SlateHostApi.launchPort$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as String?;
+  }
 }
