@@ -199,6 +199,12 @@ fn fallback_warnings(test: &Test, options: &Options) -> Vec<String> {
         Ok(()) => "the app didn't serve (a release build, or one with an older slate)".to_owned(),
     };
     let mut missed = Vec::new();
+    if options.debug.is_some() {
+        missed.push("breakpoints");
+    }
+    if options.walk.is_some() {
+        missed.push("the doctor's look at its screens");
+    }
     if options.record {
         missed.push("recording");
     }
@@ -334,6 +340,8 @@ mod tests {
             encoding: Encoding::Gif,
             ffmpeg: None,
             update_baselines: false,
+            debug: None,
+            walk: None,
             seed: 0,
         };
         let warnings = fallback_warnings(&test, &options);
@@ -419,6 +427,8 @@ mod tests {
             encoding: Encoding::Gif,
             ffmpeg: None,
             update_baselines: false,
+            debug: None,
+            walk: None,
             seed: 0,
         };
         let mut reporter = Reporter::new(crate::report::Format::Text, Vec::new());

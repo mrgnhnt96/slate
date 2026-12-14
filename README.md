@@ -504,6 +504,53 @@ A steps file can record part of a test itself, with two steps slate plays rather
 slate check tests/
 ```
 
+## Debug a test
+
+`--break-at file:line` pauses before the steps on that line, in a test or in a function it calls; give it again for more breakpoints. It needs an app with a server (`--to`, slate.toml's app, or an app that serves after `--`), plays one test at a time, and tells stdout as `--format ndjson`, which is what an editor reads:
+
+```sh
+slate drive --steps inbox.slate --out run --to phone --break-at inbox.slate:12
+```
+
+```json
+{"event":"paused","reason":"breakpoint","test":"sends mail","file":"inbox.slate","line":12,"step":"tap inbox.compose","resolved":[{"name":"inbox.compose","kind":"field","line":3,"selector":"…"}]}
+```
+
+While it's paused, write one command a line to its stdin:
+
+| Command | What happens |
+| --- | --- |
+| `resume` | It runs to the next breakpoint. |
+| `step` | It plays the line and pauses before the next one that plays, inside a function or a block too (`"reason":"step"`). |
+| `stop` | It plays nothing more. That test and the ones after it are `skipped`, and the run exits 0 unless something had failed. |
+
+Anything else gets `{"event":"error","message":…}` and it stays paused. Closing stdin stops the run. Time spent paused doesn't count against a test's time or a `timeout` block.
+
+Every step also says what its names stood for: the functions it was called through and the screens, fields and aliases it wrote, each with the line that defines it. It's `resolved` in `ndjson` and `report.json`, and `--format verbose` prints it under the step:
+
+```text
+  ✓ 3. open_mail("Lunch?") › tap inbox.compose (41ms)  line 9
+      open_mail → function (line 8)
+      inbox.compose → field (line 3): …
+```
+
+## Check an app's ids
+
+`slate doctor ids` reports accessibility ids that two nodes on one screen share, and controls with no id (buttons, fields, switches and anything else that takes a press or a value). Hidden nodes aren't checked. It reads the screen a connected app shows, or plays tests and checks the screen as each starts and after each step:
+
+```sh
+slate doctor ids --to phone
+slate doctor ids --to phone --steps tests/*.slate --skip ids.skip
+```
+
+```text
+duplicate id #row: 2 nodes (ListItem "Lunch?", ListItem "Invoice"), after inbox.slate:12 tap #refresh
+no id: Button "Send" in #toolbar, at the start of sends mail
+1 duplicate id, 1 control with no id (8 screens checked)
+```
+
+A finding on several screens is told once, with the first. The skip file is one selector a line, `//` before a comment, and what they pick isn't checked. `--json` prints `{"screens", "unread", "duplicates", "missing", "skipped"}`. With `--steps`, the run itself is told on stderr, and its reports are thrown away unless `--out` names a folder; `--tags`, `--exclude-tags`, `-t`, `--var`, `--config` and `-- app` work as for `slate drive`. It exits 1 when it finds anything, else as the run did.
+
 ## A project file, app instances and parallel runs
 
 A `slate.toml` holds what a run of a project needs, so the command line doesn't have to:

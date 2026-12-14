@@ -21,31 +21,41 @@
 //! `button "Archive" in #toolbar in #inbox`. A name goes where a role does
 //! in any selector: `click inbox.compose`, `expect count(row in inbox) > 2`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use crate::select::Selector;
 
-use super::Param;
+use super::{Name, NameKind, Param};
 
 /// A screen, one of its fields, or an alias: a selector with a name.
 #[derive(Debug)]
 pub(super) struct Ref {
     /// The name it was reached by, with its screen's: `inbox.toolbar`.
     pub path: String,
+    pub kind: NameKind,
+    /// The line that defines it.
+    pub line: usize,
     pub selector: Selector,
     pub fields: BTreeMap<String, Rc<Ref>>,
 }
 
 /// The screens and aliases a selector may name.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Refs(HashMap<String, Rc<Ref>>);
+pub(super) struct Refs {
+    names: HashMap<String, Rc<Ref>>,
+    /// The names each line used, shared with every clone.
+    used: Rc<RefCell<BTreeMap<usize, Vec<Name>>>>,
+}
 
 /// A selector's text with the names in it put in as `*:is(...)`.
 pub(super) struct Expanded {
     pub text: String,
     /// Each name put in: where it ends in the text as written and in this.
     edits: Vec<(usize, usize)>,
+    /// What each name put in was.
+    pub used: Vec<Name>,
     /// The selector a name that is the whole selector stands for.
     alone: Option<Selector>,
 }
@@ -73,7 +83,23 @@ impl Expanded {
 
 impl Refs {
     pub fn insert(&mut self, name: String, value: Rc<Ref>) {
-        self.0.insert(name, value);
+        self.names.insert(name, value);
+    }
+
+    /// Records that line `line` used `names`, each once.
+    pub fn note(&self, line: usize, names: &[Name]) {
+        let mut used = self.used.borrow_mut();
+        let noted = used.entry(line).or_default();
+        for name in names {
+            if !noted.contains(name) {
+                noted.push(name.clone());
+            }
+        }
+    }
+
+    /// The names each line used.
+    pub fn used(&self) -> BTreeMap<usize, Vec<Name>> {
+        self.used.borrow().clone()
     }
 
     /// `text` (a line from where a selector starts) with the screens and
@@ -81,11 +107,12 @@ impl Refs {
     /// where a role goes is a name: not an id's, a property's, or one in
     /// quotes or brackets.
     pub fn expand(&self, text: &str) -> Result<Option<Expanded>, (usize, String)> {
-        if self.0.is_empty() {
+        if self.names.is_empty() {
             return Ok(None);
         }
         let mut out = String::new();
         let mut edits = Vec::new();
+        let mut used = Vec::new();
         let mut alone = None;
         let mut depth = 0usize;
         let mut prev = ' ';
@@ -123,6 +150,12 @@ impl Refs {
                                 alone = Some(found.selector.clone());
                             }
                             edits.push((end, out.len()));
+                            used.push(Name {
+                                name: word.to_owned(),
+                                kind: found.kind,
+                                line: found.line,
+                                selector: Some(found.selector.as_str().to_owned()),
+                            });
                         }
                         _ => out.push_str(word),
                     }
@@ -133,7 +166,7 @@ impl Refs {
             out.push(c);
             prev = c;
         }
-        Ok((!edits.is_empty()).then_some(Expanded { text: out, edits, alone }))
+        Ok((!edits.is_empty()).then_some(Expanded { text: out, edits, used, alone }))
     }
 
     /// The screen, field or alias `word` names (`inbox.toolbar.archive`),
@@ -142,7 +175,7 @@ impl Refs {
         let mut parts = word.split('.');
         let first = parts.next().unwrap_or_default();
         // Anything else, the selector reads (or a value after it does).
-        let Some(mut found) = self.0.get(first) else {
+        let Some(mut found) = self.names.get(first) else {
             return Ok(None);
         };
         let mut offset = at + first.len() + 1;

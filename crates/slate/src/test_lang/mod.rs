@@ -74,9 +74,11 @@ mod defs;
 mod statement;
 pub mod values;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::rc::Rc;
+
+use serde::{Deserialize, Serialize};
 
 use crate::protocol::Size;
 use crate::steps::Step;
@@ -92,6 +94,33 @@ pub struct File {
     pub tests: Vec<Test>,
     /// The `fn` blocks its tests call.
     pub functions: Vec<Function>,
+    /// The screens, fields and aliases each line names, by line: the names
+    /// are put into its selectors as the file is read, so this is what's left
+    /// to say which was meant.
+    pub names: BTreeMap<usize, Vec<Name>>,
+}
+
+/// A name a line used and what it stood for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Name {
+    /// As the line wrote it: `inbox.compose`.
+    pub name: String,
+    pub kind: NameKind,
+    /// The line that defines it.
+    pub line: usize,
+    /// The selector it stands for; a function has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameKind {
+    Screen,
+    /// A screen's field.
+    Field,
+    Alias,
+    Function,
 }
 
 /// `fn name(param, param = default) {`: lines a test runs by calling it.
@@ -264,7 +293,7 @@ pub fn parse(text: &str) -> Result<File, Vec<Error>> {
     first.definitions();
     let mut reader = Reader::new(text, first.defs);
     reader.errors = first.errors;
-    let mut file = File { app: None, tests: Vec::new(), functions: Vec::new() };
+    let mut file = File { app: None, tests: Vec::new(), functions: Vec::new(), names: BTreeMap::new() };
     while let Some(mut cursor) = reader.next_line() {
         match cursor.peek_word() {
             // Read already.
@@ -318,6 +347,7 @@ pub fn parse(text: &str) -> Result<File, Vec<Error>> {
         reader.errors.push(reader.line_error(line, message));
     }
     if reader.errors.is_empty() {
+        file.names = reader.defs.refs.used();
         Ok(file)
     } else {
         reader.errors.sort_by_key(|error| (error.line, error.column));
@@ -579,7 +609,13 @@ impl<'a> Reader<'a> {
         cursor.expect("alias")?;
         let (names, selector) = self.named_selector(cursor, "the alias's name, like alias send = button \"Send\"")?;
         cursor.end()?;
-        let found = Rc::new(Ref { path: names[0].1.clone(), selector, fields: Default::default() });
+        let found = Rc::new(Ref {
+            path: names[0].1.clone(),
+            kind: NameKind::Alias,
+            line: cursor.line(),
+            selector,
+            fields: Default::default(),
+        });
         self.define(cursor, &names, "alias", &found);
         Ok(())
     }
@@ -599,7 +635,7 @@ impl<'a> Reader<'a> {
             cursor.end()?;
             Default::default()
         };
-        let found = Rc::new(Ref { path, selector, fields });
+        let found = Rc::new(Ref { path, kind: NameKind::Screen, line, selector, fields });
         self.define(cursor, &names, "screen", &found);
         Ok(())
     }
@@ -647,7 +683,7 @@ impl<'a> Reader<'a> {
                 }
                 Default::default()
             };
-            let found = Rc::new(Ref { path: full, selector, fields: inner });
+            let found = Rc::new(Ref { path: full, kind: NameKind::Field, line, selector, fields: inner });
             for (at, name) in names {
                 if let Some(first) = lines.get(&name) {
                     reader
