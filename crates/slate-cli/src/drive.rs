@@ -1,10 +1,10 @@
-//! `slate drive` without `--to`: launch the app hidden with a steps file,
+//! `slate drive -- app`: launch the app hidden with a steps file,
 //! wait while it plays them, then save each shot in points, each menu bar
 //! record and each accessibility tree, and tell what it played as a test.
 //!
 //! The app plays the steps itself, so a test here gets no time for each
 //! step, no shot after a failure and no recording: those need an app's
-//! server (`--to`).
+//! server (`--to`, or slate.toml's app run as instances).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -12,16 +12,28 @@ use std::time::{Duration, Instant};
 use slate::protocol::{ENV_OUT, ENV_STEPS};
 use slate::steps::{self, Drive, Step};
 
-use crate::DriveArgs;
 use crate::report::{Problem, Saved, SavedKind, Status, TestReport, millis};
 use crate::run::{Item, Test};
-use crate::shoot::{App, launch, to_points};
+use crate::shoot::{App, launch as launch_app, to_points};
+use slate::Size;
+
+/// The app to launch for each test, and how long to give it.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    /// The app and its arguments.
+    pub app: Vec<String>,
+    pub size: Option<Size>,
+    /// Milliseconds from opening the window to the first step.
+    pub wait: u64,
+    /// Milliseconds the steps get after the wait and their own waits.
+    pub timeout: u64,
+}
 
 /// Plays a test in the app, saving what its steps save in `dir`.
-pub fn play(args: &DriveArgs, test: &Test, dir: &Path, out: &Path) -> TestReport {
+pub fn play(launch: &Launch, test: &Test, dir: &Path, out: &Path) -> TestReport {
     let started = Instant::now();
     let mut report = test.report();
-    let result = drive(args, &test.path, &test.steps(), dir);
+    let result = drive(launch, test, dir);
     report.duration_ms = millis(started.elapsed());
     match result {
         Ok((drive, saved)) => tell(&mut report, test, drive, saved, out),
@@ -68,15 +80,39 @@ fn tell(report: &mut TestReport, test: &Test, drive: Drive, saved: Vec<AppSaved>
 /// What the app saved: its kind, the name from the steps and the file.
 type AppSaved = (SavedKind, String, PathBuf);
 
-fn drive(args: &DriveArgs, steps_file: &Path, steps: &[Step], out: &Path) -> Result<(Drive, Vec<AppSaved>), String> {
-    let steps_file =
-        std::fs::canonicalize(steps_file).map_err(|error| format!("reading {}: {error}", steps_file.display()))?;
+fn drive(launch: &Launch, test: &Test, out: &Path) -> Result<(Drive, Vec<AppSaved>), String> {
+    let steps = &test.steps();
+    let reading = |error| format!("reading {}: {error}", test.path.display());
+    let folder = std::fs::canonicalize(
+        test.path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new(".")),
+    )
+    .map_err(reading)?;
+    // Steps with variables filled in go beside the file, where the app looks
+    // for files to drop, and are gone after the test.
+    let expanded = match &test.expanded {
+        Some(text) => {
+            let mut file = tempfile::Builder::new()
+                .prefix(".slate-steps-")
+                .suffix(".json")
+                .tempfile_in(&folder)
+                .map_err(|error| format!("writing the steps beside {}: {error}", test.path.display()))?;
+            std::io::Write::write_all(&mut file, text.as_bytes())
+                .map_err(|error| format!("writing the steps beside {}: {error}", test.path.display()))?;
+            Some(file)
+        }
+        None => None,
+    };
+    let steps_file = match &expanded {
+        Some(file) => file.path().to_owned(),
+        None => std::fs::canonicalize(&test.path).map_err(reading)?,
+    };
     let dir = tempfile::Builder::new()
         .prefix("slate-drive-")
         .tempdir()
         .map_err(|error| format!("making a folder for the shots: {error}"))?;
-    let mut app = launch(&args.app, args.size, args.wait, &[(ENV_STEPS, &steps_file), (ENV_OUT, dir.path())])?;
-    let timeout = Duration::from_millis(args.wait + args.timeout) + steps::duration(steps);
+    let mut app =
+        launch_app(&launch.app, launch.size, launch.wait, &[(ENV_STEPS, &steps_file), (ENV_OUT, dir.path())])?;
+    let timeout = Duration::from_millis(launch.wait + launch.timeout) + steps::duration(steps);
     let drive = wait_for_drive(&mut app, dir.path(), timeout)?;
     drop(app);
     std::fs::create_dir_all(out).map_err(|error| format!("making {}: {error}", out.display()))?;
@@ -179,21 +215,8 @@ mod tests {
         assert!(copy_records(&missing, from.path(), out.path()).unwrap_err().contains("gone.json"));
     }
 
-    fn args(app: &str) -> DriveArgs {
-        DriveArgs {
-            steps: vec![],
-            out: PathBuf::from("out"),
-            size: None,
-            wait: 0,
-            timeout: 100,
-            to: None,
-            format: crate::report::Format::Text,
-            shots: crate::run::Shots::Failure,
-            record: false,
-            video: crate::record::Video::Auto,
-            update_baselines: false,
-            app: vec![app.into()],
-        }
+    fn args(app: &str) -> Launch {
+        Launch { app: vec![app.into()], size: None, wait: 0, timeout: 100 }
     }
 
     #[test]

@@ -4,10 +4,12 @@
 //! app) and read and drive it over `docs/protocol.md`.
 
 mod client;
+mod config;
 mod connect;
 mod drive;
 #[cfg(test)]
 mod fake;
+mod launch;
 mod record;
 mod remote;
 mod report;
@@ -18,7 +20,7 @@ mod visual;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use slate::Size;
 
 use crate::record::Video;
@@ -68,6 +70,20 @@ enum Command {
     Connect(ConnectArgs),
     /// Drop a connection: remove its port forward and stop the app it launched.
     Disconnect(DisconnectArgs),
+    /// Print the settings slate.toml, the flags and the environment give, and where each came from.
+    /// Secrets are never printed.
+    Config(launch::ConfigArgs),
+    /// Launch the project's app hidden and keep it running, so runs reuse it.
+    ///
+    /// Example: slate up --count 3
+    Up(launch::UpArgs),
+    /// Check that slate's instances, or a connection's app (--to), answer.
+    Health(launch::HealthArgs),
+    /// Quit the app instances slate launched and left running.
+    Cleanup(launch::CleanupArgs),
+    /// Quits a run's instance when the run ends without quitting it.
+    #[command(hide = true)]
+    WatchInstance(launch::WatchArgs),
     /// Print a connected app's accessibility tree as JSON, or the nodes a selector picks.
     ///
     /// Example: slate tree --select 'button in #toolbar'
@@ -214,36 +230,71 @@ pub struct DriveArgs {
     /// captures/ and the reports.
     #[arg(long)]
     pub out: PathBuf,
-    /// The window size in points, WIDTHxHEIGHT. The app's own size when left out.
+    #[command(flatten)]
+    pub project: launch::ProjectArgs,
+    /// The window size in points, WIDTHxHEIGHT. slate.toml's, else the app's own size, when left out.
     #[arg(long, value_parser = Size::parse, conflicts_with = "to")]
     pub size: Option<Size>,
-    /// Milliseconds from opening the window to the first step, for the app to load.
-    #[arg(long, default_value_t = 1000)]
-    pub wait: u64,
-    /// Give up when the steps haven't finished this many milliseconds after the wait and their own waits.
-    #[arg(long, default_value_t = 30_000)]
-    pub timeout: u64,
+    /// Milliseconds from opening the window to the first step, for the app to load [default: 1000].
+    #[arg(long)]
+    pub wait: Option<u64>,
+    /// Give up when the steps of an app launched for a test haven't finished this many milliseconds after the
+    /// wait and their own waits [default: 30000].
+    #[arg(long)]
+    pub timeout: Option<u64>,
+    /// Milliseconds slate.toml's app gets to answer once launched [default: 30000].
+    #[arg(long, conflicts_with = "to")]
+    pub launch_timeout: Option<u64>,
+    /// Play the tests across this many hidden instances of the app (at most 10), from one queue, as one run
+    /// [default: 1].
+    #[arg(long, value_name = "N", conflicts_with = "to",
+          value_parser = clap::value_parser!(u16).range(1..=config::MAX_PARALLEL as i64))]
+    pub parallel: Option<u16>,
+    /// Launch slate.toml's app afresh even when an instance left running still answers.
+    #[arg(long, conflicts_with = "to")]
+    pub fresh: bool,
     /// Play the steps through this connection's server (from slate connect --as) instead of launching an app.
     #[arg(long, value_name = "NAME")]
     pub to: Option<String>,
     /// How to tell the run on stdout.
     #[arg(long, value_enum, default_value_t)]
     pub format: Format,
-    /// When to shoot the app by itself, into <out>/captures/ (with --to).
-    #[arg(long, value_enum, default_value_t)]
-    pub shots: Shots,
-    /// Record each test, into <out>/captures/<test>.mp4 or .gif (with --to).
+    /// When to shoot the app by itself, into <out>/captures/ (with an app's server) [default: failure].
+    #[arg(long, value_enum)]
+    pub shots: Option<Shots>,
+    /// Record each test, into <out>/captures/<test>.mp4 or .gif (with an app's server).
     #[arg(long)]
     pub record: bool,
-    /// How to save recordings: MP4 needs ffmpeg on the PATH.
-    #[arg(long, value_enum, default_value_t)]
-    pub video: Video,
-    /// Save the pictures compare steps find new or different as their baselines (with --to).
-    #[arg(long, requires = "to")]
+    /// How to save recordings: MP4 needs ffmpeg on the PATH [default: auto].
+    #[arg(long, value_enum)]
+    pub video: Option<Video>,
+    /// Save the pictures compare steps find new or different as their baselines (with an app's server).
+    #[arg(long)]
     pub update_baselines: bool,
-    /// The app and its arguments, after `--`.
-    #[arg(last = true, required_unless_present = "to", conflicts_with = "to", value_name = "APP")]
+    /// The app and its arguments, after `--`: launched for each test, playing the steps itself. Without it,
+    /// slate.toml's app runs as instances slate drives through their server.
+    #[arg(last = true, conflicts_with = "to", value_name = "APP")]
     pub app: Vec<String>,
+}
+
+impl DriveArgs {
+    /// The flags that win over slate.toml.
+    pub fn flags(&self) -> config::Flags {
+        let name = |value: Option<clap::builder::PossibleValue>| value.map(|value| value.get_name().to_owned());
+        config::Flags {
+            app: self.app.clone(),
+            size: self.size,
+            reuse: self.fresh.then_some(false),
+            launch: self.launch_timeout,
+            wait: self.wait,
+            test: self.timeout,
+            shots: self.shots.and_then(|shots| name(shots.to_possible_value())),
+            record: self.record.then_some(true),
+            video: self.video.and_then(|video| name(video.to_possible_value())),
+            parallel: self.parallel.map(usize::from),
+            ..self.project.flags()
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -256,6 +307,11 @@ fn main() -> ExitCode {
         Command::Check(args) => run::check(&args.files),
         Command::Connect(args) => done(connect::run(&args)),
         Command::Disconnect(args) => done(connect::disconnect(&args.name, args.keep_app)),
+        Command::Config(args) => launch::config_command(&args).map(|()| Code::Pass).map_err(Exit::config),
+        Command::Up(args) => done(launch::up_command(&args)),
+        Command::Health(args) => done(launch::health_command(&args)),
+        Command::Cleanup(args) => done(launch::cleanup_command(&args)),
+        Command::WatchInstance(args) => done(launch::watch(&args.id, args.owner)),
         Command::Tree(args) => remote::tree_command(&args).map(|()| Code::Pass),
         Command::Act(args) => remote::act_command(&args).map(|()| Code::Pass),
         Command::Shot(args) => remote::shot_command(&args).map(|()| Code::Pass),
@@ -298,21 +354,59 @@ mod tests {
             parse_drive(&["drive", "--steps", "s.json", "--out", "shots", "--size", "800x500", "--", "app", "-v"])
                 .unwrap();
         assert_eq!(args.steps, [PathBuf::from("s.json")]);
-        assert_eq!(
-            (args.format, args.shots, args.record, args.video),
-            (Format::Text, Shots::Failure, false, Video::Auto)
-        );
+        assert_eq!((args.format, args.shots, args.record, args.video), (Format::Text, None, false, None));
         assert_eq!(args.out, PathBuf::from("shots"));
         assert_eq!(args.size, Some(Size { width: 800., height: 500. }));
-        assert_eq!((args.wait, args.timeout), (1000, 30_000));
+        assert_eq!((args.wait, args.timeout), (None, None));
         assert_eq!(args.app, ["app", "-v"]);
     }
 
     #[test]
-    fn drive_needs_steps_an_out_folder_and_an_app() {
+    fn drive_needs_steps_and_an_out_folder() {
         assert!(parse_drive(&["drive", "--out", "o", "--", "app"]).is_err());
         assert!(parse_drive(&["drive", "--steps", "s.json", "--", "app"]).is_err());
-        assert!(parse_drive(&["drive", "--steps", "s.json", "--out", "o"]).is_err());
+        // slate.toml can name the app.
+        assert!(parse_drive(&["drive", "--steps", "s.json", "--out", "o"]).is_ok());
+    }
+
+    #[test]
+    fn drive_flags_win_over_slate_toml() {
+        let args = parse_drive(&[
+            "drive",
+            "--steps",
+            "s.json",
+            "--out",
+            "o",
+            "--parallel",
+            "4",
+            "--fresh",
+            "--wait",
+            "5",
+            "--timeout",
+            "6",
+            "--launch-timeout",
+            "7",
+            "--shots",
+            "never",
+            "--video",
+            "mp4",
+            "--var",
+            "user=ann",
+            "--config",
+            "x/slate.toml",
+        ])
+        .unwrap();
+        let flags = args.flags();
+        assert_eq!((flags.parallel, flags.reuse, flags.record), (Some(4), Some(false), None));
+        assert_eq!((flags.wait, flags.test, flags.launch), (Some(5), Some(6), Some(7)));
+        assert_eq!((flags.shots.as_deref(), flags.video.as_deref()), (Some("never"), Some("mp4")));
+        assert_eq!(flags.vars, [("user".to_owned(), "ann".to_owned())]);
+        assert_eq!(args.project.config, Some(PathBuf::from("x/slate.toml")));
+        let none = parse_drive(&["drive", "--steps", "s.json", "--out", "o"]).unwrap().flags();
+        assert_eq!((none.parallel, none.reuse, none.shots, none.wait), (None, None, None, None));
+        assert!(parse_drive(&["drive", "--steps", "s.json", "--out", "o", "--parallel", "11"]).is_err());
+        assert!(parse_drive(&["drive", "--steps", "s.json", "--out", "o", "--parallel", "0"]).is_err());
+        assert!(parse_drive(&["drive", "--steps", "s.json", "--out", "o", "--to", "p", "--parallel", "2"]).is_err());
     }
 
     #[test]
@@ -323,7 +417,10 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(args.steps, [PathBuf::from("a.json"), "b.json".into(), "c.json".into()]);
-        assert_eq!((args.format, args.shots, args.record, args.video), (Format::Junit, Shots::Every, true, Video::Gif));
+        assert_eq!(
+            (args.format, args.shots, args.record, args.video),
+            (Format::Junit, Some(Shots::Every), true, Some(Video::Gif))
+        );
         assert!(parse_drive(&["drive", "--steps", "a.json", "--out", "o", "--format", "xml", "--", "app"]).is_err());
     }
 

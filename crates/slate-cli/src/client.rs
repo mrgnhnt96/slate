@@ -67,12 +67,17 @@ pub struct Png {
 
 impl Client {
     pub fn new(port: u16, token: &str) -> Self {
+        Self::with_timeout(port, token, REQUEST_TIMEOUT)
+    }
+
+    /// A client whose requests give up after `timeout`, `/wait` aside.
+    pub fn with_timeout(port: u16, token: &str, timeout: Duration) -> Self {
         let config = ureq::Agent::config_builder()
             // Errors carry a body the protocol defines, read below.
             .http_status_as_error(false)
             // The server is on the loopback: an HTTP_PROXY must not carry the token off it.
             .proxy(None)
-            .timeout_global(Some(REQUEST_TIMEOUT))
+            .timeout_global(Some(timeout))
             .build();
         Self { agent: config.into(), base: format!("http://127.0.0.1:{port}"), token: token.to_owned() }
     }

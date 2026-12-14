@@ -123,6 +123,14 @@ pub struct Problem {
 }
 
 impl Problem {
+    /// Passes its text through `redact`.
+    pub fn redact(&mut self, redact: Redact) {
+        self.message = redact(&self.message);
+        for value in [&mut self.expected, &mut self.actual].into_iter().flatten() {
+            *value = redact(value);
+        }
+    }
+
     /// A test failure. Its expected and actual values are read from the
     /// message when it has them (see [`expected_actual`]).
     pub fn failure(message: impl Into<String>) -> Self {
@@ -254,6 +262,14 @@ impl StepReport {
     pub fn new(index: usize, step: impl Into<String>, line: Option<usize>, status: Status) -> Self {
         Self { index, step: step.into(), line, status, duration_ms: None, problem: None, saved: Vec::new() }
     }
+
+    /// Passes its text through `redact`: a step can type a secret.
+    pub fn redact(&mut self, redact: Redact) {
+        self.step = redact(&self.step);
+        if let Some(problem) = &mut self.problem {
+            problem.redact(redact);
+        }
+    }
 }
 
 /// One test: a steps file, or a test in a test file.
@@ -299,6 +315,19 @@ impl TestReport {
             failed_step: None,
             saved: Vec::new(),
             warnings: Vec::new(),
+        }
+    }
+
+    /// Passes its text through `redact`, steps and all.
+    pub fn redact(&mut self, redact: Redact) {
+        for step in &mut self.steps {
+            step.redact(redact);
+        }
+        if let Some(problem) = &mut self.problem {
+            problem.redact(redact);
+        }
+        for warning in &mut self.warnings {
+            *warning = redact(warning);
         }
     }
 
@@ -454,18 +483,27 @@ pub enum Format {
     Junit,
 }
 
+/// Rewrites text before anyone sees it: swaps secrets out.
+pub type Redact<'a> = &'a (dyn Fn(&str) -> String + Sync);
+
 /// Tells a run as it goes.
-pub struct Reporter<W: Write> {
+pub struct Reporter<'a, W: Write> {
     format: Format,
     out: W,
+    redact: Option<Redact<'a>>,
 }
 
-impl<W: Write> Reporter<W> {
+impl<'a, W: Write> Reporter<'a, W> {
     pub fn new(format: Format, out: W) -> Self {
-        Self { format, out }
+        Self { format, out, redact: None }
     }
 
-    #[cfg(test)]
+    /// Passes every step and test through `redact` before telling it.
+    pub fn redacting(mut self, redact: Redact<'a>) -> Self {
+        self.redact = Some(redact);
+        self
+    }
+
     pub fn into_inner(self) -> W {
         self.out
     }
@@ -492,6 +530,15 @@ impl<W: Write> Reporter<W> {
     }
 
     pub fn step(&mut self, test: &str, step: &StepReport) {
+        let mut redacted;
+        let step = match self.redact {
+            Some(redact) => {
+                redacted = step.clone();
+                redacted.redact(redact);
+                &redacted
+            }
+            None => step,
+        };
         match self.format {
             Format::Ndjson => {
                 let mut event = serde_json::to_value(step).unwrap_or_default();
@@ -515,6 +562,15 @@ impl<W: Write> Reporter<W> {
     }
 
     pub fn test_end(&mut self, test: &TestReport) {
+        let mut redacted;
+        let test = match self.redact {
+            Some(redact) => {
+                redacted = test.clone();
+                redacted.redact(redact);
+                &redacted
+            }
+            None => test,
+        };
         match self.format {
             Format::Ndjson => {
                 let mut event = serde_json::to_value(test).unwrap_or_default();

@@ -8,6 +8,8 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -16,7 +18,10 @@ use slate::wire::Info;
 
 use crate::DriveArgs;
 use crate::client::Client;
-use crate::record::{self, Encoding, Recorder};
+use crate::config::{self, Set, Vars};
+use crate::drive::Launch;
+use crate::launch::{self, Instances, Want};
+use crate::record::{self, Encoding, Recorder, Video};
 use crate::remote;
 use crate::report::{Code, Exit, Problem, Reporter, Run, Saved, SavedKind, Status, StepReport, TestReport, millis};
 use crate::visual::{self, Baselines};
@@ -71,6 +76,8 @@ pub struct Test {
     pub file: String,
     pub path: PathBuf,
     pub lines: Vec<Line>,
+    /// The file's text with its `${…}` filled in, when it has any.
+    pub expanded: Option<String>,
 }
 
 impl Test {
@@ -107,27 +114,55 @@ impl Test {
     }
 }
 
+/// Fills a steps file's `${…}` in: its path and text in, the text out.
+pub type Expand<'a> = &'a mut dyn FnMut(&Path, &str) -> Result<String, String>;
+
+/// Why a steps file wasn't read.
+enum Unread {
+    /// Its variables couldn't be filled in.
+    Expand(String),
+    Parse(String),
+}
+
 /// Reads a steps file as a test.
 pub fn read(path: &Path) -> Result<Test, String> {
-    let text = std::fs::read_to_string(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    read_with(path, &mut |_, text| Ok(text.to_owned()))
+        .map_err(|(Unread::Expand(problem) | Unread::Parse(problem))| problem)
+}
+
+fn read_with(path: &Path, expand: Expand) -> Result<Test, Unread> {
+    let text =
+        std::fs::read_to_string(path).map_err(|error| Unread::Parse(format!("reading {}: {error}", path.display())))?;
     let file = path.display().to_string();
-    let lines = parse(&text).map_err(|problem| format!("{file}:{problem}"))?;
+    let expanded = expand(path, &text).map_err(|problem| Unread::Expand(format!("{file}: {problem}")))?;
+    let lines = parse(&expanded).map_err(|problem| Unread::Parse(format!("{file}:{problem}")))?;
     let name = path.file_stem().map_or_else(|| file.clone(), |stem| stem.to_string_lossy().into_owned());
-    Ok(Test { name, file, path: path.to_owned(), lines })
+    let expanded = (expanded != text).then_some(expanded);
+    Ok(Test { name, file, path: path.to_owned(), lines, expanded })
 }
 
 /// Reads the steps files, giving every problem in all of them at once.
+#[cfg(test)]
 pub fn read_all(paths: &[PathBuf]) -> Result<Vec<Test>, Exit> {
+    read_all_with(paths, &mut |_, text| Ok(text.to_owned()))
+}
+
+/// Reads the steps files with their variables filled in by `expand`.
+pub fn read_all_with(paths: &[PathBuf], expand: Expand) -> Result<Vec<Test>, Exit> {
     let mut tests = Vec::new();
-    let mut problems = Vec::new();
+    let (mut unset, mut problems) = (Vec::new(), Vec::new());
     for path in paths {
-        match read(path) {
+        match read_with(path, expand) {
             Ok(test) => tests.push(test),
-            Err(problem) => problems.push(problem),
+            Err(Unread::Expand(problem)) => unset.push(problem),
+            Err(Unread::Parse(problem)) => problems.push(problem),
         }
     }
     if !problems.is_empty() {
         return Err(Exit::parse(problems.join("\n")));
+    }
+    if !unset.is_empty() {
+        return Err(Exit::config(unset.join("\n")));
     }
     // Two files with one name, from two folders, get a folder each.
     for index in 0..tests.len() {
@@ -292,7 +327,7 @@ pub fn play<W: Write>(
     dir: &Path,
     out: &Path,
     options: &Options,
-    reporter: &mut Reporter<W>,
+    reporter: &mut Reporter<'_, W>,
 ) -> TestReport {
     let started = Instant::now();
     let mut report = test.report();
@@ -421,60 +456,157 @@ fn capture(client: &Client, report: &mut TestReport, captures: &Path, out: &Path
     }
 }
 
-/// `slate drive`: plays each steps file as a test, through a connection's
-/// server or in an app it launches, tells the run and writes the run folder.
-pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
-    let tests = read_all(&args.steps)?;
-    let ffmpeg = record::ffmpeg();
-    let encoding = args.video.encoding(ffmpeg.as_deref()).map_err(Exit::config)?;
-    if args.to.is_none() {
-        let records = tests.iter().find(|test| test.records()).map(|test| test.file.as_str());
-        if let Some(file) = records.or(args.record.then_some("--record")) {
-            return Err(Exit::config(format!(
-                "{file}: recording needs an app's server; connect with slate connect and drive with --to"
-            )));
-        }
-        if let Some(test) = tests.iter().find(|test| test.compares()) {
-            return Err(Exit::config(format!(
-                "{}: comparing needs an app's server; connect with slate connect and drive with --to",
-                test.file
-            )));
-        }
-        if args.shots == Shots::Every {
-            return Err(Exit::config("--shots every needs an app's server; drive with --to"));
-        }
-    }
-    let client = args.to.as_deref().map(remote::connection).transpose()?;
-    std::fs::create_dir_all(&args.out)
-        .map_err(|error| Exit::config(format!("making {}: {error}", args.out.display())))?;
-    let update_baselines = args.update_baselines;
-    let options = Options { shots: args.shots, record: args.record, encoding, ffmpeg, update_baselines };
-    let started = (SystemTime::now(), Instant::now());
-    let mut reporter = Reporter::new(args.format, std::io::stdout());
-    reporter.run_start(tests.len(), &args.out);
-    if client.is_some() {
-        std::thread::sleep(Duration::from_millis(args.wait));
-    }
-    let mut reports = Vec::new();
-    for test in &tests {
-        // One test keeps its files in the run folder; more get a folder each.
-        let dir = if tests.len() == 1 { args.out.clone() } else { args.out.join(&test.name) };
-        let report = match &client {
-            Some(client) => play(client, test, &dir, &args.out, &options, &mut reporter),
-            None => {
+/// What plays a run's tests, one test at a time.
+enum Worker {
+    /// An app's server: a connection's, or an instance's.
+    Server {
+        client: Client,
+        /// Milliseconds to give an app just launched before its first test.
+        wait: u64,
+    },
+    /// An app launched for each test that plays the steps itself.
+    Launch(Launch),
+}
+
+impl Worker {
+    fn play<W: Write>(
+        &self,
+        test: &Test,
+        dir: &Path,
+        out: &Path,
+        options: &Options,
+        reporter: &mut Reporter<'_, W>,
+    ) -> TestReport {
+        match self {
+            Worker::Server { client, .. } => play(client, test, dir, out, options, reporter),
+            Worker::Launch(launch) => {
                 reporter.test_start(&test.name, Some(&test.file));
-                let report = crate::drive::play(args, test, &dir, &args.out);
+                let report = crate::drive::play(launch, test, dir, out);
                 for step in &report.steps {
                     reporter.step(&test.name, step);
                 }
                 reporter.test_end(&report);
                 report
             }
-        };
-        reports.push(report);
+        }
+    }
+}
+
+/// Reads a run setting slate.toml gives as text.
+fn choice<T: clap::ValueEnum>(set: &Set<String>, key: &str) -> Result<T, Exit> {
+    T::from_str(&set.value, true)
+        .map_err(|_| Exit::config(format!("{key} = {:?} ({}) isn't one of its choices", set.value, set.from)))
+}
+
+/// `slate drive`: plays each steps file as a test, through a connection's
+/// server, instances of slate.toml's app or an app it launches for each
+/// test, tells the run and writes the run folder. With `--parallel N` the
+/// tests are shared out from one queue to N instances (or apps launched at
+/// once) and told as one run.
+pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
+    let flags = args.flags();
+    let explicit = args.project.config.as_deref();
+    // A connection's app is its own: the folders' files can't disagree on it.
+    let folders: &[PathBuf] = if args.to.is_some() { &[] } else { &args.steps };
+    let settings = config::settings(explicit, folders, &flags).map_err(Exit::config)?;
+    let mut secrets: Vec<Vars> = Vec::new();
+    let tests = read_all_with(&args.steps, &mut |path, text| {
+        let vars = config::vars_for(explicit, path, &flags)?;
+        let expanded = vars.expand_json(text, &[])?;
+        if vars.has_secrets() {
+            secrets.push(vars);
+        }
+        Ok(expanded)
+    })?;
+    let shots: Shots = choice(&settings.shots, "shots")?;
+    let video: Video = choice(&settings.video, "video")?;
+    let record = settings.record.value;
+    let ffmpeg = record::ffmpeg();
+    let encoding = video.encoding(ffmpeg.as_deref()).map_err(Exit::config)?;
+    let app = settings.app.as_ref().map(|set| &set.value);
+    let launch = (args.to.is_none() && !args.app.is_empty()).then(|| Launch {
+        app: args.app.clone(),
+        size: app.and_then(|app| app.size),
+        wait: settings.wait.value,
+        timeout: settings.test.value,
+    });
+    if launch.is_some() {
+        let records = tests.iter().find(|test| test.records()).map(|test| test.file.as_str());
+        if let Some(file) = records.or(record.then_some("--record")) {
+            return Err(Exit::config(format!(
+                "{file}: recording needs an app's server: drive with --to, or name the app in slate.toml"
+            )));
+        }
+        if let Some(test) = tests.iter().find(|test| test.compares()) {
+            return Err(Exit::config(format!(
+                "{}: comparing needs an app's server: drive with --to, or name the app in slate.toml",
+                test.file
+            )));
+        }
+        if args.update_baselines {
+            return Err(Exit::config(
+                "--update-baselines needs an app's server: drive with --to, or name the app in slate.toml",
+            ));
+        }
+        if shots == Shots::Every {
+            return Err(Exit::config(
+                "--shots every needs an app's server: drive with --to, or name the app in slate.toml",
+            ));
+        }
+    }
+    let count = settings.parallel.value.clamp(1, tests.len().max(1));
+    // Held to the end of the run: an instance's lease, and the app with it
+    // when it isn't kept.
+    let mut leases = Vec::new();
+    let workers: Vec<Worker> = match (&args.to, launch) {
+        (Some(name), _) => {
+            let client = remote::connection(name)?;
+            vec![Worker::Server { client, wait: settings.wait.value }]
+        }
+        (None, Some(launch)) => (0..count).map(|_| Worker::Launch(launch.clone())).collect(),
+        (None, None) => {
+            let app = app.cloned().ok_or_else(|| {
+                Exit::config("no app to drive: name one after --, a connection with --to, or app.path in slate.toml")
+            })?;
+            let keep = app.reuse;
+            let want = Want { app, vars: settings.vars.clone(), timeout: Duration::from_millis(settings.launch.value) };
+            let mut say = |text: &str| eprintln!("slate: {text}");
+            let mut instances = Instances {
+                dir: launch::instances_dir().map_err(Exit::config)?,
+                spawn: &mut launch::System,
+                watch: true,
+                say: &mut say,
+            };
+            leases = instances.acquire(&want, count, keep).map_err(Exit::connect)?;
+            leases
+                .iter()
+                .map(|lease| Worker::Server {
+                    client: lease.client(),
+                    wait: if lease.reused { 0 } else { settings.wait.value },
+                })
+                .collect()
+        }
+    };
+    std::fs::create_dir_all(&args.out)
+        .map_err(|error| Exit::config(format!("making {}: {error}", args.out.display())))?;
+    let options = Options { shots, record, encoding, ffmpeg, update_baselines: args.update_baselines };
+    let redact = |text: &str| secrets.iter().fold(text.to_owned(), |text, vars| vars.redact(&text));
+    let reporter = |out| {
+        let reporter = Reporter::new(args.format, out);
+        if secrets.is_empty() { reporter } else { reporter.redacting(&redact) }
+    };
+    let started = (SystemTime::now(), Instant::now());
+    reporter(Output::Live).run_start(tests.len(), &args.out);
+    let mut reports = play_all(&workers, &tests, &args.out, &options, &reporter);
+    drop(leases);
+    if !secrets.is_empty() {
+        for report in &mut reports {
+            report.redact(&redact);
+        }
     }
     let run = Run::new(started.0, started.1.elapsed(), &args.out, reports);
     let code = run.summary.code();
+    let mut reporter = reporter(Output::Live);
     match run.write(&args.out) {
         Ok(html) => {
             reporter.run_end(&run, Some(&html));
@@ -483,6 +615,76 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
         Err(problem) => {
             reporter.run_end(&run, None);
             Err(Exit::connect(format!("the run played, but its report wasn't saved: {problem}")))
+        }
+    }
+}
+
+/// Plays `tests` from one queue: each worker takes the next test when it's
+/// done with one. The reports come back in the tests' order.
+fn play_all<'a>(
+    workers: &[Worker],
+    tests: &[Test],
+    out: &Path,
+    options: &Options,
+    reporter: &(dyn Fn(Output) -> Reporter<'a, Output> + Sync),
+) -> Vec<TestReport> {
+    let next = AtomicUsize::new(0);
+    let reports: Mutex<Vec<Option<TestReport>>> = Mutex::new(vec![None; tests.len()]);
+    // One worker tells each test as it goes; more tell a test once it's done.
+    let live = workers.len() == 1;
+    std::thread::scope(|scope| {
+        for worker in workers {
+            let (next, reports) = (&next, &reports);
+            scope.spawn(move || {
+                if let Worker::Server { wait, .. } = worker {
+                    std::thread::sleep(Duration::from_millis(*wait));
+                }
+                loop {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(test) = tests.get(index) else { break };
+                    // One test keeps its files in the run folder; more get a folder each.
+                    let dir = if tests.len() == 1 { out.to_owned() } else { out.join(&test.name) };
+                    let mut reporter = reporter(if live { Output::Live } else { Output::Held(Vec::new()) });
+                    let report = worker.play(test, &dir, out, options, &mut reporter);
+                    reporter.into_inner().release();
+                    reports.lock().unwrap_or_else(|poison| poison.into_inner())[index] = Some(report);
+                }
+            });
+        }
+    });
+    reports.into_inner().unwrap_or_else(|poison| poison.into_inner()).into_iter().flatten().collect()
+}
+
+/// Where a test is told: straight to stdout, or held until it's done so
+/// tests played at once don't mix their lines.
+enum Output {
+    Live,
+    Held(Vec<u8>),
+}
+
+impl Output {
+    /// Tells what was held, all at once.
+    fn release(self) {
+        if let Output::Held(text) = self {
+            let mut stdout = std::io::stdout().lock();
+            let _ = stdout.write_all(&text);
+            let _ = stdout.flush();
+        }
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Output::Live => std::io::stdout().write(bytes),
+            Output::Held(text) => text.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Output::Live => std::io::stdout().flush(),
+            Output::Held(_) => Ok(()),
         }
     }
 }
@@ -564,7 +766,13 @@ mod tests {
     }
 
     fn test(text: &str) -> Test {
-        Test { name: "t".into(), file: "t.json".into(), path: "t.json".into(), lines: parse(text).unwrap() }
+        Test {
+            name: "t".into(),
+            file: "t.json".into(),
+            path: "t.json".into(),
+            lines: parse(text).unwrap(),
+            expanded: None,
+        }
     }
 
     fn options(shots: Shots) -> Options {
@@ -722,6 +930,63 @@ mod tests {
     }
 
     #[test]
+    fn parallel_workers_share_one_queue_and_report_in_order() {
+        let fakes: Vec<Fake> = (0..2)
+            .map(|_| {
+                Fake::start(|request| match request.line().as_str() {
+                    "GET /info" => Reply::json(200, fake::info(&["type"])),
+                    _ => Reply::json(200, json!({})),
+                })
+            })
+            .collect();
+        let workers: Vec<Worker> =
+            fakes.iter().map(|fake| Worker::Server { client: Client::new(fake.port, "t"), wait: 0 }).collect();
+        let tests: Vec<Test> = (0..5)
+            .map(|index| Test { name: format!("t{index}"), ..test(&format!(r#"[{{"type": "{index}"}}]"#)) })
+            .collect();
+        let out = tempfile::tempdir().unwrap();
+        let reporter = |output| Reporter::new(Format::Json, output);
+        let reports = play_all(&workers, &tests, out.path(), &options(Shots::Never), &reporter);
+        let names: Vec<&str> = reports.iter().map(|report| report.name.as_str()).collect();
+        assert_eq!(names, ["t0", "t1", "t2", "t3", "t4"]);
+        assert!(reports.iter().all(|report| report.status == Status::Passed));
+        let typed = |fake: &Fake| fake.lines().iter().filter(|line| line.starts_with("POST /act")).count();
+        assert_eq!(typed(&fakes[0]) + typed(&fakes[1]), 5, "each test played once");
+    }
+
+    #[test]
+    fn secrets_are_redacted_from_what_is_told() {
+        use crate::config::{Source, Var};
+        let vars = Vars(
+            [(
+                "password".to_owned(),
+                Var {
+                    description: None,
+                    secret: true,
+                    env: "SLATE_VAR_PASSWORD".into(),
+                    value: Some(Set { value: "hunter2".into(), from: Source::Flag }),
+                },
+            )]
+            .into(),
+        );
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /info" => Reply::json(200, fake::info(&["type"])),
+            _ => Reply::error(400, "bad", "can't type \"hunter2\""),
+        });
+        let test = test(r#"[{"type": "hunter2"}]"#);
+        let out = tempfile::tempdir().unwrap();
+        let redact = |text: &str| vars.redact(text);
+        let mut reporter = Reporter::new(Format::Ndjson, Vec::new()).redacting(&redact);
+        let mut report =
+            play(&Client::new(fake.port, "t"), &test, out.path(), out.path(), &options(Shots::Never), &mut reporter);
+        let told = String::from_utf8(reporter.into_inner()).unwrap();
+        assert!(!told.contains("hunter2"), "{told}");
+        assert!(told.contains("[secret password]"), "{told}");
+        report.redact(&redact);
+        assert!(!serde_json::to_string(&report).unwrap().contains("hunter2"));
+    }
+
+    #[test]
     fn a_failure_stops_the_test_skips_the_rest_and_shoots_the_app() {
         let fake = Fake::start(|request| match request.line().as_str() {
             "GET /info" => Reply::json(200, fake::info(&["press", "type"])),
@@ -827,7 +1092,7 @@ mod tests {
     fn check_finds_selectors_an_app_server_cannot_take() {
         let lines =
             parse(r#"[{"scroll": {"node": "inbox", "until": {"select": "listitem last"}, "dy": 40}}]"#).unwrap();
-        let test = Test { name: "s".into(), file: "s.json".into(), path: "s.json".into(), lines };
+        let test = Test { name: "s".into(), file: "s.json".into(), path: "s.json".into(), lines, expanded: None };
         assert!(server_ready(&test).unwrap_err().starts_with("s.json:1: step 1: a selector in until"));
     }
 }

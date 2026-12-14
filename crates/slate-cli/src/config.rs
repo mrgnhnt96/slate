@@ -1,0 +1,886 @@
+//! `slate.toml`: a project's app, timeouts, seed data, run options and
+//! variables, so a run needs no long command line.
+//!
+//! A setting comes from the first of: the command's flag, the project file
+//! (the nearest `slate.toml` above the current folder, or `--config`), the
+//! per-folder file (a `slate.toml` in a test file's own folder), and, for
+//! variables only, an environment variable, which fills gaps and never
+//! overrides. A path in a file is read from that file's folder.
+//!
+//! ```toml
+//! [app]
+//! path = "target/debug/hello"
+//! args = ["--data", "${data}"]
+//! size = "1280x820"
+//! port = 7600          # the first port to try; a free one when it's taken
+//! reuse = true         # keep the app between runs, and reuse it while it answers
+//!
+//! [timeouts]           # milliseconds
+//! launch = 30000       # for the app's server to answer
+//! wait = 1000          # from the app answering to the first step
+//! test = 30000
+//!
+//! [seed]
+//! dir = "fixtures/data"
+//! copy = "each"        # before each launch, or "once": the first time only
+//!
+//! [run]
+//! shots = "failure"    # failure, every or never
+//! record = false
+//! video = "auto"       # auto, gif or mp4
+//! parallel = 2
+//!
+//! [vars.password]
+//! description = "The test account's password"
+//! secret = true        # never printed
+//! env = "TEST_PASSWORD" # the environment variable that fills it (SLATE_VAR_PASSWORD when left out)
+//! ```
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use slate::Size;
+
+/// The file's name.
+pub const FILE_NAME: &str = "slate.toml";
+
+/// The most app instances `--parallel` runs.
+pub const MAX_PARALLEL: usize = 10;
+
+/// Names `${…}` gives that aren't variables: filled in for each instance.
+pub const BUILT_INS: [&str; 3] = ["data", "port", "slot"];
+
+const SHOTS: [&str; 3] = ["failure", "every", "never"];
+const VIDEOS: [&str; 3] = ["auto", "gif", "mp4"];
+
+/// One `slate.toml`, as written.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct File {
+    #[serde(default)]
+    pub app: AppFile,
+    #[serde(default)]
+    pub timeouts: Timeouts,
+    #[serde(default)]
+    pub seed: SeedFile,
+    #[serde(default)]
+    pub run: RunFile,
+    #[serde(default)]
+    pub vars: BTreeMap<String, VarFile>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AppFile {
+    pub path: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub size: Option<String>,
+    pub port: Option<u16>,
+    pub shown: Option<bool>,
+    pub reuse: Option<bool>,
+    pub env: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Timeouts {
+    pub launch: Option<u64>,
+    pub wait: Option<u64>,
+    pub test: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SeedFile {
+    pub dir: Option<String>,
+    pub copy: Option<SeedCopy>,
+}
+
+/// When the seed folder is copied into an instance's data folder.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SeedCopy {
+    /// Fresh before every launch.
+    #[default]
+    Each,
+    /// The first time only; later launches keep what the app left.
+    Once,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RunFile {
+    pub shots: Option<String>,
+    pub record: Option<bool>,
+    pub video: Option<String>,
+    pub parallel: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VarFile {
+    pub description: Option<String>,
+    pub default: Option<String>,
+    #[serde(default)]
+    pub secret: bool,
+    /// The environment variable that fills it.
+    pub env: Option<String>,
+}
+
+impl File {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let file: Self = toml::from_str(text).map_err(|error| error.to_string().trim_end().to_owned())?;
+        file.check()?;
+        Ok(file)
+    }
+
+    pub fn read(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+        Self::parse(&text).map_err(|problem| format!("{}: {problem}", path.display()))
+    }
+
+    /// What the types alone don't catch.
+    fn check(&self) -> Result<(), String> {
+        if let Some(size) = &self.app.size {
+            Size::parse(size).map_err(|problem| format!("app.size: {problem}"))?;
+        }
+        if let Some(shots) = &self.run.shots
+            && !SHOTS.contains(&shots.as_str())
+        {
+            return Err(format!("run.shots is {shots:?}; it's one of {}", SHOTS.join(", ")));
+        }
+        if let Some(video) = &self.run.video
+            && !VIDEOS.contains(&video.as_str())
+        {
+            return Err(format!("run.video is {video:?}; it's one of {}", VIDEOS.join(", ")));
+        }
+        if let Some(parallel) = self.run.parallel {
+            check_parallel(parallel).map_err(|problem| format!("run.parallel: {problem}"))?;
+        }
+        for name in self.vars.keys() {
+            check_var_name(name)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn check_parallel(parallel: usize) -> Result<(), String> {
+    if (1..=MAX_PARALLEL).contains(&parallel) {
+        Ok(())
+    } else {
+        Err(format!("{parallel} instances; it's 1 to {MAX_PARALLEL}"))
+    }
+}
+
+fn check_var_name(name: &str) -> Result<(), String> {
+    let fine = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if name.is_empty() || !name.chars().all(fine) || name.starts_with(|c: char| c.is_ascii_digit()) {
+        return Err(format!("variable {name:?} should be letters, digits and '_', not starting with a digit"));
+    }
+    if BUILT_INS.contains(&name) {
+        return Err(format!("variable {name:?} is slate's own: ${{{name}}} is filled in for each instance"));
+    }
+    Ok(())
+}
+
+/// A file and the folder its paths are read from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layer {
+    pub path: PathBuf,
+    pub file: File,
+}
+
+impl Layer {
+    pub fn read(path: &Path) -> Result<Self, String> {
+        Ok(Self { path: path.to_owned(), file: File::read(path)? })
+    }
+
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
+    }
+}
+
+/// The nearest `slate.toml` in `start` or a folder above it.
+pub fn find_project(start: &Path) -> Option<PathBuf> {
+    start.ancestors().map(|dir| dir.join(FILE_NAME)).find(|path| path.is_file())
+}
+
+/// The per-folder file for a test file: a `slate.toml` beside it that isn't
+/// the project file.
+pub fn folder_file(test: &Path, project: Option<&Path>) -> Option<PathBuf> {
+    let dir = test.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let path = dir.join(FILE_NAME);
+    if !path.is_file() {
+        return None;
+    }
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    (!project.is_some_and(|project| same(project, &path))).then_some(path)
+}
+
+/// What the command line says, each `None` leaving it to the files.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Flags {
+    /// The app and its arguments, after `--`.
+    pub app: Vec<String>,
+    pub size: Option<Size>,
+    pub port: Option<u16>,
+    pub shown: Option<bool>,
+    pub reuse: Option<bool>,
+    pub launch: Option<u64>,
+    pub wait: Option<u64>,
+    pub test: Option<u64>,
+    pub shots: Option<String>,
+    pub record: Option<bool>,
+    pub video: Option<String>,
+    pub parallel: Option<usize>,
+    /// `--var name=value`.
+    pub vars: Vec<(String, String)>,
+}
+
+/// Where a setting came from, for `slate config`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    Flag,
+    File(PathBuf),
+    Env(String),
+    Default,
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Source::Flag => write!(f, "command line"),
+            Source::File(path) => write!(f, "{}", path.display()),
+            Source::Env(name) => write!(f, "${name}"),
+            Source::Default => write!(f, "default"),
+        }
+    }
+}
+
+/// A setting and where it came from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Set<T> {
+    pub value: T,
+    pub from: Source,
+}
+
+/// The app to launch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppSettings {
+    /// A path (read from the folder of the file that gave it), or a name to find on the PATH.
+    pub program: String,
+    pub args: Vec<String>,
+    pub size: Option<Size>,
+    pub port: Option<u16>,
+    pub shown: bool,
+    pub reuse: bool,
+    pub env: BTreeMap<String, String>,
+    pub seed: Option<Seed>,
+    /// The folder it runs in: the project file's, else the current one.
+    pub cwd: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seed {
+    pub dir: PathBuf,
+    pub copy: SeedCopy,
+}
+
+/// Every setting of a run, resolved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub app: Option<Set<AppSettings>>,
+    pub launch: Set<u64>,
+    pub wait: Set<u64>,
+    pub test: Set<u64>,
+    pub shots: Set<String>,
+    pub record: Set<bool>,
+    pub video: Set<String>,
+    pub parallel: Set<usize>,
+    pub vars: Vars,
+    /// The files read, project file first.
+    pub files: Vec<PathBuf>,
+}
+
+/// The files and environment a run reads settings from.
+pub struct Sources<'a> {
+    pub project: Option<&'a Layer>,
+    pub folder: Option<&'a Layer>,
+    /// Looks an environment variable up.
+    pub env: &'a dyn Fn(&str) -> Option<String>,
+}
+
+impl Sources<'_> {
+    fn layers(&self) -> impl Iterator<Item = &Layer> {
+        self.project.into_iter().chain(self.folder)
+    }
+
+    /// The flag, else the first file that sets it, else `default`.
+    fn pick<T: Clone>(&self, flag: Option<T>, get: impl Fn(&File) -> Option<T>, default: T) -> Set<T> {
+        if let Some(value) = flag {
+            return Set { value, from: Source::Flag };
+        }
+        self.layers()
+            .find_map(|layer| get(&layer.file).map(|value| Set { value, from: Source::File(layer.path.clone()) }))
+            .unwrap_or(Set { value: default, from: Source::Default })
+    }
+
+    /// Like `pick`, and the folder of the file it came from.
+    fn pick_in<T: Clone>(&self, get: impl Fn(&File) -> Option<T>) -> Option<(T, &Layer)> {
+        self.layers().find_map(|layer| get(&layer.file).map(|value| (value, layer)))
+    }
+
+    /// Resolves every setting.
+    pub fn resolve(&self, flags: &Flags) -> Result<Settings, String> {
+        let app = self.app(flags)?;
+        let parallel = self.pick(flags.parallel, |file| file.run.parallel, 1);
+        check_parallel(parallel.value).map_err(|problem| format!("--parallel: {problem}"))?;
+        Ok(Settings {
+            app,
+            launch: self.pick(flags.launch, |file| file.timeouts.launch, 30_000),
+            wait: self.pick(flags.wait, |file| file.timeouts.wait, 1000),
+            test: self.pick(flags.test, |file| file.timeouts.test, 30_000),
+            shots: self.pick(flags.shots.clone(), |file| file.run.shots.clone(), "failure".into()),
+            record: self.pick(flags.record, |file| file.run.record, false),
+            video: self.pick(flags.video.clone(), |file| file.run.video.clone(), "auto".into()),
+            parallel,
+            vars: self.vars(&flags.vars)?,
+            files: self.layers().map(|layer| layer.path.clone()).collect(),
+        })
+    }
+
+    fn app(&self, flags: &Flags) -> Result<Option<Set<AppSettings>>, String> {
+        let cwd = match self.project {
+            Some(project) => absolute(project.dir()),
+            None => std::env::current_dir().map_err(|error| format!("the current folder: {error}"))?,
+        };
+        let (program, args, from) = match flags.app.split_first() {
+            Some((program, args)) => (program.clone(), args.to_vec(), Source::Flag),
+            None => {
+                let Some((path, layer)) = self.pick_in(|file| file.app.path.clone()) else {
+                    return Ok(None);
+                };
+                // Arguments go with the app that file names, so a per-folder
+                // file's arguments never land on the project file's app.
+                let args = layer.file.app.args.clone().unwrap_or_default();
+                (program_in(&path, layer.dir()), args, Source::File(layer.path.clone()))
+            }
+        };
+        let size = match flags.size {
+            Some(size) => Some(size),
+            None => self.pick_in(|file| file.app.size.clone()).map(|(size, _)| Size::parse(&size)).transpose()?,
+        };
+        let seed = self.pick_in(|file| file.seed.dir.clone()).map(|(dir, layer)| Seed {
+            dir: absolute(&layer.dir().join(dir)),
+            copy: self.pick_in(|file| file.seed.copy).map(|(copy, _)| copy).unwrap_or_default(),
+        });
+        let mut env = BTreeMap::new();
+        // The project file's entries win over the per-folder file's.
+        for layer in self.layers().collect::<Vec<_>>().into_iter().rev() {
+            env.extend(layer.file.app.env.clone().unwrap_or_default());
+        }
+        let app = AppSettings {
+            program,
+            args,
+            size,
+            port: flags.port.or_else(|| self.pick_in(|file| file.app.port).map(|(port, _)| port)),
+            shown: self.pick(flags.shown, |file| file.app.shown, false).value,
+            reuse: self.pick(flags.reuse, |file| file.app.reuse, false).value,
+            env,
+            seed,
+            cwd,
+        };
+        Ok(Some(Set { value: app, from }))
+    }
+
+    fn vars(&self, flags: &[(String, String)]) -> Result<Vars, String> {
+        let mut vars = Vars::default();
+        // Every variable either file declares, the project file's
+        // description and secret flag first.
+        for layer in self.layers() {
+            for (name, declared) in &layer.file.vars {
+                let var = vars.0.entry(name.clone()).or_insert_with(|| Var {
+                    description: declared.description.clone(),
+                    secret: declared.secret,
+                    env: declared.env.clone().unwrap_or_else(|| env_name(name)),
+                    value: None,
+                });
+                // A secret anywhere is a secret.
+                var.secret |= declared.secret;
+                if var.value.is_none()
+                    && let Some(default) = &declared.default
+                {
+                    var.value = Some(Set { value: default.clone(), from: Source::File(layer.path.clone()) });
+                }
+            }
+        }
+        for (name, value) in flags {
+            let Some(var) = vars.0.get_mut(name) else {
+                let known: Vec<&str> = vars.0.keys().map(String::as_str).collect();
+                return Err(format!(
+                    "--var {name}: no such variable in slate.toml (it has {})",
+                    if known.is_empty() { "none".into() } else { known.join(", ") }
+                ));
+            };
+            var.value = Some(Set { value: value.clone(), from: Source::Flag });
+        }
+        for var in vars.0.values_mut().filter(|var| var.value.is_none()) {
+            var.value = (self.env)(&var.env).map(|value| Set { value, from: Source::Env(var.env.clone()) });
+        }
+        Ok(vars)
+    }
+}
+
+/// `SLATE_VAR_<NAME>`.
+fn env_name(name: &str) -> String {
+    format!("SLATE_VAR_{}", name.to_ascii_uppercase())
+}
+
+/// A path read from `dir`, or a bare name left for the PATH.
+fn program_in(path: &str, dir: &Path) -> String {
+    if path.contains('/') { absolute(&dir.join(path)).display().to_string() } else { path.to_owned() }
+}
+
+/// `path` from the root, with `.` and `..` folded away.
+fn absolute(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// A variable a file declares.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Var {
+    pub description: Option<String>,
+    pub secret: bool,
+    /// The environment variable that fills it.
+    pub env: String,
+    pub value: Option<Set<String>>,
+}
+
+/// The variables, by name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Vars(pub BTreeMap<String, Var>);
+
+/// What `${…}` names besides variables.
+pub type Extra<'a> = &'a [(&'a str, String)];
+
+impl Vars {
+    /// Fills each `${name}` in `text` from the variables and `extra`; `$$` is a `$`.
+    pub fn expand(&self, text: &str, extra: Extra) -> Result<String, String> {
+        self.expand_with(text, extra, |value| value.to_owned())
+    }
+
+    /// Like `expand`, inside a JSON document: each value is escaped as the
+    /// inside of a JSON string, so lines stay where they were.
+    pub fn expand_json(&self, text: &str, extra: Extra) -> Result<String, String> {
+        self.expand_with(text, extra, |value| {
+            let quoted = serde_json::Value::String(value.to_owned()).to_string();
+            quoted[1..quoted.len() - 1].to_owned()
+        })
+    }
+
+    fn expand_with(&self, text: &str, extra: Extra, escape: impl Fn(&str) -> String) -> Result<String, String> {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find('$') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            if let Some(after) = rest.strip_prefix("$$") {
+                out.push('$');
+                rest = after;
+                continue;
+            }
+            let Some(inner) = rest.strip_prefix("${") else {
+                out.push('$');
+                rest = &rest[1..];
+                continue;
+            };
+            let end = inner.find('}').ok_or_else(|| format!("${{ without a closing }} in {:?}", self.redact(text)))?;
+            let name = &inner[..end];
+            out.push_str(&escape(&self.value_of(name, extra)?));
+            rest = &inner[end + 1..];
+        }
+        out.push_str(rest);
+        Ok(out)
+    }
+
+    fn value_of(&self, name: &str, extra: Extra) -> Result<String, String> {
+        if let Some((_, value)) = extra.iter().find(|(key, _)| *key == name) {
+            return Ok(value.clone());
+        }
+        let Some(var) = self.0.get(name) else {
+            return Err(if BUILT_INS.contains(&name) {
+                format!("${{{name}}} is only filled in for an app slate launches")
+            } else {
+                format!("${{{name}}}: no such variable; declare it under [vars.{name}] in slate.toml")
+            });
+        };
+        var.value.as_ref().map(|set| set.value.clone()).ok_or_else(|| {
+            format!("${{{name}}} has no value: give --var {name}=…, a default in slate.toml, or set ${}", var.env)
+        })
+    }
+
+    /// `text` with every secret's value swapped for `[secret <name>]`.
+    pub fn redact(&self, text: &str) -> String {
+        let mut text = text.to_owned();
+        for (name, var) in &self.0 {
+            if let Some(Set { value, .. }) = &var.value
+                && var.secret
+                && !value.is_empty()
+            {
+                text = text.replace(value.as_str(), &format!("[secret {name}]"));
+            }
+        }
+        text
+    }
+
+    /// Whether any secret has a value, so text may need `redact`.
+    pub fn has_secrets(&self) -> bool {
+        self.0.values().any(|var| var.secret && var.value.is_some())
+    }
+}
+
+/// The files a run reads: `--config` or the nearest `slate.toml`, and the
+/// per-folder file beside `test`.
+pub fn layers(explicit: Option<&Path>, test: Option<&Path>) -> Result<(Option<Layer>, Option<Layer>), String> {
+    let project = match explicit {
+        Some(path) => Some(path.to_owned()),
+        None => find_project(&std::env::current_dir().map_err(|error| format!("the current folder: {error}"))?),
+    };
+    let folder = test.and_then(|test| folder_file(test, project.as_deref()));
+    Ok((project.as_deref().map(Layer::read).transpose()?, folder.as_deref().map(Layer::read).transpose()?))
+}
+
+/// Resolves the settings for a run of `tests` (all of them must agree on
+/// the app: per-folder files that name different apps run apart).
+pub fn settings(explicit: Option<&Path>, tests: &[PathBuf], flags: &Flags) -> Result<Settings, String> {
+    let env = |name: &str| std::env::var(name).ok();
+    let mut first: Option<(Settings, Option<PathBuf>)> = None;
+    let tests: Vec<Option<&Path>> =
+        if tests.is_empty() { vec![None] } else { tests.iter().map(|test| Some(test.as_path())).collect() };
+    for test in tests {
+        let (project, folder) = layers(explicit, test)?;
+        let settings = Sources { project: project.as_ref(), folder: folder.as_ref(), env: &env }.resolve(flags)?;
+        match &first {
+            None => first = Some((settings, test.map(Path::to_owned))),
+            Some((settings_first, test_first)) => {
+                if settings_first.app.as_ref().map(|set| &set.value) != settings.app.as_ref().map(|set| &set.value) {
+                    return Err(format!(
+                        "{} and {} launch different apps (their folders' slate.toml differ); run them apart",
+                        test_first.as_deref().unwrap_or(Path::new("?")).display(),
+                        test.unwrap_or(Path::new("?")).display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(first.expect("at least one").0)
+}
+
+/// Variables for one test file: its own folder's file may declare more.
+pub fn vars_for(explicit: Option<&Path>, test: &Path, flags: &Flags) -> Result<Vars, String> {
+    let env = |name: &str| std::env::var(name).ok();
+    let (project, folder) = layers(explicit, Some(test))?;
+    Sources { project: project.as_ref(), folder: folder.as_ref(), env: &env }.vars(&flags.vars)
+}
+
+/// `name=value`, for `--var`.
+pub fn parse_var(text: &str) -> Result<(String, String), String> {
+    let (name, value) = text.split_once('=').ok_or_else(|| format!("{text:?} should look like name=value"))?;
+    check_var_name(name)?;
+    Ok((name.to_owned(), value.to_owned()))
+}
+
+/// `slate config`: every setting, where it came from, and the variables,
+/// secrets hidden.
+pub fn describe(settings: &Settings) -> String {
+    let mut lines = Vec::new();
+    if settings.files.is_empty() {
+        lines.push(format!("no {FILE_NAME} found here or above"));
+    } else {
+        for file in &settings.files {
+            lines.push(format!("read {}", file.display()));
+        }
+    }
+    let mut line = |name: &str, value: String, from: &Source| lines.push(format!("{name:<10} {value}  ({from})"));
+    match &settings.app {
+        Some(Set { value: app, from }) => {
+            let mut run = vec![app.program.clone()];
+            run.extend(app.args.iter().cloned());
+            line("app", run.join(" "), from);
+            let size = app.size.map_or("the app's own".into(), |size| size.to_string());
+            line("size", size, from);
+            line("port", app.port.map_or("any free".into(), |port| port.to_string()), from);
+            line("shown", app.shown.to_string(), from);
+            line("reuse", app.reuse.to_string(), from);
+            for (name, value) in &app.env {
+                line("env", format!("{name}={}", settings.vars.redact(value)), from);
+            }
+            if let Some(seed) = &app.seed {
+                let copy = match seed.copy {
+                    SeedCopy::Each => "before each launch",
+                    SeedCopy::Once => "the first time only",
+                };
+                line("seed", format!("{} ({copy})", seed.dir.display()), from);
+            }
+            line("cwd", app.cwd.display().to_string(), from);
+        }
+        None => line("app", "none: give one after -- or set app.path".into(), &Source::Default),
+    }
+    line("launch", format!("{} ms", settings.launch.value), &settings.launch.from);
+    line("wait", format!("{} ms", settings.wait.value), &settings.wait.from);
+    line("test", format!("{} ms", settings.test.value), &settings.test.from);
+    line("shots", settings.shots.value.clone(), &settings.shots.from);
+    line("record", settings.record.value.to_string(), &settings.record.from);
+    line("video", settings.video.value.clone(), &settings.video.from);
+    line("parallel", settings.parallel.value.to_string(), &settings.parallel.from);
+    for (name, var) in &settings.vars.0 {
+        let value = match &var.value {
+            None => format!("(no value; set ${})", var.env),
+            Some(_) if var.secret => "[secret]".into(),
+            Some(set) => format!("{:?}", set.value),
+        };
+        let from = var.value.as_ref().map_or(Source::Default, |set| set.from.clone());
+        let about = var.description.as_deref().map(|text| format!(" — {text}")).unwrap_or_default();
+        lines.push(format!("var {name} = {value}  ({from}){about}"));
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layer(path: &str, text: &str) -> Layer {
+        Layer { path: PathBuf::from(path), file: File::parse(text).unwrap() }
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn resolve(project: Option<&Layer>, folder: Option<&Layer>, flags: &Flags) -> Settings {
+        Sources { project, folder, env: &no_env }.resolve(flags).unwrap()
+    }
+
+    const PROJECT: &str = r#"
+        [app]
+        path = "target/debug/hello"
+        args = ["--data", "${data}"]
+        size = "1280x820"
+        reuse = true
+        env = { MODE = "test", LEVEL = "1" }
+        [timeouts]
+        launch = 9000
+        [seed]
+        dir = "fixtures/seed"
+        copy = "once"
+        [run]
+        shots = "every"
+        parallel = 3
+        [vars.user]
+        description = "Who signs in"
+        default = "ada"
+        [vars.password]
+        secret = true
+        env = "TEST_PASSWORD"
+    "#;
+
+    #[test]
+    fn a_file_reads_every_section() {
+        let file = File::parse(PROJECT).unwrap();
+        assert_eq!(file.app.path.as_deref(), Some("target/debug/hello"));
+        assert_eq!(file.seed.copy, Some(SeedCopy::Once));
+        assert_eq!(file.run.parallel, Some(3));
+        assert!(file.vars["password"].secret);
+        assert_eq!(File::parse("").unwrap(), File::default());
+    }
+
+    #[test]
+    fn a_bad_file_says_what_is_wrong() {
+        assert!(File::parse("[app]\npath = 3").unwrap_err().contains("path"));
+        assert!(File::parse("[app]\nwindow = 1").unwrap_err().contains("window"), "unknown keys are caught");
+        assert!(File::parse("[app]\nsize = \"big\"").unwrap_err().contains("app.size"));
+        assert!(File::parse("[run]\nshots = \"sometimes\"").unwrap_err().contains("failure, every, never"));
+        assert!(File::parse("[run]\nparallel = 11").unwrap_err().contains("1 to 10"));
+        assert!(File::parse("[run]\nparallel = 0").is_err());
+        assert!(File::parse("[vars.data]").unwrap_err().contains("slate's own"));
+        assert!(File::parse("[vars.\"a-b\"]").is_err());
+        assert!(File::parse("[seed]\ncopy = \"twice\"").is_err());
+    }
+
+    #[test]
+    fn the_project_file_sets_what_flags_leave() {
+        let project = layer("/p/slate.toml", PROJECT);
+        let settings = resolve(Some(&project), None, &Flags::default());
+        let app = settings.app.unwrap();
+        assert_eq!(app.from, Source::File("/p/slate.toml".into()));
+        assert_eq!(app.value.program, "/p/target/debug/hello", "read from the file's folder");
+        assert_eq!(app.value.args, ["--data", "${data}"]);
+        assert_eq!(app.value.size, Some(Size { width: 1280., height: 820. }));
+        assert!(app.value.reuse && !app.value.shown);
+        assert_eq!(app.value.cwd, PathBuf::from("/p"));
+        assert_eq!(app.value.seed, Some(Seed { dir: "/p/fixtures/seed".into(), copy: SeedCopy::Once }));
+        assert_eq!((settings.launch.value, settings.wait.value, settings.test.value), (9000, 1000, 30_000));
+        assert_eq!(settings.wait.from, Source::Default);
+        assert_eq!((settings.shots.value.as_str(), settings.parallel.value), ("every", 3));
+    }
+
+    #[test]
+    fn flags_win_over_both_files() {
+        let project = layer("/p/slate.toml", PROJECT);
+        let folder = layer("/p/tests/slate.toml", "[timeouts]\nlaunch = 5\n[run]\nparallel = 2");
+        let flags = Flags {
+            app: vec!["other".into(), "-v".into()],
+            size: Some(Size { width: 10., height: 20. }),
+            reuse: Some(false),
+            launch: Some(1),
+            parallel: Some(5),
+            shots: Some("never".into()),
+            ..Flags::default()
+        };
+        let settings = resolve(Some(&project), Some(&folder), &flags);
+        let app = settings.app.unwrap().value;
+        assert_eq!((app.program.as_str(), app.args.as_slice()), ("other", ["-v".to_owned()].as_slice()));
+        assert_eq!(app.size, Some(Size { width: 10., height: 20. }));
+        assert!(!app.reuse);
+        assert_eq!((settings.launch.value, settings.launch.from), (1, Source::Flag));
+        assert_eq!(settings.parallel.value, 5);
+        assert_eq!(settings.shots.value, "never");
+    }
+
+    #[test]
+    fn the_folder_file_fills_only_what_the_project_file_leaves() {
+        let project = layer("/p/slate.toml", PROJECT);
+        let folder = layer(
+            "/p/tests/slate.toml",
+            "[app]\nsize = \"10x10\"\nport = 7700\nenv = { MODE = \"folder\", EXTRA = \"x\" }\n[timeouts]\nlaunch = 5\nwait = 50\n[run]\nrecord = true",
+        );
+        let settings = resolve(Some(&project), Some(&folder), &Flags::default());
+        let app = settings.app.unwrap().value;
+        assert_eq!(app.size, Some(Size { width: 1280., height: 820. }), "the project file's size stands");
+        assert_eq!(app.port, Some(7700));
+        assert_eq!(app.env["MODE"], "test");
+        assert_eq!(app.env["EXTRA"], "x");
+        assert_eq!(settings.launch.value, 9000);
+        assert_eq!((settings.wait.value, settings.wait.from), (50, Source::File("/p/tests/slate.toml".into())));
+        assert!(settings.record.value);
+    }
+
+    #[test]
+    fn a_folder_file_alone_can_name_the_app_with_its_own_arguments() {
+        let project = layer("/p/slate.toml", "[timeouts]\nwait = 5");
+        let folder = layer("/p/tests/slate.toml", "[app]\npath = \"../bin/app\"\nargs = [\"-x\"]");
+        let app = resolve(Some(&project), Some(&folder), &Flags::default()).app.unwrap().value;
+        assert_eq!(app.program, "/p/bin/app");
+        assert_eq!(app.args, ["-x"]);
+        let bare = layer("/p/slate.toml", "[app]\npath = \"hello\"");
+        assert_eq!(resolve(Some(&bare), None, &Flags::default()).app.unwrap().value.program, "hello", "on the PATH");
+        assert!(resolve(None, None, &Flags::default()).app.is_none());
+    }
+
+    #[test]
+    fn variables_come_from_flags_then_files_then_the_environment() {
+        let project = layer("/p/slate.toml", PROJECT);
+        let folder = layer(
+            "/p/t/slate.toml",
+            "[vars.user]\ndefault = \"bob\"\n[vars.password]\ndefault = \"folder-pw\"\n[vars.host]\ndefault = \"h\"",
+        );
+        let env = |name: &str| match name {
+            "TEST_PASSWORD" => Some("env-pw".to_owned()),
+            "SLATE_VAR_USER" => Some("env-user".to_owned()),
+            _ => None,
+        };
+        let sources = Sources { project: Some(&project), folder: Some(&folder), env: &env };
+        let vars = sources.resolve(&Flags::default()).unwrap().vars;
+        assert_eq!(vars.0["user"].value.as_ref().unwrap().value, "ada", "the project default beats the env");
+        assert_eq!(vars.0["password"].value.as_ref().unwrap().value, "folder-pw", "env only fills gaps");
+        assert_eq!(vars.0["host"].value.as_ref().unwrap().value, "h");
+        assert_eq!(vars.0["user"].description.as_deref(), Some("Who signs in"));
+        let alone = Sources { project: Some(&project), folder: None, env: &env };
+        let vars = alone.resolve(&Flags::default()).unwrap().vars;
+        assert_eq!(vars.0["password"].value.as_ref().unwrap().from, Source::Env("TEST_PASSWORD".into()));
+        let flags = Flags { vars: vec![("user".into(), "cy".into())], ..Flags::default() };
+        let vars = alone.resolve(&flags).unwrap().vars;
+        assert_eq!(vars.0["user"].value.as_ref().unwrap().value, "cy");
+        let typo = Flags { vars: vec![("usr".into(), "x".into())], ..Flags::default() };
+        assert!(alone.resolve(&typo).unwrap_err().contains("password, user"));
+    }
+
+    fn vars() -> Vars {
+        let project = layer("/p/slate.toml", PROJECT);
+        let env = |name: &str| (name == "TEST_PASSWORD").then(|| "hunter2\"x".to_owned());
+        Sources { project: Some(&project), folder: None, env: &env }.resolve(&Flags::default()).unwrap().vars
+    }
+
+    #[test]
+    fn expand_fills_variables_and_slate_s_own_names() {
+        let vars = vars();
+        assert_eq!(
+            vars.expand("as ${user} on ${port}, $$5 $x", &[("port", "7600".into())]).unwrap(),
+            "as ada on 7600, $5 $x"
+        );
+        assert!(vars.expand("${nope}", &[]).unwrap_err().contains("[vars.nope]"));
+        assert!(vars.expand("${data}", &[]).unwrap_err().contains("only filled in"));
+        assert!(vars.expand("${user", &[]).unwrap_err().contains("closing"));
+        let json = vars.expand_json(r#"[{"type": "${password}"}]"#, &[]).unwrap();
+        assert_eq!(json, r#"[{"type": "hunter2\"x"}]"#, "escaped inside the JSON string");
+        let mut empty = vars.clone();
+        empty.0.get_mut("user").unwrap().value = None;
+        assert!(empty.expand("${user}", &[]).unwrap_err().contains("SLATE_VAR_USER"));
+    }
+
+    #[test]
+    fn secrets_are_hidden_from_text_and_from_slate_config() {
+        let vars = vars();
+        assert!(vars.has_secrets());
+        assert_eq!(vars.redact("typed hunter2\"x as ada"), "typed [secret password] as ada");
+        let project = layer("/p/slate.toml", PROJECT);
+        let env = |name: &str| (name == "TEST_PASSWORD").then(|| "hunter2".to_owned());
+        let settings = Sources { project: Some(&project), folder: None, env: &env }.resolve(&Flags::default()).unwrap();
+        let text = describe(&settings);
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("var password = [secret]  ($TEST_PASSWORD)"), "{text}");
+        assert!(text.contains("var user = \"ada\"  (/p/slate.toml) — Who signs in"), "{text}");
+        assert!(text.contains("parallel   3  (/p/slate.toml)"), "{text}");
+        assert!(text.contains("wait       1000 ms  (default)"), "{text}");
+    }
+
+    #[test]
+    fn files_are_found_above_and_beside_the_tests() {
+        let root = tempfile::tempdir().unwrap();
+        let tests = root.path().join("tests/login");
+        std::fs::create_dir_all(&tests).unwrap();
+        std::fs::write(root.path().join(FILE_NAME), "").unwrap();
+        assert_eq!(find_project(&tests), Some(root.path().join(FILE_NAME)));
+        let project = find_project(&tests);
+        assert_eq!(folder_file(&tests.join("a.json"), project.as_deref()), None);
+        std::fs::write(tests.join(FILE_NAME), "").unwrap();
+        assert_eq!(folder_file(&tests.join("a.json"), project.as_deref()), Some(tests.join(FILE_NAME)));
+        let beside = root.path().join("a.json");
+        assert_eq!(folder_file(&beside, project.as_deref()), None, "the project file isn't a folder file");
+    }
+
+    #[test]
+    fn var_flags_read_name_equals_value() {
+        assert_eq!(parse_var("user=a=b").unwrap(), ("user".into(), "a=b".into()));
+        assert!(parse_var("user").is_err());
+        assert!(parse_var("port=1").is_err(), "slate's own name");
+    }
+}
