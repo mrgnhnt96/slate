@@ -517,7 +517,7 @@ impl Condition {
 
     /// Whether it holds for `target` in `tree`, and if not, what it saw.
     pub fn evaluate(&self, target: &Target, tree: &Tree) -> Result<(), Miss> {
-        let found = tree.select(&target.selector());
+        let found = tree.matching(target);
         match self {
             Condition::Exists if found.is_empty() => Err(missing(target, tree)),
             Condition::Exists => Ok(()),
@@ -668,6 +668,7 @@ fn target_words(target: &Target) -> (Vec<String>, Vec<String>) {
             (words, query.role.iter().cloned().collect())
         }
         Target::Select(selector) => selector_words(selector.as_str()),
+        Target::Ref(_) => (Vec::new(), Vec::new()),
     }
 }
 

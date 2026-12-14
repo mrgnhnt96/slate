@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use crate::act;
 use crate::check::Check;
+use crate::protocol::Shot;
 use crate::steps::{self, Button, DRAG_FRAME, Drive, DriveShot, NodeValue, POLL, SETTLE, Step, Until};
 use crate::tree::Tree;
 
@@ -67,24 +68,11 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
             }
             Step::Shot(name) => shoot(handle, out, name, cx).await.map(|shot| drive.shots.push(shot)),
             Step::Menus(name) => save_menus(out, name).map(|()| drive.menus.push(name.clone())),
-            Step::Menu(path) => choose_menu(path),
             Step::Tree(name) => save_tree(handle, out, name, cx).await.map(|()| drive.trees.push(name.clone())),
-            Step::Press(target) => act::press(handle, target, cx).await,
-            Step::Focus(target) => act::focus(handle, target, cx).await,
             Step::Until(until) => wait_for_node(handle, until, cx).await,
             Step::Expect(check) => expect(handle, check, cx).await,
-            Step::Compare(_) => Err("compare needs the app's server: drive with --to".into()),
-            Step::Click(click) => act::click(handle, click, cx).await,
-            Step::Hover(place) => act::hover(handle, place, cx).await,
-            Step::Unhover(target) => act::unhover(handle, target, cx).await,
-            Step::LongPress(press) => act::long_press(handle, press, cx).await,
-            Step::Scroll(scroll) => act::scroll(handle, scroll, cx).await,
-            Step::Drag(drag) => act::drag(handle, drag, cx).await,
-            Step::Clear(target) => act::set_value(handle, target, &NodeValue::Text(String::new()), cx).await,
-            Step::SetValue(set) => act::set_value(handle, &set.node, &set.value, cx).await,
-            Step::Choose(choose) => act::choose(handle, choose, cx).await,
-            Step::Drop(drop) => act::drop_files(handle, drop, folder, cx).await,
-            step => play_input(handle, step, cx),
+            Step::Compare(_) => Err("compare needs the app's server: drive a debug build, or with --to".into()),
+            step => act(handle, step, folder, cx).await,
         };
         if let Err(problem) = played {
             drive.error = Some(format!("step {} ({}): {problem}", index + 1, step.describe()));
@@ -97,6 +85,35 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
         crate::app::present(handle, cx);
     }
     drive
+}
+
+/// Plays a step that does something to the app, the ones an in-app server
+/// takes as `POST /act` other than `menus`. Files to drop are named from
+/// `folder`.
+pub(crate) async fn act(handle: AnyWindowHandle, step: &Step, folder: &Path, cx: &mut AsyncApp) -> Result<(), String> {
+    match step {
+        Step::Menu(path) => choose_menu(path),
+        Step::Press(target) => act::press(handle, target, cx).await,
+        Step::Focus(target) => act::focus(handle, target, cx).await,
+        Step::Click(click) => act::click(handle, click, cx).await,
+        Step::Hover(place) => act::hover(handle, place, cx).await,
+        Step::Unhover(target) => act::unhover(handle, target, cx).await,
+        Step::LongPress(press) => act::long_press(handle, press, cx).await,
+        Step::Scroll(scroll) => act::scroll(handle, scroll, cx).await,
+        Step::Drag(drag) => act::drag(handle, drag, cx).await,
+        Step::Clear(target) => act::set_value(handle, target, &NodeValue::Text(String::new()), cx).await,
+        Step::SetValue(set) => act::set_value(handle, &set.node, &set.value, cx).await,
+        Step::Choose(choose) => act::choose(handle, choose, cx).await,
+        Step::Drop(drop) => act::drop_files(handle, drop, folder, cx).await,
+        Step::Key(_) | Step::Type(_) | Step::Move(_) | Step::Resize(_) => play_input(handle, step, cx),
+        Step::Wait(_)
+        | Step::Shot(_)
+        | Step::Menus(_)
+        | Step::Tree(_)
+        | Step::Until(_)
+        | Step::Expect(_)
+        | Step::Compare(_) => Err(format!("{} isn't something the app does", step.describe())),
+    }
 }
 
 pub(crate) fn play_input(handle: AnyWindowHandle, step: &Step, cx: &mut AsyncApp) -> Result<(), String> {
@@ -195,6 +212,7 @@ fn accessibility(window: &Window) -> Result<crate::mac::Accessibility, String> {
     if let Some(record) = window.debug_a11y_tree_json() {
         accessibility.tree.add_gpui_record(&record);
     }
+    accessibility.tree.add_read_refs();
     Ok(accessibility)
 }
 
@@ -214,7 +232,7 @@ async fn wake(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> 
 }
 
 /// Saves the menu bar as `<name>.json`.
-fn save_menus(out: &Path, name: &str) -> Result<(), String> {
+pub(crate) fn save_menus(out: &Path, name: &str) -> Result<(), String> {
     let bar = menu_bar()?;
     let path = out.join(format!("{name}.json"));
     let text = serde_json::to_string_pretty(&bar).map_err(|error| error.to_string())?;
@@ -232,7 +250,7 @@ fn min_size(_: &Window) -> Result<crate::Size, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn menu_bar() -> Result<Vec<crate::menus::MenuItem>, String> {
+pub(crate) fn menu_bar() -> Result<Vec<crate::menus::MenuItem>, String> {
     crate::mac::menu_bar()
 }
 
@@ -242,7 +260,7 @@ fn choose_menu(path: &str) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn menu_bar() -> Result<Vec<crate::menus::MenuItem>, String> {
+pub(crate) fn menu_bar() -> Result<Vec<crate::menus::MenuItem>, String> {
     Err("Slate reads the menu bar on macOS only".into())
 }
 
@@ -258,14 +276,23 @@ const COMPOSITE: std::time::Duration = std::time::Duration::from_millis(150);
 /// Saves the window as `<name>.png`, rendered by the app when it can, else
 /// with `screencapture -l` (which needs Screen Recording permission).
 async fn shoot(handle: AnyWindowHandle, out: &Path, name: &str, cx: &mut AsyncApp) -> Result<DriveShot, String> {
-    let path = out.join(format!("{name}.png"));
-    let mut shot = crate::app::shot(handle, &path, cx).await?;
+    let shot = capture(handle, &out.join(format!("{name}.png")), cx).await?;
+    Ok(DriveShot { name: name.to_string(), shot })
+}
+
+/// Saves the window to `path`, rendered by the app when it can, else with
+/// `screencapture -l`.
+pub(crate) async fn capture(handle: AnyWindowHandle, path: &Path, cx: &mut AsyncApp) -> Result<Shot, String> {
+    let mut shot = crate::app::shot(handle, path, cx).await?;
     if shot.image.is_none() {
         cx.background_executor().timer(COMPOSITE).await;
-        screencapture(shot.window_id, &path)?;
-        shot.image = Some(path);
+        screencapture(shot.window_id, path).map_err(|problem| match &shot.render_error {
+            Some(render) => format!("{problem}; the app can't render itself either: {render}"),
+            None => problem,
+        })?;
+        shot.image = Some(path.to_path_buf());
     }
-    Ok(DriveShot { name: name.to_string(), shot })
+    Ok(shot)
 }
 
 fn screencapture(window_id: u32, path: &Path) -> Result<(), String> {

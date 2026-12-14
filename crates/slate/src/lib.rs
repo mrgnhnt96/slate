@@ -77,6 +77,9 @@ mod native;
 #[cfg(feature = "gpui")]
 mod render;
 
+#[cfg(feature = "gpui")]
+mod server;
+
 #[cfg(all(feature = "render", target_os = "macos"))]
 mod snapshot;
 

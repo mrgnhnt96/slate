@@ -55,7 +55,7 @@ fn picture(client: &Client, step: &Compare) -> Result<RgbaImage, Problem> {
     };
     let mut image = remote::shot(client)?;
     for target in &step.mask {
-        for node in tree.select(&target.selector()) {
+        for node in tree.matching(target) {
             mask(&mut image, &node.frame);
         }
     }

@@ -56,7 +56,7 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | `{"resize": "1024x700"}` | Resizes the window, in points. It stops at the app's own minimum size, as a person dragging its corner would. |
 | `{"shot": "name"}` | Saves the window as `<out>/<name>.png`. Names are unique, with letters, digits, `-`, `_`, `.` and spaces. |
 | `{"tree": "name"}` | Saves the window's accessibility tree as `<out>/<name>.json`. Shot, menus, tree and compare names are unique among them all. |
-| `{"compare": "home"}` | Compares the window, or one node, with its saved picture ([screenshot baselines](#screenshot-baselines)). Only with `--to`. |
+| `{"compare": "home"}` | Compares the window, or one node, with its saved picture ([screenshot baselines](#screenshot-baselines)). Only through the app's server. |
 | `{"press": "send"}` | Presses a node the way VoiceOver does, so its click handler runs. Fails when the node can't be pressed or is out of the window's view. |
 | `{"focus": "search"}` | Moves the keyboard focus to a node. Fails when it can't take focus. |
 | `{"clear": "search"}` | Empties a text field, as `set_value` with `""` does. |
@@ -221,7 +221,7 @@ slate disconnect --as phone                             # drops the forward and 
 
 ### Screenshot baselines
 
-A `compare` step checks what the app draws against a picture saved earlier. It takes the app's server, so it needs `--to` or slate.toml's app run as instances.
+A `compare` step checks what the app draws against a picture saved earlier. It takes the app's server: `--to`, slate.toml's app run as instances, or a debug build launched after `--`.
 
 ```json
 [
@@ -278,9 +278,9 @@ A step fails or the run has an error, and they're counted apart. A failure is th
 | `1` | A test failed. |
 | `2` | A steps file, or the command line, doesn't read. |
 | `3` | slate couldn't launch, connect to or keep reaching the app; any error in a test. |
-| `4` | The options, slate.toml or a saved connection aren't right, such as `--video mp4` without ffmpeg, a variable with no value, or recording with an app launched after `--`. |
+| `4` | The options, slate.toml or a saved connection aren't right, such as `--video mp4` without ffmpeg or a variable with no value. |
 
-Through a server (`--to`, or slate.toml's app run as instances), slate also captures the app itself. An app slate launches only saves its own `shot` steps, so there `--record`, `--shots every` and recording steps are a config error:
+slate also captures the app itself, through its server: one it reaches with `--to`, slate.toml's app run as instances, or an app it launches after `--` that serves. A debug build serves from `slate::attach`; a release build doesn't yet, so it plays the steps itself, and its test has no step times, failure shot or recording (the report says so, and a recording or compare step is an error):
 
 | Option | Default | What it does |
 | --- | --- | --- |
@@ -349,7 +349,7 @@ Each setting comes from the first of: the command's flag, the project file (`--c
 
 Steps files and the app's arguments and environment take `${name}`: a variable, given with `--var name=value`, a default or its environment variable (`$$` is a `$`). The app's own also take `${data}` (the instance's data folder, also in `$SLATE_DATA`), `${port}` and `${slot}`. A secret's value is swapped for `[secret <name>]` in everything slate prints and saves in the reports, wherever it shows up.
 
-`slate drive` without `--to` or an app after `--` runs slate.toml's app as instances and drives each through its server (`SLATE_TOKEN` and `SLATE_PORT`, as `slate connect --mac` does). An app after `--` is launched for each test and plays the steps itself, as before.
+`slate drive` without `--to` or an app after `--` runs slate.toml's app as instances and drives each through its server (`SLATE_TOKEN` and `SLATE_PORT`, as `slate connect --mac` does). An app after `--` is launched for each test with a token and port too, and driven through its server when it serves; a build that doesn't serve plays the steps itself, as before.
 
 ```sh
 slate drive --steps tests/*.json --out run --parallel 4 --var password=hunter2
@@ -414,7 +414,8 @@ Under Slate:
 | `SLATE_SIZE=WxH` | command | Window size in points. |
 | `SLATE_WAIT=<ms>` | command | Time from opening the window to the shot. |
 | `SLATE_DIR=<folder>` | command | Where the app writes `shot.json` (and `shot.png` when it renders). Without it the app runs hidden and takes no shot. |
-| `SLATE_STEPS=<file>` | command | The steps file to play. Needs `SLATE_OUT`; takes the place of `SLATE_DIR`. |
+| `SLATE_STEPS=<file>` | command | The steps file to play. Needs `SLATE_OUT`; takes the place of `SLATE_DIR`. An app that serves leaves it to the command. |
+| `SLATE_TOKEN=<hex>`, `SLATE_PORT=<port>` | command | Serve the [in-app protocol](docs/protocol.md) on that port with that token; the command sends the steps over it. |
 | `SLATE_OUT=<folder>` | command | Where the app writes `<name>.png` for each shot step (in device pixels), `<name>.json` for each menus and tree step and `drive.json`. |
 
 `shot.json` holds the window number (the CGWindowID), the scale factor, the size in points, and the rendered image's path or why there isn't one. `drive.json` holds how many steps played, each shot (the same fields plus its name), the names of the menu bar records and trees saved and the error that stopped the steps, if any. The types are in `slate::protocol`, `slate::steps` and `slate::tree`.

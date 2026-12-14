@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
@@ -50,14 +51,22 @@ pub fn window_options(mut options: WindowOptions, cx: &App) -> WindowOptions {
     options
 }
 
-/// Call from the main window's build closure in `open_window`. Under Slate it
-/// hides the window below the desktop, where it keeps drawing but is never
-/// seen and lets clicks through. Once `SLATE_WAIT` is up it then plays the
-/// steps file (`SLATE_STEPS`) and quits the app, or, when the `slate` command
-/// is waiting for a single shot (`SLATE_DIR`), takes it. Does nothing
-/// otherwise.
+/// Call from the main window's build closure in `open_window`.
+///
+/// In a debug build it serves the window on the Mac's loopback for `slate`
+/// to read and drive (`docs/protocol.md`), and says where on stderr.
+///
+/// Under Slate it also hides the window below the desktop, where it keeps
+/// drawing but is never seen and lets clicks through. Launched by
+/// `slate drive` with a token and serving, it then waits for the steps to
+/// come over the server. Otherwise, once `SLATE_WAIT` is up, it plays the
+/// steps file (`SLATE_STEPS`) and quits the app, or, when the `slate`
+/// command is waiting for a single shot (`SLATE_DIR`), takes it.
 pub fn attach(window: &mut Window, cx: &mut App) {
     let config = config();
+    // The first window the app attaches is the one it serves.
+    static SERVED: AtomicBool = AtomicBool::new(false);
+    let serving = !SERVED.swap(true, Ordering::SeqCst) && crate::server::start(window.window_handle(), cx);
     if !config.enabled {
         return;
     }
@@ -69,13 +78,25 @@ pub fn attach(window: &mut Window, cx: &mut App) {
         eprintln!("slate: couldn't hide the window: {problem}");
     }
     let handle = window.window_handle();
-    if let (Some(steps), Some(out)) = (config.steps.clone(), config.out.clone()) {
+    // Launched with a token, `slate drive` sends the steps over the server
+    // when it answers, and reads `SLATE_STEPS` only from a build that
+    // doesn't serve.
+    let driven = serving && std::env::var(crate::wire::ENV_TOKEN).is_ok();
+    if driven || (config.steps.is_some() && config.out.is_some()) {
         // The steps need the window to act as the key window: focus events,
         // text cursors and hover all wait for it.
         #[cfg(target_os = "macos")]
         if let Err(problem) = crate::mac::make_key(window) {
             eprintln!("slate: couldn't make the window act as the key window: {problem}");
         }
+    }
+    if driven {
+        // Frames while the app loads, as for a steps file.
+        let wait = config.wait;
+        cx.spawn(async move |cx| draw_for(handle, wait, cx).await).detach();
+        return;
+    }
+    if let (Some(steps), Some(out)) = (config.steps.clone(), config.out.clone()) {
         crate::drive::start(handle, steps, out, cx);
         return;
     }

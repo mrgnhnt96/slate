@@ -87,6 +87,15 @@ pub struct Node {
     pub handle: usize,
 }
 
+/// The first ref [`Tree::add_read_refs`] gives. GPUI's AccessKit ids are
+/// hashes, so one lands among these only by a one in 2^32 chance.
+pub const READ_REF: u64 = 1 << 52;
+
+/// Whether a ref is one [`Tree::add_read_refs`] gave.
+pub fn is_read_ref(node_ref: u64) -> bool {
+    (READ_REF..READ_REF + (1 << 20)).contains(&node_ref)
+}
+
 /// A rectangle in window points from the window's top left.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
@@ -125,14 +134,16 @@ impl Frame {
 }
 
 /// The node a step acts on: its accessibility id (`"send"`), what it is and
-/// says (`{"role": "button", "label": "Send"}`), or a selector
-/// (`{"select": "row in #inbox first"}`, see [`crate::select`]).
+/// says (`{"role": "button", "label": "Send"}`), a selector
+/// (`{"select": "row in #inbox first"}`, see [`crate::select`]), or, on the
+/// wire to an in-app server, the `ref` of a node in its tree (`{"ref": 41}`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "TargetForm", into = "TargetForm")]
 pub enum Target {
     Id(String),
     Match(Query),
     Select(Selector),
+    Ref(u64),
 }
 
 /// How a target is written in a steps file. A selector is read and checked
@@ -143,6 +154,7 @@ pub enum Target {
 enum TargetForm {
     Id(String),
     Select(SelectForm),
+    Ref(RefForm),
     Match(Query),
 }
 
@@ -150,6 +162,13 @@ enum TargetForm {
 #[serde(deny_unknown_fields)]
 struct SelectForm {
     select: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefForm {
+    #[serde(rename = "ref")]
+    node_ref: u64,
 }
 
 /// Read by its shape rather than untagged, so a form that doesn't read
@@ -162,6 +181,9 @@ impl<'de> Deserialize<'de> for TargetForm {
             serde_json::Value::String(id) => Ok(TargetForm::Id(id.clone())),
             serde_json::Value::Object(form) if form.contains_key("select") => {
                 serde_json::from_value(value).map(TargetForm::Select).map_err(D::Error::custom)
+            }
+            serde_json::Value::Object(form) if form.contains_key("ref") => {
+                serde_json::from_value(value).map(TargetForm::Ref).map_err(D::Error::custom)
             }
             serde_json::Value::Object(_) => {
                 serde_json::from_value(value).map(TargetForm::Match).map_err(D::Error::custom)
@@ -180,6 +202,7 @@ impl TryFrom<TargetForm> for Target {
         Ok(match form {
             TargetForm::Id(id) => Target::Id(id),
             TargetForm::Match(query) => Target::Match(query),
+            TargetForm::Ref(RefForm { node_ref }) => Target::Ref(node_ref),
             TargetForm::Select(SelectForm { select }) => {
                 Target::Select(Selector::parse(&select).map_err(|error| format!("selector {select:?}: {error}"))?)
             }
@@ -193,6 +216,7 @@ impl From<Target> for TargetForm {
             Target::Id(id) => TargetForm::Id(id),
             Target::Match(query) => TargetForm::Match(query),
             Target::Select(selector) => TargetForm::Select(SelectForm { select: selector.to_string() }),
+            Target::Ref(node_ref) => TargetForm::Ref(RefForm { node_ref }),
         }
     }
 }
@@ -228,6 +252,7 @@ impl Target {
         match self {
             Target::Id(id) => format!("{id:?}"),
             Target::Select(selector) => selector.to_string(),
+            Target::Ref(node_ref) => format!("ref {node_ref}"),
             Target::Match(query) => {
                 let mut parts = Vec::new();
                 if let Some(role) = &query.role {
@@ -245,14 +270,18 @@ impl Target {
     }
 
     /// The target as a selector: an id is `#id`, a query its role with an
-    /// exact label and id.
-    pub fn selector(&self) -> Selector {
+    /// exact label and id. None for a ref, which no selector says.
+    pub fn selector(&self) -> Option<Selector> {
         match self {
-            Target::Id(id) => Selector::exact(self.describe(), None, None, Some(id)),
-            Target::Match(query) => {
-                Selector::exact(self.describe(), query.role.as_deref(), query.label.as_deref(), query.id.as_deref())
-            }
-            Target::Select(selector) => selector.clone(),
+            Target::Id(id) => Some(Selector::exact(self.describe(), None, None, Some(id))),
+            Target::Match(query) => Some(Selector::exact(
+                self.describe(),
+                query.role.as_deref(),
+                query.label.as_deref(),
+                query.id.as_deref(),
+            )),
+            Target::Select(selector) => Some(selector.clone()),
+            Target::Ref(_) => None,
         }
     }
 }
@@ -295,13 +324,25 @@ impl Tree {
 
     /// How many nodes `target` matches.
     pub fn count(&self, target: &Target) -> usize {
-        self.select(&target.selector()).len()
+        self.matching(target).len()
+    }
+
+    /// The nodes `target` matches: those its selector picks, or the one
+    /// with its ref, hidden or not.
+    pub fn matching(&self, target: &Target) -> Vec<&Node> {
+        match target.selector() {
+            Some(selector) => self.select(&selector),
+            None => {
+                let Target::Ref(wanted) = target else { unreachable!("only a ref has no selector") };
+                self.all().into_iter().filter(|node| node.node_ref == Some(*wanted)).collect()
+            }
+        }
     }
 
     /// The one node `target` picks. More than one is an error that lists
     /// them, so a step never acts on a node by chance.
     pub fn find(&self, target: &Target) -> Result<&Node, String> {
-        let found = self.select(&target.selector());
+        let found = self.matching(target);
         match found.as_slice() {
             [node] => Ok(node),
             [] => Err(format!("no node is {}", target.describe())),
@@ -314,8 +355,8 @@ impl Tree {
         }
     }
 
-    /// Adds the GPUI view and source line of each node from GPUI's own record
-    /// of the tree (`Window::debug_a11y_tree_json`). The two trees come from
+    /// Adds the GPUI view, source line and AccessKit id (its `ref`) of each
+    /// node from GPUI's own record of the tree (`Window::debug_a11y_tree_json`). The two trees come from
     /// the same AccessKit update, so their nodes pair up in order; where a
     /// node's children don't number the same in both, that part stays
     /// without them rather than risk a wrong pairing.
@@ -328,6 +369,21 @@ impl Tree {
             return;
         };
         pair(&mut self.nodes, &[root], nodes);
+    }
+
+    /// Gives each node GPUI's record didn't give a ref one from the order it
+    /// was read in, [`READ_REF`] and up. Such a ref is good only while the
+    /// tree stays as it was read.
+    pub fn add_read_refs(&mut self) {
+        fn walk(nodes: &mut [Node]) {
+            for node in nodes {
+                if node.node_ref.is_none() {
+                    node.node_ref = Some(READ_REF + node.handle as u64);
+                }
+                walk(&mut node.children);
+            }
+        }
+        walk(&mut self.nodes);
     }
 
     /// Marks each node whose middle is out of view: outside the top nodes
@@ -400,6 +456,7 @@ fn pair(nodes: &mut [Node], keys: &[&str], record: &serde_json::Value) {
     }
     for (node, key) in nodes.iter_mut().zip(keys) {
         let gpui = &record[*key];
+        node.node_ref = gpui["accesskit_id"].as_str().and_then(|id| id.parse().ok()).or(node.node_ref);
         if let Some(role) = gpui["aria"]["role"].as_str() {
             node.role = role.to_owned();
         }
@@ -546,7 +603,7 @@ mod tests {
                 "root": "r",
                 "nodes": {
                     "r": {"children": ["a", "b", "c"], "aria": {"role": "Window"}},
-                    "a": {"view": "app::Composer", "source_location": "src/composer.rs:12:9", "aria": {"role": "Label"}},
+                    "a": {"view": "app::Composer", "source_location": "src/composer.rs:12:9", "aria": {"role": "Label"}, "accesskit_id": "18446744073709551557"},
                     "b": {"view": "app::Composer", "source_location": "src/composer.rs:20:9"},
                     "c": {"view": "app::Inbox", "children": ["d", "e"]},
                     "d": {"view": "app::Inbox"},
@@ -563,6 +620,36 @@ mod tests {
         assert_eq!(all[3].view.as_deref(), Some("app::Inbox"));
         // The list has one row here and two in GPUI's record: left unpaired.
         assert_eq!(all[4].view, None);
+        // GPUI's AccessKit id is the node's ref.
+        assert_eq!(all[1].node_ref, Some(18_446_744_073_709_551_557));
+        assert_eq!(all[2].node_ref, None);
+    }
+
+    #[test]
+    fn finds_a_node_by_its_ref() {
+        let mut tree = window();
+        let mut handle = 0;
+        fn number(nodes: &mut [Node], handle: &mut usize) {
+            for node in nodes {
+                node.handle = *handle;
+                *handle += 1;
+                number(&mut node.children, handle);
+            }
+        }
+        number(&mut tree.nodes, &mut handle);
+        tree.nodes[0].children[1].node_ref = Some(41);
+        tree.add_read_refs();
+        let cancel = target(r#"{"ref": 41}"#);
+        assert_eq!(cancel, Target::Ref(41));
+        assert_eq!(cancel.describe(), "ref 41");
+        assert_eq!(tree.find(&cancel).unwrap().id.as_deref(), Some("cancel"));
+        assert_eq!(tree.find(&Target::Ref(7)).unwrap_err(), "no node is ref 7");
+        // A node GPUI's record gave no ref gets one from the order it was read in.
+        let send = tree.find(&target(r#""send""#)).unwrap().node_ref.unwrap();
+        assert!(is_read_ref(send) && send == READ_REF + 1, "{send}");
+        assert!(!is_read_ref(41));
+        assert_eq!(serde_json::to_value(&cancel).unwrap(), serde_json::json!({"ref": 41}));
+        assert!(serde_json::from_str::<Target>(r#"{"ref": 41, "id": "send"}"#).is_err());
     }
 
     #[test]
