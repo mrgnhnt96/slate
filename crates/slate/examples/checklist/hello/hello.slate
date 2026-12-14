@@ -78,7 +78,11 @@ test "selectors" @selectors {
   expect count(*:is(#pad, #chip)) == 2
   expect count(listitem:parent-is(#rows)) == 24
   expect count(#pad, #chip, #nope) == 2
+  // A GPUI app can't mark a node hidden: AccessKit's macOS adapter leaves
+  // hidden nodes out of what it hands the Mac, so none ever reach Slate.
   expect count([hidden]) == 0
+  expect count(checkbox[!checked]) == 1
+  expect count(checkbox[checked]) == 0
   expect #row-24[clipped]
   expect count([clipped] in #rows) > 0
   expect count(listitem in rowlist) == 24
@@ -160,7 +164,14 @@ test "waits and expects" @waits {
   wait for text(#status) == "Loaded after open" within 3s
   expect #clicker is enabled
   expect #clicker is not disabled
-  expect #clicker is not checked
+  expect #remember is not checked
+  click #remember
+  wait for #remember is checked within 2s
+  expect #remember is checked
+  expect #remember[checked]
+  expect count(checkbox[checked]) == 1
+  click #remember
+  wait for #remember is not checked within 2s
   focus #rows
   expect #message is not focused
   focus #message

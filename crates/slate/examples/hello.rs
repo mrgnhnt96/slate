@@ -22,8 +22,8 @@
 //! did to it (hovered, left, clicked, double or right clicked, held), a
 //! volume slider (0 to 100 in tens, set by a click along it or by its
 //! accessibility value), a fruit dropdown whose options open in a popup, a
-//! chip to drag into one of two bins, and a zone that lists files dropped on
-//! it.
+//! chip to drag into one of two bins, a zone that lists files dropped on
+//! it, and a "Remember me" checkbox that a click ticks and unticks.
 //!
 //! The cards, the text field, the button, the list and its rows, and those
 //! controls are in the accessibility tree (each has an id, a role, a label and
@@ -75,6 +75,8 @@ struct Hello {
     /// The bin the chip was dropped in.
     bin: Option<&'static str>,
     dropped: Vec<String>,
+    /// Whether the "Remember me" checkbox is ticked.
+    remember: bool,
     /// Built on the first render after loading, like a screen that makes its
     /// view lazily.
     lazy: Option<Entity<Lazy>>,
@@ -126,6 +128,7 @@ impl Hello {
             fruits_open: false,
             bin: None,
             dropped: Vec::new(),
+            remember: false,
             lazy: None,
             _subscriptions: vec![heard],
         }
@@ -174,8 +177,8 @@ impl Hello {
             }))
     }
 
-    /// The pad, the fruit dropdown, the volume slider, the chip, its bins and
-    /// the file drop zone.
+    /// The pad, the fruit dropdown, the volume slider, the chip, its bins,
+    /// the file drop zone and the checkbox.
     fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pad = format!("Pad: {}", self.pad);
         let fruit = format!("Fruit: {}", self.fruit.unwrap_or("none"));
@@ -312,6 +315,41 @@ impl Hello {
                             .child(label)
                     }),
             )
+            .child(self.checkbox(cx))
+    }
+
+    /// "Remember me": a checkbox, so a tree has a node that's checked or not.
+    fn checkbox(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self.remember;
+        div()
+            .id("remember")
+            .role(Role::CheckBox)
+            .aria_label("Remember me")
+            .aria_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False })
+            .accessibility_id("remember")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.remember = !this.remember;
+                cx.notify();
+            }))
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .size(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(0x8d6e63))
+                    .bg(if on { rgb(0x1565c0) } else { rgb(0xffffff) })
+                    .text_color(rgb(0xffffff))
+                    .text_size(px(12.))
+                    .when(on, |tick| tick.child("✓")),
+            )
+            .child("Remember me")
     }
 
     /// The fruit options, in a popup under the dropdown.
