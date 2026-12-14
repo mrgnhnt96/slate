@@ -169,11 +169,8 @@ if [ "$simulator" = 1 ]; then
   echo "iOS simulator debug ($device):"
   (cd "$example" && "$flutter" build ios --simulator --debug > "$dir/build.log" 2>&1) || fail "flutter build ios --simulator: $dir/build.log"
   xcrun simctl install "$device" "$example/build/ios/iphonesimulator/Runner.app"
-  # --port 7528: the app reads SLATE_PORT through Dart's Platform.environment,
-  # which is empty on iOS, so it always serves on the first free port from
-  # 7528, never on the free port slate picks.
-  "$slate" connect --simulator "$bundle" --device "$device" --port 7528 --as simulator
-  drive_flutter simulator "$dir" --simulator "$bundle" --device "$device" --port 7528
+  "$slate" connect --simulator "$bundle" --device "$device" --as simulator
+  drive_flutter simulator "$dir" --simulator "$bundle" --device "$device"
   "$slate" disconnect --as simulator
   echo "  (release: Flutter builds no release apps for the simulator; see docs/protocol.md#limits)"
 fi

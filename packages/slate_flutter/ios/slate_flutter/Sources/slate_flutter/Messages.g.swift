@@ -287,6 +287,10 @@ protocol SlateHostApi {
   /// Android it answers once an activity has attached, so an engine that
   /// runs `main` before any activity does still gets the token.
   func launchToken(completion: @escaping (Result<String?, Error>) -> Void)
+  /// The port the computer asked for, or null: iOS's launch environment
+  /// `SLATE_PORT`, which Dart's `Platform.environment` can't see because
+  /// it's empty on iOS. Android serves on a Unix socket and answers null.
+  func launchPort() throws -> String?
 }
 
 /// Generated setup class from Pigeon to handle messages through the `binaryMessenger`.
@@ -327,6 +331,22 @@ class SlateHostApiSetup {
       }
     } else {
       launchTokenChannel.setMessageHandler(nil)
+    }
+    /// The port the computer asked for, or null: iOS's launch environment
+    /// `SLATE_PORT`, which Dart's `Platform.environment` can't see because
+    /// it's empty on iOS. Android serves on a Unix socket and answers null.
+    let launchPortChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.slate_flutter.SlateHostApi.launchPort\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      launchPortChannel.setMessageHandler { _, reply in
+        do {
+          let result = try api.launchPort()
+          reply(wrapResult(result))
+        } catch {
+          reply(wrapError(error))
+        }
+      }
+    } else {
+      launchPortChannel.setMessageHandler(nil)
     }
   }
 }
