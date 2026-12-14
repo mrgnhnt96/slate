@@ -183,6 +183,22 @@ impl Scope {
         Self { vars: HashMap::new(), random: Random::for_test(seed, test), folder: folder.to_owned() }
     }
 
+    /// Works out a value. `tree` reads the app's tree now.
+    pub fn eval(&mut self, expr: &Expr, tree: &mut dyn FnMut() -> Result<Tree, Problem>) -> Result<Value, Problem> {
+        Env::new(self, tree).value(expr)
+    }
+
+    /// Gives a variable a value.
+    pub fn set(&mut self, name: &str, value: Value) {
+        self.vars.insert(name.to_owned(), value);
+    }
+
+    /// Puts `vars` in place of the variables there are, giving those back:
+    /// a function plays with its own.
+    pub fn swap_vars(&mut self, vars: HashMap<String, Value>) -> HashMap<String, Value> {
+        std::mem::replace(&mut self.vars, vars)
+    }
+
     /// Works out a value line. `tree` reads the app's tree now.
     pub fn run(
         &mut self,

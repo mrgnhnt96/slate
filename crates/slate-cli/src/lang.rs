@@ -4,12 +4,13 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use slate::test_lang::{self, Action, Video};
 
 use crate::config::{AppFile, File, Layer};
 use crate::record::Encoding;
-use crate::run::{Item, Line, Test};
+use crate::run::{Function, Item, Line, Test};
 
 /// The extension of a test file.
 pub const EXTENSION: &str = "slate";
@@ -30,19 +31,25 @@ pub fn tests(path: &Path, text: &str) -> Result<Vec<Test>, String> {
     if parsed.tests.is_empty() {
         return Err(format!("{file}: no tests in it; a test reads test \"name\" {{ with its steps on the lines after"));
     }
+    let functions: Arc<BTreeMap<String, Function>> = Arc::new(
+        parsed
+            .functions
+            .into_iter()
+            .map(|function| (function.name, Function { params: function.params, lines: lines(function.lines) }))
+            .collect(),
+    );
     parsed
         .tests
         .into_iter()
         .map(|test| {
-            let lines: Vec<Line> =
-                test.lines.into_iter().map(|line| Line { item: item(line.action), line: line.line }).collect();
             let mut test = Test {
                 name: test.name,
                 tags: test.tags,
                 file: file.clone(),
                 path: path.to_owned(),
-                lines,
+                lines: lines(test.lines),
                 expanded: None,
+                functions: functions.clone(),
             };
             // An app slate launches reads its steps as JSON.
             let steps = serde_json::to_string_pretty(&test.steps()).map_err(|error| format!("{file}: {error}"))?;
@@ -50,6 +57,10 @@ pub fn tests(path: &Path, text: &str) -> Result<Vec<Test>, String> {
             Ok(test)
         })
         .collect()
+}
+
+fn lines(lines: Vec<test_lang::Line>) -> Vec<Line> {
+    lines.into_iter().map(|line| Line { item: item(line.action), line: line.line }).collect()
 }
 
 fn item(action: Action) -> Item {
@@ -64,6 +75,8 @@ fn item(action: Action) -> Item {
         },
         Action::StopRecord(name) => Item::StopRecord(name),
         Action::Value(eval) => Item::Value(eval),
+        Action::Call(call) => Item::Call { name: call.name, args: call.args, code: call.code },
+        Action::Block(block) => Item::Block { flow: block.flow, code: block.code, lines: lines(block.lines) },
     }
 }
 

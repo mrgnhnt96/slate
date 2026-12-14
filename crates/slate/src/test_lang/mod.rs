@@ -21,27 +21,146 @@
 //! ```
 //!
 //! Every step a steps file has is a line here; [`statement`] lists them.
+//! A file can also define functions, screens and aliases for its tests
+//! ([`defs`]), and a test's lines can sit in blocks that loop, retry, time
+//! out, handle a failure or set up what a check needs:
+//!
+//! ```text
+//! fn send_to(who, subject = "Hi") {
+//!   type who into #to
+//!   type subject into #subject
+//!   click #send
+//! }
+//!
+//! test "blocks" {
+//!   for who in ["ann", "bob"] {
+//!     send_to(who)
+//!   }
+//!   for i in 1..3 {
+//!     click #next
+//!   }
+//!   for row in row in #mail-list {
+//!     expect row.label != ""
+//!   }
+//!   retry 2 times {
+//!     click #refresh
+//!     expect #fresh
+//!   }
+//!   timeout 5s {
+//!     click #sync
+//!     wait for #synced
+//!   }
+//!   click #save timeout 2s
+//!   precondition {
+//!     check {
+//!       expect #signed-in
+//!     }
+//!     setup {
+//!       click #sign-in
+//!     }
+//!   }
+//!   on error {
+//!     shot "failed"
+//!   }
+//! }
+//! ```
 //! Selectors are [`crate::select`]'s, written straight into the line. A
 //! problem names its line and column, and every problem in the file is
 //! found at once: a file with any is not run.
 
 mod condition;
 mod cursor;
+mod defs;
 mod statement;
 pub mod values;
 
+use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 
 use crate::protocol::Size;
 use crate::steps::Step;
 
 use cursor::Cursor;
+use defs::{Defs, Ref, Sig};
+use values::{Expr, Names};
 
 /// A `.slate` file, read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct File {
     pub app: Option<App>,
     pub tests: Vec<Test>,
+    /// The `fn` blocks its tests call.
+    pub functions: Vec<Function>,
+}
+
+/// `fn name(param, param = default) {`: lines a test runs by calling it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<Param>,
+    /// The line `fn` is on.
+    pub line: usize,
+    pub lines: Vec<Line>,
+}
+
+/// A function's parameter, and the value it takes when a call leaves it out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub name: String,
+    pub default: Option<Expr>,
+}
+
+/// `name(value, ...)`: a function called.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Call {
+    pub name: String,
+    pub args: Vec<Expr>,
+    /// The line's code, for reports.
+    pub code: String,
+}
+
+/// Lines in a block, and what the block does with them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub flow: Flow,
+    /// The block's first line, without its `{`, for reports.
+    pub code: String,
+    /// Its lines. A precondition's are its check block, then its setup.
+    pub lines: Vec<Line>,
+}
+
+/// What a block does.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant, reason = "a file has tens of blocks, not thousands")]
+pub enum Flow {
+    /// `for name in ... {`: its lines for each item, `name` the item.
+    For { var: String, over: Over },
+    /// `retry 3 times {`: its lines again, up to that many more times, until
+    /// they pass.
+    Retry(u32),
+    /// `timeout 5s {`: its lines fail when they take longer (in ms). A line
+    /// ending `timeout 2s` is a block of that line.
+    Timeout(u64),
+    /// `on error {`: when a line of the block it's in fails, its lines run,
+    /// and the failure stands.
+    OnError,
+    /// `precondition {`: when its check fails, its setup runs and the check
+    /// must then pass.
+    Precondition,
+    /// A precondition's `check {`.
+    Check,
+    /// A precondition's `setup {`.
+    Setup,
+}
+
+/// What a `for` goes over.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Over {
+    /// A list: a list value, or the nodes a selector or `find` matches.
+    Value(Expr),
+    /// `low..high`: whole numbers, both ends in.
+    Range(Expr, Expr),
 }
 
 /// The `app` block: what to launch, the way slate.toml's `[app]` says it.
@@ -98,6 +217,10 @@ pub enum Action {
     /// A line with values in it: `let`, or an `expect`, `wait for`, `type`
     /// or `set` on one. The runner works it out as the test plays.
     Value(values::Eval),
+    /// A function called.
+    Call(Call),
+    /// Lines in a block.
+    Block(Block),
 }
 
 /// How a recording is saved.
@@ -136,10 +259,26 @@ impl std::error::Error for Error {}
 
 /// Reads a `.slate` file's text, giving every problem in it.
 pub fn parse(text: &str) -> Result<File, Vec<Error>> {
-    let mut reader = Reader { text, lines: text.lines().enumerate().peekable(), errors: Vec::new() };
-    let mut file = File { app: None, tests: Vec::new() };
+    // Screens, aliases and functions first, for every test to use.
+    let mut first = Reader::new(text, Defs::default());
+    first.definitions();
+    let mut reader = Reader::new(text, first.defs);
+    reader.errors = first.errors;
+    let mut file = File { app: None, tests: Vec::new(), functions: Vec::new() };
     while let Some(mut cursor) = reader.next_line() {
         match cursor.peek_word() {
+            // Read already.
+            Some("screen") => {
+                if cursor.code().ends_with('{') {
+                    reader.skip_block();
+                }
+            }
+            Some("alias") => {}
+            Some("fn") => {
+                if let Some(function) = reader.function(cursor) {
+                    file.functions.push(function);
+                }
+            }
             Some("test") => {
                 if let Some(test) = reader.test(cursor) {
                     if let Some(first) = file.tests.iter().find(|other| other.name == test.name) {
@@ -169,18 +308,81 @@ pub fn parse(text: &str) -> Result<File, Vec<Error>> {
                 let error = if cursor.code() == "}" {
                     cursor.error("this } closes nothing")
                 } else {
-                    cursor.expected("a test (test \"name\" {) or the app block (app {)")
+                    cursor.expected("a test (test \"name\" {), the app block (app {), fn, screen or alias")
                 };
                 reader.errors.push(error);
             }
         }
     }
+    for (line, message) in recursion(&file.functions) {
+        reader.errors.push(reader.line_error(line, message));
+    }
     if reader.errors.is_empty() {
         Ok(file)
     } else {
         reader.errors.sort_by_key(|error| (error.line, error.column));
+        reader.errors.dedup();
         Err(reader.errors)
     }
+}
+
+/// The calls in `lines`, in blocks too: each function's name and line.
+fn calls(lines: &[Line]) -> Vec<(&str, usize)> {
+    let mut found = Vec::new();
+    for line in lines {
+        match &line.action {
+            Action::Call(call) => found.push((call.name.as_str(), line.line)),
+            Action::Block(block) => found.extend(calls(&block.lines)),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// A problem for each function that calls itself, through others or not:
+/// at its call that comes back round.
+fn recursion(functions: &[Function]) -> Vec<(usize, String)> {
+    let graph: HashMap<&str, Vec<(&str, usize)>> =
+        functions.iter().map(|function| (function.name.as_str(), calls(&function.lines))).collect();
+    let mut problems = Vec::new();
+    for function in functions {
+        let name = function.name.as_str();
+        for (callee, line) in &graph[name] {
+            if *callee == name {
+                problems.push((*line, format!("{name} calls itself: a function can't")));
+                break;
+            }
+            // The way from the callee back to `name`, if there is one: each
+            // function found, and the one that called it.
+            let mut parent: HashMap<&str, &str> = HashMap::from([(*callee, "")]);
+            let mut queue = std::collections::VecDeque::from([*callee]);
+            let mut last = None;
+            'search: while let Some(at) = queue.pop_front() {
+                for (next, _) in graph.get(at).into_iter().flatten() {
+                    if *next == name {
+                        last = Some(at);
+                        break 'search;
+                    }
+                    if !parent.contains_key(next) {
+                        parent.insert(next, at);
+                        queue.push_back(next);
+                    }
+                }
+            }
+            if let Some(mut at) = last {
+                let mut trail = vec![at];
+                while at != *callee {
+                    at = parent[at];
+                    trail.push(at);
+                }
+                trail.reverse();
+                let path: Vec<&str> = std::iter::once(name).chain(trail).chain(std::iter::once(name)).collect();
+                problems.push((*line, format!("{name} calls itself ({}): a function can't", path.join(" → "))));
+                break;
+            }
+        }
+    }
+    problems
 }
 
 /// An error pointing at a test's name on its line.
@@ -194,9 +396,24 @@ struct Reader<'a> {
     text: &'a str,
     lines: std::iter::Peekable<std::iter::Enumerate<std::str::Lines<'a>>>,
     errors: Vec<Error>,
+    defs: Defs,
 }
 
+/// Where a test's or a function's lines are read.
+struct Ctx {
+    /// The variables so far.
+    names: Names,
+    /// In an `on error` block, where another can't go.
+    handler: bool,
+}
+
+/// The words that start a block in a test or a function.
+const BLOCKS: &[&str] = &["for", "retry", "timeout", "on", "precondition", "check", "setup"];
+
 impl<'a> Reader<'a> {
+    fn new(text: &'a str, defs: Defs) -> Self {
+        Self { text, lines: text.lines().enumerate().peekable(), errors: Vec::new(), defs }
+    }
     /// A problem with a whole line, pointing where its code starts.
     fn line_error(&self, line: usize, message: String) -> Error {
         let source = self.text.lines().nth(line - 1).unwrap_or_default();
@@ -207,7 +424,7 @@ impl<'a> Reader<'a> {
     /// The next line with code on it.
     fn next_line(&mut self) -> Option<Cursor<'a>> {
         for (index, line) in self.lines.by_ref() {
-            let mut cursor = Cursor::new(index + 1, line);
+            let mut cursor = Cursor::with_refs(index + 1, line, self.defs.refs.clone());
             if !cursor.at_end() {
                 return Some(cursor);
             }
@@ -254,8 +471,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Skips the lines of a block whose first line didn't read: up to its
-    /// `}`, or to the next block.
+    /// `}` (past the blocks inside it), or to the next block.
     fn skip_block(&mut self) {
+        let mut depth = 0;
         while let Some((_, line)) = self.lines.peek() {
             let code = line[..cursor::code_end(line)].trim();
             if starts_block(code) {
@@ -263,7 +481,12 @@ impl<'a> Reader<'a> {
             }
             self.lines.next();
             if code == "}" {
-                return;
+                if depth == 0 {
+                    return;
+                }
+                depth -= 1;
+            } else if code.ends_with('{') {
+                depth += 1;
             }
         }
     }
@@ -280,16 +503,374 @@ impl<'a> Reader<'a> {
                 return None;
             }
         };
-        let mut lines = Vec::new();
-        let mut names = values::Names::default();
-        self.body(line, "this test", |reader, mut cursor| match statement::statement(&mut cursor, &mut names) {
-            Ok(actions) => lines.extend(actions.into_iter().map(|action| Line { action, line: cursor.line() })),
-            Err(error) => reader.errors.push(error),
-        });
+        let lines = self.lines(line, "this test", &mut Ctx { names: Names::default(), handler: false });
         if let Err((line, message)) = statement::check_names(&lines) {
             self.errors.push(self.line_error(line, message));
         }
         Some(Test { name, tags, line, lines })
+    }
+
+    /// The first pass: the file's screens, aliases and functions' names and
+    /// parameters, so every test and function can use them wherever they
+    /// are. Their problems are this pass's; the rest is read after.
+    fn definitions(&mut self) {
+        while let Some(mut cursor) = self.next_line() {
+            let result = match cursor.peek_word() {
+                Some("screen") => self.screen(&mut cursor),
+                Some("alias") => self.alias(&mut cursor),
+                Some("fn") => {
+                    let line = cursor.line();
+                    cursor.eat("fn");
+                    // A header with a problem says so when the function is read.
+                    if let Ok((at, name, params)) = fn_header(&mut cursor) {
+                        match self.defs.claim(&name, "function", line) {
+                            Ok(()) => {
+                                self.defs.functions.insert(name, Sig { params });
+                            }
+                            Err(problem) => self.errors.push(cursor.error_at(at, problem)),
+                        }
+                    }
+                    self.skip_block();
+                    Ok(())
+                }
+                Some("test" | "app") => {
+                    self.skip_block();
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                self.errors.push(error);
+            }
+        }
+    }
+
+    /// `name, other = selector`: the names, the selector and whether a block
+    /// of fields opens after it.
+    fn named_selector(
+        &mut self,
+        cursor: &mut Cursor<'a>,
+        what: &str,
+    ) -> Result<(Vec<(usize, String)>, crate::select::Selector), Error> {
+        let mut names = Vec::new();
+        loop {
+            let at = cursor.here();
+            names.push((at, cursor.word(what)?.to_owned()));
+            if !cursor.eat_mark(",") {
+                break;
+            }
+        }
+        cursor.expect_mark("=")?;
+        Ok((names, cursor.selector()?))
+    }
+
+    /// Claims each name for `what` and points it at `found`.
+    fn define(&mut self, cursor: &Cursor, names: &[(usize, String)], what: &'static str, found: &Rc<Ref>) {
+        for (at, name) in names {
+            match self.defs.claim(name, what, cursor.line()) {
+                Ok(()) => Rc::make_mut(&mut self.defs.refs).insert(name.clone(), found.clone()),
+                Err(problem) => self.errors.push(cursor.error_at(*at, problem)),
+            }
+        }
+    }
+
+    /// `alias name = selector`.
+    fn alias(&mut self, cursor: &mut Cursor<'a>) -> Result<(), Error> {
+        cursor.expect("alias")?;
+        let (names, selector) = self.named_selector(cursor, "the alias's name, like alias send = button \"Send\"")?;
+        cursor.end()?;
+        let found = Rc::new(Ref { path: names[0].1.clone(), selector, fields: Default::default() });
+        self.define(cursor, &names, "alias", &found);
+        Ok(())
+    }
+
+    /// `screen name = selector {`, its fields on the lines after.
+    fn screen(&mut self, cursor: &mut Cursor<'a>) -> Result<(), Error> {
+        cursor.expect("screen")?;
+        let line = cursor.line();
+        let (names, selector) = self.named_selector(cursor, "the screen's name, like screen inbox = #inbox {")?;
+        let path = names[0].1.clone();
+        let fields = if cursor.peek_mark("{") {
+            if !self.open(cursor, "the screen's selector") {
+                return Ok(());
+            }
+            self.fields(line, &selector, &path)
+        } else {
+            cursor.end()?;
+            Default::default()
+        };
+        let found = Rc::new(Ref { path, selector, fields });
+        self.define(cursor, &names, "screen", &found);
+        Ok(())
+    }
+
+    /// A screen's fields, each `name = selector`, found inside `root`; one
+    /// with a block has fields of its own.
+    fn fields(
+        &mut self,
+        start: usize,
+        root: &crate::select::Selector,
+        path: &str,
+    ) -> std::collections::BTreeMap<String, Rc<Ref>> {
+        let mut fields = std::collections::BTreeMap::new();
+        let mut lines: HashMap<String, usize> = HashMap::new();
+        self.body(start, "this screen", |reader, mut cursor| {
+            let line = cursor.line();
+            let read = reader.named_selector(&mut cursor, "a field's name, like compose = button \"Compose\"");
+            let (names, own) = match read {
+                Ok(read) => read,
+                Err(error) => {
+                    reader.errors.push(error);
+                    if cursor.code().ends_with('{') {
+                        reader.skip_block();
+                    }
+                    return;
+                }
+            };
+            let full = format!("{path}.{}", names[0].1);
+            let selector = match own.inside(root) {
+                Ok(selector) => selector,
+                Err(error) => {
+                    reader.errors.push(reader.line_error(line, format!("{full} inside its screen: {}", error.message)));
+                    return;
+                }
+            };
+            let inner = if cursor.peek_mark("{") {
+                if !reader.open(&mut cursor, "the field's selector") {
+                    return;
+                }
+                reader.fields(line, &selector, &full)
+            } else {
+                if let Err(error) = cursor.end() {
+                    reader.errors.push(error);
+                    return;
+                }
+                Default::default()
+            };
+            let found = Rc::new(Ref { path: full, selector, fields: inner });
+            for (at, name) in names {
+                if let Some(first) = lines.get(&name) {
+                    reader
+                        .errors
+                        .push(cursor.error_at(at, format!("{path} already has a field `{name}`, on line {first}")));
+                    continue;
+                }
+                lines.insert(name.clone(), line);
+                fields.insert(name, found.clone());
+            }
+        });
+        fields
+    }
+
+    /// `fn name(param, param = default) {` and its lines.
+    fn function(&mut self, mut cursor: Cursor<'a>) -> Option<Function> {
+        let line = cursor.line();
+        cursor.expect("fn").ok()?;
+        let (_, name, params) = match fn_header(&mut cursor) {
+            Ok(header) => header,
+            Err(error) => {
+                self.errors.push(error);
+                self.skip_block();
+                return None;
+            }
+        };
+        if !self.open(&mut cursor, "the function's name and parameters") {
+            self.skip_block();
+            return None;
+        }
+        let mut names = Names::default();
+        for param in &params {
+            if let Some((what, at)) = self.defs.claimant(&param.name) {
+                self.errors.push(self.line_error(
+                    line,
+                    format!("parameter `{}` is {what} (line {at}); call it something else", param.name),
+                ));
+            }
+            names.add(&param.name);
+        }
+        let lines = self.lines(line, "this function", &mut Ctx { names, handler: false });
+        if let Err((line, message)) = statement::check_names(&lines) {
+            self.errors.push(self.line_error(line, message));
+        }
+        Some(Function { name, params, line, lines })
+    }
+
+    /// A body's lines up to its `}`: statements, calls and blocks.
+    fn lines(&mut self, start: usize, what: &str, ctx: &mut Ctx) -> Vec<Line> {
+        let mut lines = Vec::new();
+        self.body(start, what, |reader, cursor| reader.body_line(cursor, ctx, &mut lines));
+        let mut handler = None;
+        for line in &lines {
+            if matches!(&line.action, Action::Block(Block { flow: Flow::OnError, .. })) {
+                match handler {
+                    Some(first) => self.errors.push(
+                        self.line_error(line.line, format!("{what} already has an on error block, on line {first}")),
+                    ),
+                    None => handler = Some(line.line),
+                }
+            }
+        }
+        lines
+    }
+
+    fn body_line(&mut self, mut cursor: Cursor<'a>, ctx: &mut Ctx, lines: &mut Vec<Line>) {
+        let line = cursor.line();
+        if cursor.peek_word().is_some_and(|word| BLOCKS.contains(&word)) {
+            lines.extend(self.block(cursor, ctx));
+            return;
+        }
+        if cursor.code().ends_with('{') {
+            self.errors.push(cursor.error("only for, retry, timeout, on error and precondition open a block here"));
+            self.skip_block();
+            return;
+        }
+        let code = cursor.code().to_owned();
+        let timeout = match cursor.timeout_suffix() {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                self.errors.push(error);
+                return;
+            }
+        };
+        let actions = match self.statement(&mut cursor, ctx) {
+            Ok(actions) => actions,
+            Err(error) => {
+                self.errors.push(error);
+                return;
+            }
+        };
+        let read = actions.into_iter().map(|action| Line { action, line });
+        match timeout {
+            None => lines.extend(read),
+            Some((_, ms)) => lines.push(Line {
+                action: Action::Block(Block { flow: Flow::Timeout(ms), code, lines: read.collect() }),
+                line,
+            }),
+        }
+    }
+
+    /// A line's actions: a call, or a statement.
+    fn statement(&self, cursor: &mut Cursor<'a>, ctx: &mut Ctx) -> Result<Vec<Action>, Error> {
+        let at = cursor.here();
+        if let Some(word) = cursor.peek_word() {
+            cursor.eat(word);
+            if word == "let" {
+                let name_at = cursor.here();
+                if let Some((what, line)) = cursor.peek_word().and_then(|name| self.defs.claimant(name)) {
+                    let name = cursor.peek_word().unwrap_or_default();
+                    return Err(cursor.error_at(
+                        name_at,
+                        format!("`{name}` is {what} (line {line}); call the variable something else"),
+                    ));
+                }
+            } else if cursor.next_is("(") && !defs::TAKEN.contains(&word) {
+                return Ok(vec![self.call(cursor, word, at, &ctx.names)?]);
+            }
+            cursor.rewind(at);
+        }
+        statement::statement(cursor, &mut ctx.names)
+    }
+
+    /// `name(value, ...)`, after the name.
+    fn call(&self, cursor: &mut Cursor<'a>, name: &str, at: usize, names: &Names) -> Result<Action, Error> {
+        let Some(sig) = self.defs.functions.get(name) else {
+            let mut known: Vec<&str> = self.defs.functions.keys().map(String::as_str).collect();
+            known.sort_unstable();
+            let known = if known.is_empty() { "none".to_owned() } else { known.join(", ") };
+            return Err(cursor.error_at(at, format!("`{name}` isn't a function (this file's: {known})")));
+        };
+        cursor.expect_mark("(")?;
+        let mut args = Vec::new();
+        if !cursor.eat_mark(")") {
+            loop {
+                args.push(values::value(cursor, names)?);
+                if cursor.eat_mark(")") {
+                    break;
+                }
+                cursor.expect_mark(",")?;
+            }
+        }
+        cursor.end()?;
+        sig.check(name, args.len()).map_err(|problem| cursor.error_at(at, problem))?;
+        Ok(Action::Call(Call { name: name.to_owned(), args, code: cursor.code().to_owned() }))
+    }
+
+    /// A block: its first line, then its lines up to its `}`.
+    fn block(&mut self, mut cursor: Cursor<'a>, ctx: &mut Ctx) -> Option<Line> {
+        let line = cursor.line();
+        let code = cursor.code().trim_end_matches('{').trim_end().to_owned();
+        let opens = cursor.cut_brace();
+        let flow = block_header(&mut cursor, ctx, &self.defs).and_then(|flow| {
+            if opens {
+                cursor.end()?;
+            }
+            Ok(flow)
+        });
+        let flow = match flow {
+            Ok(flow) => flow,
+            Err(error) => {
+                self.errors.push(error);
+                if opens {
+                    self.skip_block();
+                }
+                return None;
+            }
+        };
+        if !opens {
+            self.open(&mut cursor, "the block's first line");
+            return None;
+        }
+        let lines = match flow {
+            Flow::Precondition => self.precondition(line, ctx),
+            Flow::OnError => {
+                let was = std::mem::replace(&mut ctx.handler, true);
+                let lines = self.lines(line, "this on error block", ctx);
+                ctx.handler = was;
+                lines
+            }
+            _ => {
+                let what = format!("this {} block", code.split_whitespace().next().unwrap_or_default());
+                self.lines(line, &what, ctx)
+            }
+        };
+        Some(Line { action: Action::Block(Block { flow, code, lines }), line })
+    }
+
+    /// A precondition's lines: its `check {` block, then its `setup {`.
+    fn precondition(&mut self, start: usize, ctx: &mut Ctx) -> Vec<Line> {
+        const SAYS: &str = "a precondition holds a check { block, then a setup { block";
+        let mut lines = Vec::new();
+        let mut wrong = false;
+        self.body(start, "this precondition", |reader, mut cursor| {
+            let line = cursor.line();
+            let kind = cursor.peek_word().filter(|word| matches!(*word, "check" | "setup"));
+            let Some(kind) = kind else {
+                wrong = true;
+                reader.errors.push(cursor.error(SAYS));
+                if cursor.code().ends_with('{') {
+                    reader.skip_block();
+                }
+                return;
+            };
+            cursor.eat(kind);
+            if !reader.open(&mut cursor, &format!("`{kind}`")) {
+                return;
+            }
+            let flow = if kind == "check" { Flow::Check } else { Flow::Setup };
+            let inner = reader.lines(line, &format!("this {kind} block"), ctx);
+            lines.push(Line { action: Action::Block(Block { flow, code: kind.to_owned(), lines: inner }), line });
+        });
+        let flows: Vec<&Flow> = lines
+            .iter()
+            .filter_map(|line| match &line.action {
+                Action::Block(block) => Some(&block.flow),
+                _ => None,
+            })
+            .collect();
+        if !wrong && flows != [&Flow::Check, &Flow::Setup] {
+            self.errors.push(self.line_error(start, format!("{SAYS}, one of each")));
+        }
+        lines
     }
 
     fn test_header(&mut self, cursor: &mut Cursor) -> Option<(String, Vec<String>)> {
@@ -339,9 +920,104 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Whether a line starts a test or the app block.
+/// Whether a line starts a block that goes at the top of a file.
 fn starts_block(code: &str) -> bool {
-    matches!(code.split_whitespace().next(), Some("test" | "app")) && code.ends_with('{')
+    matches!(code.split_whitespace().next(), Some("test" | "app" | "fn" | "screen")) && code.ends_with('{')
+}
+
+/// `name(param, param = default)`, after `fn`: where the name is, the name
+/// and the parameters.
+fn fn_header(cursor: &mut Cursor) -> Result<(usize, String, Vec<Param>), Error> {
+    let at = cursor.here();
+    let name = cursor.word("the function's name, like fn open_folder(name) {")?.to_owned();
+    if !cursor.next_is("(") {
+        return Err(cursor.expected("`(` straight after the function's name, then its parameters"));
+    }
+    cursor.expect_mark("(")?;
+    let mut params: Vec<Param> = Vec::new();
+    let mut names = Names::default();
+    if !cursor.eat_mark(")") {
+        loop {
+            let param_at = cursor.here();
+            let param = cursor.word("a parameter's name")?.to_owned();
+            if values::reserved(&param) {
+                return Err(cursor
+                    .error_at(param_at, format!("{param} is the language's own; call the parameter something else")));
+            }
+            if names.has(&param) {
+                return Err(cursor.error_at(param_at, format!("{name} already has a parameter `{param}`")));
+            }
+            let default = if cursor.eat_mark("=") {
+                Some(values::value(cursor, &names)?)
+            } else if params.iter().any(|param| param.default.is_some()) {
+                return Err(cursor.error_at(param_at, "a parameter without a default can't come after one with one"));
+            } else {
+                None
+            };
+            names.add(&param);
+            params.push(Param { name: param, default });
+            if cursor.eat_mark(")") {
+                break;
+            }
+            cursor.expect_mark(",")?;
+        }
+    }
+    Ok((at, name, params))
+}
+
+/// A block's first line, up to its `{`.
+fn block_header(cursor: &mut Cursor, ctx: &mut Ctx, defs: &Defs) -> Result<Flow, Error> {
+    let at = cursor.here();
+    let word = cursor.word("a block")?;
+    Ok(match word {
+        "for" => {
+            let var_at = cursor.here();
+            let var = cursor.word("the loop's variable, like for name in [\"a\", \"b\"] {")?.to_owned();
+            if values::reserved(&var) {
+                return Err(
+                    cursor.error_at(var_at, format!("{var} is the language's own; call the variable something else"))
+                );
+            }
+            if let Some((what, line)) = defs.claimant(&var) {
+                return Err(cursor
+                    .error_at(var_at, format!("`{var}` is {what} (line {line}); call the variable something else")));
+            }
+            cursor.expect("in")?;
+            let over = if cursor.peek_mark("[") || values::starts_value(cursor, &ctx.names) {
+                let first = values::value(cursor, &ctx.names)?;
+                if cursor.eat_mark("..") {
+                    Over::Range(first, values::value(cursor, &ctx.names)?)
+                } else {
+                    Over::Value(first)
+                }
+            } else {
+                Over::Value(Expr::Find { node: cursor.target()?, fields: None })
+            };
+            ctx.names.add(&var);
+            Flow::For { var, over }
+        }
+        "retry" => {
+            let count_at = cursor.here();
+            let count = cursor.count("how many more times to try, like retry 3 times {")?;
+            if count == 0 {
+                return Err(cursor.error_at(count_at, "retry 1 time or more"));
+            }
+            if !(cursor.eat("times") || cursor.eat("time")) {
+                return Err(cursor.expected("`times`"));
+            }
+            Flow::Retry(u32::try_from(count).map_err(|_| cursor.error_at(count_at, "that's too many retries"))?)
+        }
+        "timeout" => Flow::Timeout(cursor.duration("how long the block may take, like timeout 5s {")?),
+        "on" => {
+            cursor.expect("error")?;
+            if ctx.handler {
+                return Err(cursor.error_at(at, "an on error block can't go in another"));
+            }
+            Flow::OnError
+        }
+        "precondition" => Flow::Precondition,
+        _ => return Err(cursor.error_at(at, format!("a {word} block goes in a precondition block"))),
+    })
 }
 
 /// A test's name names its folder in the run: no `/`, and not hidden.
@@ -419,5 +1095,7 @@ fn app_line(app: &mut App, cursor: &mut Cursor) -> Result<(), Error> {
     cursor.end()
 }
 
+#[cfg(test)]
+mod flow_tests;
 #[cfg(test)]
 mod tests;

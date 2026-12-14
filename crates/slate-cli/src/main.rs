@@ -56,7 +56,7 @@ enum Command {
     ///
     /// Example: slate drive --steps open-palette.json --out shots -- target/debug/my-app
     ///
-    /// Example: slate drive --steps inbox.slate --tag smoke --out run
+    /// Example: slate drive --steps inbox.slate --tags smoke --out run
     ///
     /// With --to, plays them through a connected app's server instead, shoots
     /// the app when a test fails and can record it.
@@ -219,7 +219,7 @@ pub struct ShotArgs {
     pub out: PathBuf,
 }
 
-/// A tag for `--tag`, with or without its `@`.
+/// A tag for `--tags`, with or without its `@`.
 fn tag(text: &str) -> Result<String, String> {
     let tag = text.strip_prefix('@').unwrap_or(text);
     if tag.is_empty() || !tag.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
@@ -291,12 +291,18 @@ pub struct DriveArgs {
     /// says its seed.
     #[arg(long, value_name = "N")]
     pub seed: Option<u64>,
-    /// Play only the tests with this tag (@smoke in a .slate file); give it again for any of several.
-    #[arg(long, value_name = "TAG", value_parser = tag)]
+    /// Play only the tests with any of these tags (@smoke in a .slate file): --tags smoke,inbox, or give it
+    /// again.
+    #[arg(long = "tags", visible_alias = "tag", value_name = "TAG", value_parser = tag, value_delimiter = ',')]
     pub tag: Vec<String>,
-    /// Leave out the tests with this tag, even ones --tag picks; give it again for several.
-    #[arg(long, value_name = "TAG", value_parser = tag)]
+    /// Leave out the tests with any of these tags, even ones --tags picks: --exclude-tags slow,flaky, or give
+    /// it again.
+    #[arg(long = "exclude-tags", visible_alias = "skip-tag", value_name = "TAG", value_parser = tag,
+          value_delimiter = ',')]
     pub skip_tag: Vec<String>,
+    /// Play only the tests whose name has this in it, any case; give it again for any of several.
+    #[arg(short = 't', long = "test", value_name = "NAME")]
+    pub test: Vec<String>,
     /// The app and its arguments, after `--`: launched for each test, playing the steps itself. Without it,
     /// slate.toml's app runs as instances slate drives through their server.
     #[arg(last = true, conflicts_with = "to", value_name = "APP")]
@@ -382,18 +388,24 @@ mod tests {
             "a.slate",
             "--out",
             "o",
+            "--tags",
+            "@smoke,inbox",
             "--tag",
-            "@smoke",
-            "--tag",
-            "inbox",
-            "--skip-tag",
+            "nightly",
+            "--exclude-tags",
             "slow",
+            "--skip-tag",
+            "@flaky",
+            "-t",
+            "sends mail",
+            "--test",
+            "Login",
         ])
         .unwrap();
-        assert_eq!(
-            (args.tag.as_slice(), args.skip_tag.as_slice()),
-            (&["smoke".to_owned(), "inbox".to_owned()][..], &["slow".to_owned()][..])
-        );
+        let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+        assert_eq!(args.tag, owned(&["smoke", "inbox", "nightly"]));
+        assert_eq!(args.skip_tag, owned(&["slow", "flaky"]));
+        assert_eq!(args.test, owned(&["sends mail", "Login"]));
         assert!(parse_drive(&["drive", "--steps", "a.slate", "--out", "o", "--tag", "a b"]).is_err());
     }
 
@@ -403,7 +415,7 @@ mod tests {
             parse_drive(&["drive", "--steps", "s.json", "--out", "shots", "--size", "800x500", "--", "app", "-v"])
                 .unwrap();
         assert_eq!(args.steps, [PathBuf::from("s.json")]);
-        assert!(args.tag.is_empty() && args.skip_tag.is_empty());
+        assert!(args.tag.is_empty() && args.skip_tag.is_empty() && args.test.is_empty());
         assert_eq!((args.format, args.shots, args.record, args.video), (Format::Text, None, false, None));
         assert_eq!(args.out, PathBuf::from("shots"));
         assert_eq!(args.size, Some(Size { width: 800., height: 500. }));

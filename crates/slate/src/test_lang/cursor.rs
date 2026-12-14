@@ -1,10 +1,13 @@
 //! Reading one line of a `.slate` file: its words, quoted text, numbers,
 //! durations and selectors, each problem with its column.
 
+use std::rc::Rc;
+
 use crate::select::Selector;
 use crate::tree::{Query, Target};
 
 use super::Error;
+use super::defs::Refs;
 
 /// Where a line's code ends: before a `//` comment, outside quoted text
 /// and regexes.
@@ -41,12 +44,52 @@ pub(super) struct Cursor<'a> {
     text: &'a str,
     pos: usize,
     line: usize,
+    /// The screens and aliases a selector may name.
+    refs: Rc<Refs>,
 }
 
 impl<'a> Cursor<'a> {
+    #[cfg(test)]
     pub fn new(line: usize, source: &'a str) -> Self {
+        Self::with_refs(line, source, Rc::default())
+    }
+
+    pub fn with_refs(line: usize, source: &'a str, refs: Rc<Refs>) -> Self {
         let text = source[..code_end(source)].trim_end();
-        Self { source, text, pos: 0, line }
+        Self { source, text, pos: 0, line, refs }
+    }
+
+    /// Takes a `timeout 2s` off the end of the line, giving the time and
+    /// where it starts. Quoted text that ends that way stays as it is.
+    pub fn timeout_suffix(&mut self) -> Result<Option<(usize, u64)>, Error> {
+        let Some(at) = self.text.rfind(" timeout ") else {
+            return Ok(None);
+        };
+        let time = self.text[at + " timeout ".len()..].trim();
+        if time.is_empty() || !time.starts_with(|c: char| c.is_ascii_digit()) || time.contains(['"', '/', ' ']) {
+            return Ok(None);
+        }
+        let start = self.pos;
+        self.pos = at;
+        self.expect("timeout")?;
+        let ms = self.duration("a step's timeout")?;
+        self.end()?;
+        let at = at + 1;
+        self.text = self.text[..at].trim_end();
+        self.pos = start;
+        Ok(Some((at, ms)))
+    }
+
+    /// Takes the `{` off the end of the line, if it's there, so what goes
+    /// before it reads to the end: `for row in find row {` is no record.
+    pub fn cut_brace(&mut self) -> bool {
+        match self.text.trim_end().strip_suffix('{') {
+            Some(before) => {
+                self.text = before.trim_end();
+                true
+            }
+            None => false,
+        }
     }
 
     /// The line's code, comments and space left out.
@@ -357,16 +400,32 @@ impl<'a> Cursor<'a> {
     /// A selector, as the target a step takes: an id alone or a role and
     /// label alone go as those, so an app's server takes them anywhere.
     pub fn target(&mut self) -> Result<Target, Error> {
+        let selector = self.selector()?;
+        Ok(plain(&selector).unwrap_or(Target::Select(selector)))
+    }
+
+    /// A selector, the screens and aliases it names put in.
+    pub fn selector(&mut self) -> Result<Selector, Error> {
         let start = self.here();
         if self.at_end() {
             return Err(self.expected("a selector, like #send or button \"Send\""));
         }
-        let (selector, end) = Selector::parse_prefix(self.rest()).map_err(|error| {
-            let at = self.rest().char_indices().nth(error.column - 1).map_or(self.text.len(), |(at, _)| self.pos + at);
-            self.error_at(at, error.message)
-        })?;
-        self.pos = start + end;
-        Ok(plain(&selector).unwrap_or(Target::Select(selector)))
+        let expanded = self.refs.expand(self.rest()).map_err(|(at, message)| self.error_at(start + at, message))?;
+        let Some(expanded) = expanded else {
+            let (selector, end) = Selector::parse_prefix(self.rest()).map_err(|error| {
+                let at =
+                    self.rest().char_indices().nth(error.column - 1).map_or(self.text.len(), |(at, _)| self.pos + at);
+                self.error_at(at, error.message)
+            })?;
+            self.pos = start + end;
+            return Ok(selector);
+        };
+        // Its columns are the text's with the names put in: a problem
+        // points at the selector's start.
+        let (selector, end) = Selector::parse_prefix(&expanded.text)
+            .map_err(|error| self.error_at(start, format!("{} (in {})", error.message, expanded.text.trim())))?;
+        self.pos = start + expanded.original(end);
+        Ok(expanded.whole(selector))
     }
 }
 

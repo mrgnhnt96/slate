@@ -216,6 +216,11 @@ pub enum Statement {
 /// Names that read as something else.
 const RESERVED: &[&str] = &["it", "true", "false", "text", "number", "count", "node", "find", "shell", "random"];
 
+/// Whether a name is the language's own, so no variable can have it.
+pub(super) fn reserved(name: &str) -> bool {
+    RESERVED.contains(&name)
+}
+
 /// The variables a test has so far.
 #[derive(Clone, Debug, Default)]
 pub struct Names(Vec<String>);
@@ -337,8 +342,8 @@ fn unary(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
         return Ok(Expr::Negate(Box::new(unary(cursor, place)?)));
     }
     let mut value = primary(cursor, place)?;
-    // `.name`, straight after the value.
-    while cursor.next_is(".") {
+    // `.name`, straight after the value; `..` is a range's.
+    while cursor.next_is(".") && !cursor.next_is("..") {
         cursor.eat_mark(".");
         let name = cursor.word("a field's name after the .")?;
         value = Expr::Field(Box::new(value), name.to_owned());

@@ -7,15 +7,17 @@
 //! `{"stop_record": "name"}` stops it (`record.rs`). The runner's steps never
 //! go to the app.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use slate::steps::{self, Compare, NodeValue, SetValue, Step};
-use slate::test_lang::values::{Eval, Statement};
+use slate::test_lang::values::{Eval, Expr, Statement};
+use slate::test_lang::{Flow, Over, Param};
 use slate::wire::Info;
 
 use crate::DriveArgs;
@@ -27,7 +29,7 @@ use crate::launch::{self, Instances, Want};
 use crate::record::{self, Encoding, Recorder, Video};
 use crate::remote;
 use crate::report::{Code, Exit, Problem, Reporter, Run, Saved, SavedKind, Status, StepReport, TestReport, millis};
-use crate::values::{self, Done, Scope};
+use crate::values::{self, Done, Scope, Value as Held};
 use crate::visual::{self, Baselines};
 
 /// When Slate shoots the app by itself, `--shots`.
@@ -54,6 +56,18 @@ pub enum Item {
     StopRecord(String),
     /// A `.slate` line with values in it, worked out as the test plays.
     Value(Eval),
+    /// A `.slate` function called: its arguments worked out as it plays.
+    Call {
+        name: String,
+        args: Vec<Expr>,
+        code: String,
+    },
+    /// A `.slate` block's lines, played as its flow says.
+    Block {
+        flow: Flow,
+        code: String,
+        lines: Vec<Line>,
+    },
 }
 
 impl Item {
@@ -63,8 +77,16 @@ impl Item {
             Item::Record { name, .. } => format!("record {name:?}"),
             Item::StopRecord(name) => format!("stop_record {name:?}"),
             Item::Value(eval) => eval.code.clone(),
+            Item::Call { code, .. } | Item::Block { code, .. } => code.clone(),
         }
     }
+}
+
+/// A `.slate` file's function, which its tests' calls play.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Function {
+    pub params: Vec<Param>,
+    pub lines: Vec<Line>,
 }
 
 /// An item and the line of the file it starts on.
@@ -80,7 +102,7 @@ pub struct Test {
     /// The steps file's name without `.json`, or the test block's, made
     /// unique in the run.
     pub name: String,
-    /// A test block's tags, for `--tag` and `--skip-tag`.
+    /// A test block's tags, for `--tags` and `--exclude-tags`.
     pub tags: Vec<String>,
     /// The file as given.
     pub file: String,
@@ -89,6 +111,8 @@ pub struct Test {
     /// The steps file's text with its `${…}` filled in, when it has any; a
     /// test block's steps as JSON, always.
     pub expanded: Option<String>,
+    /// The functions of its `.slate` file, by name.
+    pub functions: Arc<BTreeMap<String, Function>>,
 }
 
 impl Test {
@@ -105,17 +129,48 @@ impl Test {
 
     /// Whether a step compares a picture, which `--to` alone can do.
     pub fn compares(&self) -> bool {
-        self.lines.iter().any(|line| matches!(line.item, Item::Step(Step::Compare(_))))
+        self.leaves(&self.lines).iter().any(|item| matches!(item, Item::Step(Step::Compare(_))))
     }
 
-    /// Whether a line is the runner's own: a recording, or a value line.
+    /// Whether a line is the runner's own: a recording, a value line, a
+    /// call or a block.
     pub fn records(&self) -> bool {
         self.lines.iter().any(|line| !matches!(line.item, Item::Step(_)))
     }
 
     /// Whether a line has values in it, which only the runner works out.
     pub fn has_values(&self) -> bool {
-        self.lines.iter().any(|line| matches!(line.item, Item::Value(_)))
+        self.leaves(&self.lines).iter().any(|item| matches!(item, Item::Value(_)))
+    }
+
+    /// Whether a line calls a function or is a block.
+    pub fn has_flow(&self) -> bool {
+        self.lines.iter().any(|line| matches!(line.item, Item::Call { .. } | Item::Block { .. }))
+    }
+
+    /// The items `lines` play, blocks' and called functions' too, each
+    /// function's once.
+    fn leaves<'t>(&'t self, lines: &'t [Line]) -> Vec<&'t Item> {
+        let mut found = Vec::new();
+        self.walk(lines, &mut Vec::new(), &mut found);
+        found
+    }
+
+    fn walk<'t>(&'t self, lines: &'t [Line], called: &mut Vec<&'t str>, found: &mut Vec<&'t Item>) {
+        for line in lines {
+            match &line.item {
+                Item::Block { lines, .. } => self.walk(lines, called, found),
+                Item::Call { name, .. } => {
+                    if let Some((name, function)) = self.functions.get_key_value(name.as_str())
+                        && !called.contains(&name.as_str())
+                    {
+                        called.push(name);
+                        self.walk(&function.lines, called, found);
+                    }
+                }
+                item => found.push(item),
+            }
+        }
     }
 
     /// The report before anything plays: every step skipped.
@@ -158,7 +213,15 @@ fn read_with(path: &Path, expand: Expand) -> Result<Vec<Test>, Unread> {
     let lines = parse(&expanded).map_err(|problem| Unread::Parse(format!("{file}:{problem}")))?;
     let name = path.file_stem().map_or_else(|| file.clone(), |stem| stem.to_string_lossy().into_owned());
     let expanded = (expanded != text).then_some(expanded);
-    Ok(vec![Test { name, tags: Vec::new(), file, path: path.to_owned(), lines, expanded }])
+    Ok(vec![Test {
+        name,
+        tags: Vec::new(),
+        file,
+        path: path.to_owned(),
+        lines,
+        expanded,
+        functions: Default::default(),
+    }])
 }
 
 /// Reads the steps files, giving every problem in all of them at once.
@@ -234,7 +297,7 @@ pub fn parse(text: &str) -> Result<Vec<Line>, String> {
                 };
                 recording.remove(at);
             }
-            Item::Step(_) | Item::Value(_) => {}
+            _ => {}
         }
         lines.push(Line { item, line });
     }
@@ -373,71 +436,28 @@ pub fn play<W: Write>(
                     report.warnings.push(format!("not recorded: {problem}"));
                 }
             }
-            let mut scope = Scope::new(options.seed, &test.name, &test.path);
-            for (index, line) in test.lines.iter().enumerate() {
-                let step_started = Instant::now();
-                // What a step that failed saved, for the report to show.
-                let mut kept = Vec::new();
-                let result = match &line.item {
-                    Item::Step(Step::Compare(compare)) => {
-                        let done = visual::compare(client, compare, &baselines, dir);
-                        report.warnings.extend(done.note);
-                        match done.problem {
-                            None => Ok(done.saved),
-                            Some(problem) => {
-                                kept = done.saved;
-                                Err(problem)
-                            }
-                        }
-                    }
-                    Item::Step(step) => {
-                        remote::play_step(client, &sent(step, &test.path), dir).map_err(|problem| problem.of_step(step))
-                    }
-                    Item::Record { name, encoding } => {
-                        let encoding = encoding.unwrap_or(options.encoding);
-                        let path = dir.join(format!("{name}.{}", encoding.extension()));
-                        recorder.start(name, path, encoding).map(|()| Vec::new())
-                    }
-                    Item::StopRecord(name) => {
-                        recorder.stop(name);
-                        Ok(Vec::new())
-                    }
-                    Item::Value(eval) => {
-                        let mut tree = || Ok(client.tree()?.tree());
-                        match scope.run(&eval.statement, &eval.code, &mut tree) {
-                            Ok(Done::Shown(shown)) => {
-                                if let Some(shown) = shown {
-                                    report.steps[index].step = format!("{} → {shown}", eval.code);
-                                }
-                                Ok(Vec::new())
-                            }
-                            Ok(Done::Play(step, shown)) => {
-                                report.steps[index].step = format!("{} → {shown}", eval.code);
-                                remote::play_step(client, &step, dir)
-                            }
-                            Err(problem) => Err(problem),
-                        }
-                    }
-                };
-                let step = &mut report.steps[index];
-                step.duration_ms = Some(millis(step_started.elapsed()));
-                let failed = match result {
-                    Ok(saved) => {
-                        step.status = Status::Passed;
-                        step.saved = saved.iter().map(|(kind, path)| Saved::new(*kind, out, path)).collect();
-                        None
-                    }
-                    Err(problem) => {
-                        step.saved = kept.iter().map(|(kind, path)| Saved::new(*kind, out, path)).collect();
-                        step.status = problem.status();
-                        step.problem = Some(problem.clone());
-                        Some(problem)
-                    }
-                };
-                reporter.step(&test.name, step);
-                if let Some(problem) = failed {
-                    report.fail(problem, Some(index + 1));
-                    break;
+            // Steps go in the report as they play: a block's or a function's
+            // lines as many times as they do.
+            report.steps.clear();
+            let mut player = Player {
+                client,
+                test,
+                dir,
+                out,
+                options,
+                baselines: &baselines,
+                recorder: &mut recorder,
+                scope: Scope::new(options.seed, &test.name, &test.path),
+                report: &mut report,
+                reporter,
+                context: Vec::new(),
+                deadlines: Vec::new(),
+            };
+            if let Err((index, fail)) = player.lines(&test.lines) {
+                report.fail(fail.problem, fail.step);
+                for line in test.lines[index + 1..].iter().filter(|line| !is_handler(line)) {
+                    let index = report.steps.len() + 1;
+                    report.steps.push(StepReport::new(index, line.item.describe(), Some(line.line), Status::Skipped));
                 }
             }
         }
@@ -457,6 +477,345 @@ pub fn play<W: Write>(
     }
     reporter.test_end(&report);
     report
+}
+
+/// A line that failed, and the step of the report it failed on.
+struct Fail {
+    problem: Problem,
+    step: Option<usize>,
+}
+
+/// Whether a line is an `on error` block, which plays only on a failure.
+fn is_handler(line: &Line) -> bool {
+    matches!(line.item, Item::Block { flow: Flow::OnError, .. })
+}
+
+/// How long `ms` milliseconds read: `5s`, `1.5s`.
+fn seconds(ms: u64) -> String {
+    format!("{}s", Duration::from_millis(ms).as_secs_f64())
+}
+
+/// A test as it plays: its lines, blocks and calls, each step told as it
+/// ends.
+struct Player<'p, 'r, W: Write> {
+    client: &'p Client,
+    test: &'p Test,
+    dir: &'p Path,
+    out: &'p Path,
+    options: &'p Options,
+    baselines: &'p Baselines,
+    recorder: &'p mut Recorder,
+    scope: Scope,
+    report: &'p mut TestReport,
+    reporter: &'p mut Reporter<'r, W>,
+    /// Where the lines playing are, put before each step: `try 2/3 › `.
+    context: Vec<String>,
+    /// The timeouts the lines playing are in: when each runs out, its line
+    /// and its milliseconds.
+    deadlines: Vec<(Instant, usize, u64)>,
+}
+
+impl<W: Write> Player<'_, '_, W> {
+    /// Plays `lines`, and the `on error` block among them when one fails.
+    /// A failure says which of `lines` failed.
+    fn lines(&mut self, lines: &[Line]) -> Result<(), (usize, Fail)> {
+        let handler = lines.iter().find(|line| is_handler(line));
+        for (index, line) in lines.iter().enumerate() {
+            if is_handler(line) {
+                continue;
+            }
+            if let Err(fail) = self.line(line) {
+                if let Some(Line { item: Item::Block { lines: handled, .. }, line: at }) = handler {
+                    // The handler runs whatever time is left.
+                    let deadlines = std::mem::take(&mut self.deadlines);
+                    let handled = self.within("on error › ".into(), handled);
+                    self.deadlines = deadlines;
+                    if let Err(also) = handled {
+                        self.report
+                            .warnings
+                            .push(format!("the on error block on line {at} failed too: {}", also.problem.message));
+                    }
+                }
+                return Err((index, fail));
+            }
+        }
+        Ok(())
+    }
+
+    /// Plays `lines` with `context` before each of their steps.
+    fn within(&mut self, context: String, lines: &[Line]) -> Result<(), Fail> {
+        self.context.push(context);
+        let result = self.lines(lines);
+        self.context.pop();
+        result.map_err(|(_, fail)| fail)
+    }
+
+    fn line(&mut self, line: &Line) -> Result<(), Fail> {
+        match &line.item {
+            Item::Call { name, args, code } => self.call(line, name, args, code),
+            Item::Block { flow, lines, .. } => self.block(line, flow, lines),
+            _ => self.leaf(line),
+        }
+    }
+
+    /// A step for `line` that failed before anything played: a call's
+    /// arguments or a for's list that didn't work out.
+    fn failed(&mut self, line: &Line, problem: Problem) -> Fail {
+        let index = self.report.steps.len() + 1;
+        let mut step = StepReport::new(index, self.described(&line.item), Some(line.line), problem.status());
+        step.problem = Some(problem.clone());
+        self.reporter.step(&self.test.name, &step);
+        self.report.steps.push(step);
+        Fail { problem, step: Some(index) }
+    }
+
+    fn described(&self, item: &Item) -> String {
+        format!("{}{}", self.context.concat(), item.describe())
+    }
+
+    /// Works out a value in the test's scope.
+    fn eval(&mut self, expr: &Expr) -> Result<Held, Problem> {
+        let client = self.client;
+        let mut tree = || Ok(client.tree()?.tree());
+        self.scope.eval(expr, &mut tree)
+    }
+
+    fn call(&mut self, line: &Line, name: &str, args: &[Expr], code: &str) -> Result<(), Fail> {
+        let test = self.test;
+        let Some(function) = test.functions.get(name) else {
+            return Err(self.failed(line, Problem::error(format!("{name} isn't a function of {}", test.file))));
+        };
+        // The arguments are the caller's values; the defaults the function's.
+        let mut values = Vec::new();
+        for arg in args {
+            match self.eval(arg) {
+                Ok(value) => values.push(value),
+                Err(problem) => return Err(self.failed(line, problem)),
+            }
+        }
+        let caller = self.scope.swap_vars(Default::default());
+        let mut values = values.into_iter();
+        let mut bound = Ok(());
+        for param in &function.params {
+            let value = match (values.next(), &param.default) {
+                (Some(value), _) => Ok(value),
+                (None, Some(default)) => self.eval(default),
+                (None, None) => Err(Problem::error(format!("{name} has no value for {}", param.name))),
+            };
+            match value {
+                Ok(value) => self.scope.set(&param.name, value),
+                Err(problem) => {
+                    bound = Err(problem);
+                    break;
+                }
+            }
+        }
+        let result = match bound {
+            Ok(()) => self.within(format!("{code} › "), &function.lines),
+            Err(problem) => {
+                self.scope.swap_vars(caller);
+                return Err(self.failed(line, problem));
+            }
+        };
+        self.scope.swap_vars(caller);
+        result
+    }
+
+    fn block(&mut self, line: &Line, flow: &Flow, lines: &[Line]) -> Result<(), Fail> {
+        match flow {
+            Flow::For { var, over } => {
+                let items = match self.items(over) {
+                    Ok(items) => items,
+                    Err(problem) => return Err(self.failed(line, problem)),
+                };
+                for item in items {
+                    let context = format!("for {var} = {} › ", item.show());
+                    self.scope.set(var, item);
+                    self.within(context, lines)?;
+                }
+                Ok(())
+            }
+            Flow::Retry(times) => {
+                let tries = times + 1;
+                for attempt in 1..=tries {
+                    match self.within(format!("try {attempt}/{tries} › "), lines) {
+                        Ok(()) => return Ok(()),
+                        Err(fail) if fail.problem.status() == Status::Error || attempt == tries => return Err(fail),
+                        Err(fail) => self.report.warnings.push(format!(
+                            "line {}: try {attempt} of {tries} failed, so it tried again: {}",
+                            line.line, fail.problem.message
+                        )),
+                    }
+                }
+                Ok(())
+            }
+            Flow::Timeout(ms) => {
+                self.deadlines.push((Instant::now() + Duration::from_millis(*ms), line.line, *ms));
+                let result = self.lines(lines).map_err(|(_, fail)| fail);
+                self.deadlines.pop();
+                result
+            }
+            Flow::Precondition => {
+                let part = |flow: Flow| {
+                    lines.iter().find_map(|line| match &line.item {
+                        Item::Block { flow: found, lines, .. } if *found == flow => Some(lines.as_slice()),
+                        _ => None,
+                    })
+                };
+                let (check, setup) = (part(Flow::Check).unwrap_or_default(), part(Flow::Setup).unwrap_or_default());
+                match self.within("precondition check › ".into(), check) {
+                    Ok(()) => Ok(()),
+                    Err(fail) if fail.problem.status() == Status::Error => Err(fail),
+                    Err(fail) => {
+                        self.report.warnings.push(format!(
+                            "line {}: the precondition's check failed, so its setup ran: {}",
+                            line.line, fail.problem.message
+                        ));
+                        self.within("precondition setup › ".into(), setup)?;
+                        self.within("precondition check again › ".into(), check)
+                    }
+                }
+            }
+            // Played by the lines they're in.
+            Flow::OnError => Ok(()),
+            Flow::Check | Flow::Setup => self.lines(lines).map_err(|(_, fail)| fail),
+        }
+    }
+
+    /// What a `for` goes over.
+    fn items(&mut self, over: &Over) -> Result<Vec<Held>, Problem> {
+        match over {
+            Over::Value(expr) => match self.eval(expr)? {
+                Held::List(items) => Ok(items),
+                other => Err(Problem::error(format!("a for goes over a list, not {}", other.show()))),
+            },
+            Over::Range(low, high) => {
+                let whole = |value: Held| match value {
+                    Held::Number(number) if number.fract() == 0. && number.abs() < 1e15 => Ok(number as i64),
+                    other => Err(Problem::error(format!("a range goes between whole numbers, not {}", other.show()))),
+                };
+                let (low, high) = (whole(self.eval(low)?)?, whole(self.eval(high)?)?);
+                let numbers: Vec<i64> = if low <= high { (low..=high).collect() } else { (high..=low).rev().collect() };
+                Ok(numbers.into_iter().map(|number| Held::Number(number as f64)).collect())
+            }
+        }
+    }
+
+    /// The timeout that ran out, of the blocks the lines playing are in.
+    fn overdue(&self) -> Option<Problem> {
+        let now = Instant::now();
+        self.deadlines.iter().find(|(at, ..)| now >= *at).map(|(_, line, ms)| {
+            Problem::failure(format!("took longer than the {} timeout on line {line}", seconds(*ms)))
+        })
+    }
+
+    /// The milliseconds left of the timeouts the lines playing are in.
+    fn left(&self) -> Option<u64> {
+        let now = Instant::now();
+        self.deadlines.iter().map(|(at, ..)| millis(at.saturating_duration_since(now))).min()
+    }
+
+    /// A step, or a recording's or value line: played and told.
+    fn leaf(&mut self, line: &Line) -> Result<(), Fail> {
+        let index = self.report.steps.len() + 1;
+        let mut described = self.described(&line.item);
+        let started = Instant::now();
+        // What a step that failed saved, for the report to show.
+        let mut kept = Vec::new();
+        let (client, dir, options) = (self.client, self.dir, self.options);
+        let left = self.left();
+        let result = match (self.overdue(), &line.item) {
+            (Some(problem), _) => Err(problem),
+            (None, Item::Step(Step::Compare(compare))) => {
+                let done = visual::compare(client, compare, self.baselines, dir);
+                self.report.warnings.extend(done.note);
+                match done.problem {
+                    None => Ok(done.saved),
+                    Some(problem) => {
+                        kept = done.saved;
+                        Err(problem)
+                    }
+                }
+            }
+            (None, Item::Step(step)) => {
+                let step = capped(&sent(step, &self.test.path), left);
+                remote::play_step(client, &step, dir).map_err(|problem| problem.of_step(&step))
+            }
+            (None, Item::Record { name, encoding }) => {
+                let encoding = encoding.unwrap_or(options.encoding);
+                let path = dir.join(format!("{name}.{}", encoding.extension()));
+                self.recorder.start(name, path, encoding).map(|()| Vec::new())
+            }
+            (None, Item::StopRecord(name)) => {
+                self.recorder.stop(name);
+                Ok(Vec::new())
+            }
+            (None, Item::Value(eval)) => {
+                let mut tree = || Ok(client.tree()?.tree());
+                let statement = match (&eval.statement, left) {
+                    (Statement::Expect { cond, within: Some(within) }, Some(left)) => {
+                        Statement::Expect { cond: cond.clone(), within: Some((*within).min(left)) }
+                    }
+                    (statement, _) => statement.clone(),
+                };
+                match self.scope.run(&statement, &eval.code, &mut tree) {
+                    Ok(Done::Shown(shown)) => {
+                        if let Some(shown) = shown {
+                            described = format!("{described} → {shown}");
+                        }
+                        Ok(Vec::new())
+                    }
+                    Ok(Done::Play(step, shown)) => {
+                        described = format!("{described} → {shown}");
+                        remote::play_step(client, &step, dir)
+                    }
+                    Err(problem) => Err(problem),
+                }
+            }
+            (None, Item::Call { .. } | Item::Block { .. }) => unreachable!("played by line()"),
+        };
+        // A step that ends past a timeout fails it.
+        let result = match (result, self.overdue()) {
+            (Ok(_), Some(problem)) => Err(problem),
+            (result, _) => result,
+        };
+        let out = self.out;
+        let mut step = StepReport::new(index, described, Some(line.line), Status::Passed);
+        step.duration_ms = Some(millis(started.elapsed()));
+        let failed = match result {
+            Ok(saved) => {
+                step.saved = saved.iter().map(|(kind, path)| Saved::new(*kind, out, path)).collect();
+                None
+            }
+            Err(problem) => {
+                step.saved = kept.iter().map(|(kind, path)| Saved::new(*kind, out, path)).collect();
+                step.status = problem.status();
+                step.problem = Some(problem.clone());
+                Some(problem)
+            }
+        };
+        self.reporter.step(&self.test.name, &step);
+        self.report.steps.push(step);
+        match failed {
+            None => Ok(()),
+            Some(problem) => Err(Fail { problem, step: Some(index) }),
+        }
+    }
+}
+
+/// A step that waits, waiting no longer than the `left` milliseconds of the
+/// timeouts it's in.
+fn capped(step: &Step, left: Option<u64>) -> Step {
+    let Some(left) = left else {
+        return step.clone();
+    };
+    let mut step = step.clone();
+    match &mut step {
+        Step::Until(until) => until.timeout = until.timeout.min(left),
+        Step::Scroll(scroll) if scroll.until.is_some() => scroll.timeout = scroll.timeout.min(left),
+        _ => {}
+    }
+    step
 }
 
 /// A step as it goes to the server: the files a `drop` names are named from
@@ -479,19 +838,22 @@ fn sent(step: &Step, test_file: &Path) -> Step {
 fn prepare(client: &Client, test: &Test, dir: &Path) -> Result<Info, (Option<usize>, Problem)> {
     let info = client.info().map_err(|failure| (None, Problem::from(failure)))?;
     for (index, line) in test.lines.iter().enumerate() {
-        // A value line plays as the step it says, with a value made up here.
-        let placeholder = match &line.item {
-            Item::Value(Eval { statement: Statement::Type(_), .. }) => Some(Step::Type(String::new())),
-            Item::Value(Eval { statement: Statement::Set { node, .. }, .. }) => {
-                Some(Step::SetValue(SetValue { node: node.clone(), value: NodeValue::Number(0.) }))
+        // A block's or a called function's steps are its line's.
+        for item in test.leaves(std::slice::from_ref(line)) {
+            // A value line plays as the step it says, with a value made up here.
+            let placeholder = match item {
+                Item::Value(Eval { statement: Statement::Type(_), .. }) => Some(Step::Type(String::new())),
+                Item::Value(Eval { statement: Statement::Set { node, .. }, .. }) => {
+                    Some(Step::SetValue(SetValue { node: node.clone(), value: NodeValue::Number(0.) }))
+                }
+                _ => None,
+            };
+            if let Some(step) = placeholder.as_ref().or(match item {
+                Item::Step(step) => Some(step),
+                _ => None,
+            }) {
+                remote::check_form(&info, step).map_err(|problem| (Some(index + 1), problem))?;
             }
-            _ => None,
-        };
-        if let Some(step) = placeholder.as_ref().or(match &line.item {
-            Item::Step(step) => Some(step),
-            _ => None,
-        }) {
-            remote::check_form(&info, step).map_err(|problem| (Some(index + 1), problem))?;
         }
     }
     std::fs::create_dir_all(dir)
@@ -558,13 +920,20 @@ fn choice<T: clap::ValueEnum>(set: &Set<String>, key: &str) -> Result<T, Exit> {
         .map_err(|_| Exit::config(format!("{key} = {:?} ({}) isn't one of its choices", set.value, set.from)))
 }
 
-/// The tests `--tag` and `--skip-tag` leave: with tags, those with any of
-/// them; never those with a skipped tag.
-fn tagged(tests: Vec<Test>, tags: &[String], skip: &[String]) -> Result<Vec<Test>, Exit> {
+/// The tests `--tags`, `--exclude-tags` and `-t` leave: with tags, those
+/// with any of them; never those with an excluded tag; with names, those
+/// whose name has any of them in it, any case.
+fn picked(tests: Vec<Test>, tags: &[String], skip: &[String], names: &[String]) -> Result<Vec<Test>, Exit> {
     let all = tests.len();
     let has = |test: &Test, tags: &[String]| test.tags.iter().any(|tag| tags.contains(tag));
-    let left: Vec<Test> =
-        tests.into_iter().filter(|test| (tags.is_empty() || has(test, tags)) && !has(test, skip)).collect();
+    let named = |test: &Test| {
+        let name = test.name.to_lowercase();
+        names.is_empty() || names.iter().any(|part| name.contains(&part.to_lowercase()))
+    };
+    let left: Vec<Test> = tests
+        .into_iter()
+        .filter(|test| (tags.is_empty() || has(test, tags)) && !has(test, skip) && named(test))
+        .collect();
     if left.is_empty() && all > 0 {
         let mut said = Vec::new();
         if !tags.is_empty() {
@@ -572,6 +941,12 @@ fn tagged(tests: Vec<Test>, tags: &[String], skip: &[String]) -> Result<Vec<Test
         }
         if !skip.is_empty() {
             said.push(format!("without {}", skip.iter().map(|tag| format!("@{tag}")).collect::<Vec<_>>().join(" or ")));
+        }
+        if !names.is_empty() {
+            said.push(format!(
+                "named with {}",
+                names.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join(" or ")
+            ));
         }
         return Err(Exit::config(format!("none of the {all} tests is {}", said.join(" and "))));
     }
@@ -599,7 +974,7 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
         }
         Ok(expanded)
     })?;
-    let tests = tagged(tests, &args.tag, &args.skip_tag)?;
+    let tests = picked(tests, &args.tag, &args.skip_tag, &args.test)?;
     let settings = config::settings(explicit, folders, &flags).map_err(Exit::config)?;
     let shots: Shots = choice(&settings.shots, "shots")?;
     let video: Video = choice(&settings.video, "video")?;
@@ -804,11 +1179,13 @@ pub fn check(paths: &[PathBuf]) -> Result<Code, Exit> {
 /// Whether each step's selectors can go to an app's server as refs (`remote::selectors`).
 pub(crate) fn server_ready(test: &Test) -> Result<(), String> {
     for (index, line) in test.lines.iter().enumerate() {
-        if let Item::Step(step) = &line.item {
-            let body = serde_json::to_value(step).map_err(|error| error.to_string())?;
-            if step.act_form().is_some() {
-                remote::selectors(&body)
-                    .map_err(|problem| format!("{}:{}: step {}: {problem}", test.file, line.line, index + 1))?;
+        for item in test.leaves(std::slice::from_ref(line)) {
+            if let Item::Step(step) = item {
+                let body = serde_json::to_value(step).map_err(|error| error.to_string())?;
+                if step.act_form().is_some() {
+                    remote::selectors(&body)
+                        .map_err(|problem| format!("{}:{}: step {}: {problem}", test.file, line.line, index + 1))?;
+                }
             }
         }
     }
@@ -839,6 +1216,7 @@ mod tests {
             path: "t.json".into(),
             lines: parse(text).unwrap(),
             expanded: None,
+            functions: Default::default(),
         }
     }
 
@@ -1225,7 +1603,7 @@ mod tests {
         let tests = vec![test("a", &["smoke"]), test("b", &["slow", "smoke"]), test("c", &[])];
         let names = |tags: &[&str], skip: &[&str]| {
             let owned = |tags: &[&str]| tags.iter().map(|tag| (*tag).to_owned()).collect::<Vec<_>>();
-            tagged(tests.clone(), &owned(tags), &owned(skip))
+            picked(tests.clone(), &owned(tags), &owned(skip), &[])
                 .map(|tests| tests.into_iter().map(|test| test.name).collect::<Vec<_>>())
         };
         assert_eq!(names(&[], &[]).unwrap(), ["a", "b", "c"]);
@@ -1234,6 +1612,17 @@ mod tests {
         assert_eq!(names(&[], &["smoke"]).unwrap(), ["c"]);
         let none = names(&["nightly"], &[]).unwrap_err();
         assert_eq!((none.code, none.message.as_str()), (Code::Config, "none of the 3 tests is tagged @nightly"));
+        let named = |names: &[&str], tags: &[&str]| {
+            let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+            picked(tests.clone(), &owned(tags), &[], &owned(names))
+                .map(|tests| tests.into_iter().map(|test| test.name).collect::<Vec<_>>())
+        };
+        assert_eq!(named(&["A"], &[]).unwrap(), ["a"]);
+        assert_eq!(named(&["a", "c"], &[]).unwrap(), ["a", "c"]);
+        assert_eq!(
+            named(&["c"], &["smoke"]).unwrap_err().message,
+            "none of the 3 tests is tagged @smoke and named with \"c\""
+        );
     }
 
     #[test]
@@ -1247,7 +1636,11 @@ mod tests {
             path: "s.json".into(),
             lines,
             expanded: None,
+            functions: Default::default(),
         };
         assert!(server_ready(&test).unwrap_err().starts_with("s.json:1: step 1: a selector in until"));
     }
 }
+
+#[cfg(test)]
+mod flow_tests;
