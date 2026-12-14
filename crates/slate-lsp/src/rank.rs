@@ -104,6 +104,8 @@ fn found_count(text: &str, tree: &Tree) -> usize {
 /// A role as a selector writes it: `TextInput` is `textinput`. None for a
 /// role a selector can't name.
 fn role_word(role: &str) -> Option<String> {
+    // Slate sets macOS's `AX` aside when it matches a role.
+    let role = role.strip_prefix("AX").unwrap_or(role);
     let word: String = role.chars().filter(|c| !c.is_whitespace() && *c != '-').flat_map(char::to_lowercase).collect();
     let fits = word.starts_with(|c: char| c.is_alphabetic()) && word.chars().all(|c| c.is_alphanumeric() || c == '_');
     fits.then_some(word)

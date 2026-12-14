@@ -49,6 +49,8 @@ const RANKED: usize = 8;
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
+    /// `slate.path` in VS Code's settings.
+    #[serde(alias = "path")]
     slate_path: Option<String>,
     connection: Option<String>,
 }
