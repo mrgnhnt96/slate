@@ -1,0 +1,302 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io' show Platform, pid;
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
+
+import 'errors.dart';
+import 'messages.g.dart';
+import 'target.dart';
+import 'tree.dart';
+
+/// The protocol version `GET /info` reports.
+const int protocolVersion = 1;
+
+/// This package and its version, for `GET /info`.
+const String serverName = 'slate_flutter 0.1.0';
+
+/// The `POST /act` forms this server does, by their key.
+const List<String> actForms = [
+  'press',
+  'long_press',
+  'focus',
+  'set_text',
+  'scroll_node',
+  'show',
+  'increase',
+  'decrease',
+  'type',
+];
+
+/// Act forms from docs/protocol.md that this server doesn't do yet.
+const Set<String> _unsupported = {'key', 'click', 'move', 'drag', 'menu', 'menus', 'resize'};
+
+/// Steps that have an endpoint of their own.
+const Map<String, String> _ownEndpoint = {
+  'wait': 'slate sleeps for a wait itself',
+  'until': 'send it to POST /wait',
+  'shot': 'use GET /shot',
+  'tree': 'use GET /tree',
+};
+
+const Duration _defaultTimeout = Duration(milliseconds: 5000);
+const Duration _maxTimeout = Duration(milliseconds: 120000);
+
+/// Reads the app's view and acts on it: what each endpoint does, without
+/// the HTTP.
+class SlateDriver {
+  /// [frame] draws one frame and [pause] waits; tests pass the tester's
+  /// pumps, since a widget test draws frames only when asked.
+  SlateDriver({ui.FlutterView? view, Future<void> Function()? frame, Future<void> Function(Duration)? pause})
+    : view = view ?? RendererBinding.instance.platformDispatcher.implicitView!,
+      _frame = frame ?? _drawFrame,
+      _pause = pause ?? Future<void>.delayed;
+
+  /// The view the tree, points and shots belong to.
+  final ui.FlutterView view;
+  final Future<void> Function() _frame;
+  final Future<void> Function(Duration) _pause;
+  SemanticsHandle? _semantics;
+  int _rev = 0;
+  String? _lastTree;
+
+  /// Turns on the semantics tree, which Flutter builds only while someone
+  /// asks for it, as a screen reader does.
+  void start() {
+    _semantics ??= SemanticsBinding.instance.ensureSemantics();
+  }
+
+  void dispose() {
+    _semantics?.dispose();
+    _semantics = null;
+  }
+
+  RenderView get _renderView => RendererBinding.instance.renderViews.firstWhere((v) => v.flutterView == view);
+
+  SemanticsOwner? get _owner => _renderView.owner?.semanticsOwner;
+
+  double get _scale => view.devicePixelRatio;
+
+  Map<String, Object?> get window => {
+    'width': view.physicalSize.width / _scale,
+    'height': view.physicalSize.height / _scale,
+    'scale': _scale,
+  };
+
+  /// The tree as it is now. Until semantics have been built once, which
+  /// takes a frame after [start], it draws one first.
+  Future<SlateTree> read() async {
+    if (_owner?.rootSemanticsNode == null) await _frame();
+    return SlateTree.read(_owner?.rootSemanticsNode, _scale);
+  }
+
+  /// The tree's `rev`, which goes up whenever what the tree says changes.
+  int _revOf(SlateTree tree) {
+    final text = jsonEncode(tree.toJson());
+    if (text != _lastTree) {
+      _lastTree = text;
+      _rev++;
+    }
+    return _rev;
+  }
+
+  Map<String, Object?> info(AppInfo app) => {
+    'protocol': protocolVersion,
+    'server': serverName,
+    'kit': 'flutter',
+    'platform': Platform.operatingSystem,
+    'app': {'id': app.id, 'name': app.name, 'version': app.version, 'build': app.build},
+    'pid': pid,
+    'mode': kReleaseMode ? 'release' : (kProfileMode ? 'profile' : 'debug'),
+    'window': window,
+    'act': actForms,
+  };
+
+  /// `GET /tree`.
+  Future<Map<String, Object?>> tree() async {
+    final tree = await read();
+    return {'rev': _revOf(tree), 'window': window, ...tree.toJson()};
+  }
+
+  /// `POST /act`: one step.
+  Future<Map<String, Object?>> act(Object? body) async {
+    final (form, value) = _single(body);
+    switch (form) {
+      case 'press' || 'long_press' || 'focus' || 'show' || 'increase' || 'decrease':
+        return _nodeAction(form, Target.parse(value, form));
+      case 'set_text':
+        final fields = _fields(value, form, required: const {'node', 'text'});
+        final text = fields['text'];
+        if (text is! String) throw const SlateError.badRequest('set_text.text: should be a string');
+        return _nodeAction('set_text', Target.parse(fields['node'], 'set_text.node'), text);
+      case 'scroll' when value is Map && value.containsKey('node'):
+        final fields = _fields(value, form, required: const {'node', 'direction'});
+        final direction = fields['direction'];
+        if (direction is! String || !const {'up', 'down', 'left', 'right'}.contains(direction)) {
+          throw const SlateError.badRequest('scroll.direction: should be up, down, left or right');
+        }
+        return _nodeAction('scroll_$direction', Target.parse(fields['node'], 'scroll.node'));
+      case 'scroll':
+        throw const SlateError.unsupported('this server doesn\'t scroll at a point yet; scroll a node');
+      case 'type':
+        if (value is! String) throw const SlateError.badRequest('type: should be a string');
+        return _type(value);
+      case final form when _unsupported.contains(form):
+        throw SlateError.unsupported('this server doesn\'t do $form; GET /info lists what it does');
+      case final form when _ownEndpoint.containsKey(form):
+        throw SlateError.badRequest('$form isn\'t an act: ${_ownEndpoint[form]}');
+      default:
+        throw SlateError.badRequest('unknown act "$form"');
+    }
+  }
+
+  Future<Map<String, Object?>> _nodeAction(String name, Target target, [Object? args]) async {
+    final tree = await read();
+    final node = target.find(tree);
+    if (!node.enabled) throw SlateError(422, 'disabled', '${node.describe()} is disabled');
+    if (!node.can(name)) {
+      final can = node.actions.isEmpty ? 'it takes no actions' : 'it can ${node.actions.join(', ')}';
+      throw SlateError(422, 'no_action', '${node.describe()} can\'t $name; $can');
+    }
+    if ((name == 'press' || name == 'long_press') && tree.outOfView(node)) {
+      throw SlateError(422, 'out_of_view', '${node.describe()} is out of the window\'s view; scroll to it first');
+    }
+    _owner!.performAction(node.ref, nodeActions[name]!, args);
+    await _settle();
+    final after = (await read()).byRef(node.ref) ?? node;
+    return {'node': after.toJson(children: false)};
+  }
+
+  /// Adds [text] to the end of the focused text field's text.
+  Future<Map<String, Object?>> _type(String text) async {
+    final tree = await read();
+    final field = tree.focused;
+    if (field == null || !field.textField) {
+      throw const SlateError(422, 'failed', 'no text field has the keyboard focus; focus one first');
+    }
+    if (field.obscured) {
+      throw SlateError(422, 'failed', '${field.describe()} hides its text, so type can\'t add to it; use set_text');
+    }
+    if (!field.can('set_text')) {
+      throw SlateError(422, 'no_action', '${field.describe()} can\'t set_text, which type uses');
+    }
+    _owner!.performAction(field.ref, SemanticsAction.setText, (field.value ?? '') + text);
+    await _settle();
+    return {};
+  }
+
+  /// `POST /wait`.
+  Future<Map<String, Object?>> wait(Object? body) async {
+    final fields = _fields(body, 'wait', optional: const {'node', 'gone', 'changed', 'timeout'});
+    final timeout = _timeout(fields['timeout']);
+    final watch = Stopwatch()..start();
+    bool late() => watch.elapsed >= timeout;
+
+    if (fields.containsKey('changed')) {
+      if (fields.containsKey('node') || fields.containsKey('gone')) {
+        throw const SlateError.badRequest('wait: send either node or changed');
+      }
+      final rev = fields['changed'];
+      if (rev is! int) throw const SlateError.badRequest('changed: should be a tree\'s rev');
+      while (true) {
+        await _frame();
+        final now = _revOf(await read());
+        if (now != rev) return {'rev': now};
+        if (late()) throw SlateError(408, 'timeout', 'the tree is still rev $rev after ${timeout.inMilliseconds} ms');
+        await _pause(_poll);
+      }
+    }
+
+    if (!fields.containsKey('node')) throw const SlateError.badRequest('wait: send node or changed');
+    final target = Target.parse(fields['node'], 'node');
+    final gone = switch (fields['gone']) {
+      null => false,
+      final bool gone => gone,
+      _ => throw const SlateError.badRequest('gone: should be true or false'),
+    };
+    while (true) {
+      await _frame();
+      final found = target.matches(await read());
+      if (gone && found.isEmpty) return {};
+      if (!gone && found.isNotEmpty) return {'node': found.first.toJson(children: false)};
+      if (late()) {
+        final what = gone ? '${found.length} still ${found.length == 1 ? 'is' : 'are'}' : 'no node is';
+        throw SlateError(408, 'timeout', '$what ${target.describe()} after ${timeout.inMilliseconds} ms');
+      }
+      await _pause(_poll);
+    }
+  }
+
+  /// `GET /shot`: the view's root layer as a PNG in device pixels, and the
+  /// pixels per point.
+  Future<(Uint8List, double)> shot() async {
+    // The render view's root layer is everything the app draws; reading it
+    // is the only way to see the whole view without a change to the app.
+    // ignore: invalid_use_of_protected_member
+    final layer = _renderView.layer;
+    if (layer is! OffsetLayer) throw const SlateError(500, 'internal', 'the view hasn\'t drawn yet');
+    final image = await layer.toImage(Offset.zero & view.physicalSize);
+    try {
+      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (bytes == null) throw const SlateError(500, 'internal', 'the view couldn\'t be encoded as a PNG');
+      return (bytes.buffer.asUint8List(), _scale);
+    } finally {
+      image.dispose();
+    }
+  }
+
+  /// After an action: 50 ms, then a frame, so the next request sees what
+  /// it did.
+  Future<void> _settle() async {
+    await _pause(const Duration(milliseconds: 50));
+    await _frame();
+  }
+}
+
+const Duration _poll = Duration(milliseconds: 16);
+
+/// Draws a frame, or gives up after a second, as a paused app draws none.
+Future<void> _drawFrame() async {
+  final scheduler = SchedulerBinding.instance;
+  scheduler.scheduleFrame();
+  await scheduler.endOfFrame.timeout(const Duration(seconds: 1), onTimeout: () {});
+}
+
+/// An act body's one key and its value.
+(String, Object?) _single(Object? body) {
+  if (body is! Map<String, Object?> || body.length != 1) {
+    throw const SlateError.badRequest('an act is an object with one key, like {"press": "send"}');
+  }
+  final entry = body.entries.single;
+  return (entry.key, entry.value);
+}
+
+/// [value] as an object with every field in [required], and no field
+/// outside those and [optional].
+Map<String, Object?> _fields(
+  Object? value,
+  String field, {
+  Set<String> required = const {},
+  Set<String> optional = const {},
+}) {
+  if (value is! Map<String, Object?>) throw SlateError.badRequest('$field: should be an object');
+  for (final key in value.keys) {
+    if (!required.contains(key) && !optional.contains(key)) {
+      throw SlateError.badRequest('$field: unknown field "$key"');
+    }
+  }
+  for (final key in required) {
+    if (!value.containsKey(key)) throw SlateError.badRequest('$field: missing "$key"');
+  }
+  return value;
+}
+
+Duration _timeout(Object? value) {
+  if (value == null) return _defaultTimeout;
+  if (value is! int || value < 0) throw const SlateError.badRequest('timeout: should be milliseconds, 0 or more');
+  final timeout = Duration(milliseconds: value);
+  return timeout > _maxTimeout ? _maxTimeout : timeout;
+}
