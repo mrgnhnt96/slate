@@ -97,9 +97,8 @@ refused() {
 # The steps file, then single acts by node on a fresh launch (`connect`
 # again): the steps leave the name field focused, and on a phone the
 # keyboard then leaves the list too short to scroll a row out of view.
-# Long press and scroll are acts here, not steps in example.slate: a
-# steps file's long press sends a duration and its scroll isn't the node
-# form, and the Flutter server takes neither yet.
+# Long press is an act here, not a step in example.slate: a steps file's
+# long press sends a duration, which the Flutter server doesn't take yet.
 drive_flutter() {
   local name="$1" dir="$2"
   shift 2

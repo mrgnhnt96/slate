@@ -24,6 +24,11 @@ test "tap, type and switch by node" @phone {
   expect count(#row-40) == 0
   expect #row-0 is visible
 
+  scroll #list until #row-40
+  expect #row-40 is visible
+  scroll #list to top
+  expect #row-0 is visible
+
   tree "after"
   shot "end"
 }

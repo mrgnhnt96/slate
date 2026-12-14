@@ -458,6 +458,7 @@ Steps files stay as they are. `slate drive` launches the app with a token, a por
 | Step | Goes to |
 | --- | --- |
 | `key`, `type`, `click`, `move`, `scroll`, `drag`, `menu`, `resize`, `press`, `focus` | `POST /act`, with the step as the body |
+| `scroll`, over a node or `until` one shows, to a server that lists `scroll_node` but not `scroll` | `POST /act` with `{"scroll": {"node": {"ref": …}, "direction": …}}` a page at a time, reading `GET /tree` before each page and waiting on `{"changed": <rev>}` until the page stops moving. `ticks` are that many pages, `dx` and `dy` the nearest whole number of the node's pages (at least one), and `to` an edge pages until the node loses that scroll action. An `until` pages toward its node, back the other way once it can't go further, and sends `{"show": {"ref": …}}` once the node is in the tree but out of view. A scroll at a point is an error before anything plays |
 | `menus` | `POST /act`; `slate` saves the answer's `menus` as `<out>/<name>.json` |
 | `until` | `POST /wait` with its `node` and `timeout`. One with a selector or a [condition](../README.md#checks) reads `GET /tree` and checks it on the computer, then sends `{"changed": <rev>}` (at most 250 ms) and reads again, until it holds or the step's `timeout` runs out |
 | `expect` | `GET /tree`, checked on the computer |
