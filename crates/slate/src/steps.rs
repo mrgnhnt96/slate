@@ -920,7 +920,7 @@ impl Step {
 
     /// The `POST /act` form an in-app server plays the step as, by its key
     /// in `GET /info`'s `act` list (`docs/protocol.md`). None for `wait`,
-    /// `until`, `shot` and `tree`, which have their own endpoints.
+    /// `until`, `expect`, `shot` and `tree`, which have their own endpoints.
     pub fn act_form(&self) -> Option<&'static str> {
         Some(match self {
             Step::Key(_) => "key",
@@ -941,7 +941,7 @@ impl Step {
             Step::Resize(_) => "resize",
             Step::Press(_) => "press",
             Step::Focus(_) => "focus",
-            Step::Wait(_) | Step::Shot(_) | Step::Tree(_) | Step::Until(_) => return None,
+            Step::Wait(_) | Step::Shot(_) | Step::Tree(_) | Step::Until(_) | Step::Expect(_) => return None,
         })
     }
 
@@ -1391,8 +1391,9 @@ mod tests {
         for step in [Step::Wait(1), Step::Shot("a".into()), Step::Tree("a".into())] {
             assert_eq!(step.act_form(), None, "{step:?}");
         }
-        let until = Step::Until(Until { node: Target::Id("sent".into()), timeout: 1 });
+        let until = Step::Until(Until::exists(Target::Id("sent".into()), 1));
         assert_eq!(until.act_form(), None);
+        assert_eq!(Step::Expect(Check::exists(Target::Id("sent".into()))).act_form(), None);
     }
 
     #[test]
