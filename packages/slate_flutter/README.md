@@ -82,7 +82,7 @@ Other things the tree does that are worth knowing:
 
 `GET /info`, `GET /tree`, `POST /act`, `POST /wait` and `GET /shot`, with the checks the protocol asks for: a loopback `Host`, no `Origin`, the token, and a body of 1 MiB at most. Requests are answered one at a time.
 
-`POST /act` does `press`, `long_press`, `focus`, `set_text`, `scroll` with a node, `show`, `increase`, `decrease` and `type` (which adds to the focused text field's text). Pointer steps (`click`, `move`, `drag`, `scroll` at a point), `key`, `menu`, `menus` and `resize` answer `501 unsupported`. `GET /info` lists what this server does.
+`POST /act` does `press`, `long_press`, `focus`, `set_text`, `scroll` with a node, `show`, `increase`, `decrease` and `type` (which adds to the focused text field's text). A `long_press` from a steps file comes with its `duration`, which this server takes but can't hold for: a semantics long press has no hold time. Pointer steps (`click`, `move`, `drag`, `scroll` at a point), `key`, `menu`, `menus` and `resize` answer `501 unsupported`. `GET /info` lists what this server does.
 
 `GET /shot` is a PNG of the root layer in device pixels, with the pixels per point in its `Slate-Scale` header.
 

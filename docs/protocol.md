@@ -357,7 +357,7 @@ Each one needs its action in the node's `actions`, or it gets `422 no_action`. A
 | Body | What it does | GPUI | Flutter |
 | --- | --- | --- | --- |
 | `{"press": <target>}` | Presses it, so its tap or click handler runs. | Yes | Yes |
-| `{"long_press": <target>}` | Long-presses it. | No | Yes |
+| `{"long_press": <target>}`, `{"long_press": {"node": <target>, "duration": 800}}` | Long-presses it. The second form is a steps file's `long_press`, which `slate drive` sends with its hold time in milliseconds; Flutter's semantics long press has no hold, so it checks `duration` and leaves it unused. | No | Yes |
 | `{"focus": <target>}` | Moves the keyboard focus to it. | Yes | Yes |
 | `{"set_text": {"node": <target>, "text": "Hello"}}` | Replaces a text field's text. | No | Yes |
 | `{"scroll": {"node": <target>, "direction": "down"}}` | Scrolls it one page: `up`, `down`, `left` or `right`, the content that comes into view. | No | Yes |
