@@ -1,0 +1,215 @@
+{
+  "name": "slate",
+  "displayName": "Slate",
+  "description": "Write and run Slate's .slate tests: highlighting, a language server, the Test Explorer, a live app tree with an inspector, and breakpoints.",
+  "version": "0.1.0",
+  "publisher": "slate",
+  "private": true,
+  "license": "SEE LICENSE IN ../../LICENSE",
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Testing",
+    "Debuggers"
+  ],
+  "main": "./out/src/extension.js",
+  "activationEvents": [
+    "workspaceContains:**/*.slate",
+    "onView:slate.tree"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "slate",
+        "aliases": [
+          "Slate"
+        ],
+        "extensions": [
+          ".slate"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "slate",
+        "scopeName": "source.slate",
+        "path": "./syntaxes/slate.tmLanguage.json"
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "slate"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "slate",
+        "label": "Slate",
+        "languages": [
+          "slate"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The .slate file to run.",
+                "default": "${file}"
+              },
+              "test": {
+                "type": "string",
+                "description": "Run only the tests whose name has this in it (slate drive -t)."
+              },
+              "to": {
+                "type": "string",
+                "description": "Drive the app behind this connection (slate drive --to). Left out, slate.drive.to, then the file's app block or slate.toml."
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "More arguments for slate drive.",
+                "default": []
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "slate",
+            "request": "launch",
+            "name": "Debug Slate tests",
+            "program": "${file}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Slate: debug a .slate file",
+            "body": {
+              "type": "slate",
+              "request": "launch",
+              "name": "Debug Slate tests",
+              "program": "^\"\\${file}\""
+            }
+          }
+        ]
+      }
+    ],
+    "configuration": {
+      "title": "Slate",
+      "properties": {
+        "slate.path": {
+          "type": "string",
+          "default": "slate",
+          "description": "The slate command: a name on the PATH or a path."
+        },
+        "slate.server.path": {
+          "type": "string",
+          "default": "slate-lsp",
+          "description": "The slate-lsp language server: a name on the PATH or a path. Install it with `cargo install --path crates/slate-lsp`."
+        },
+        "slate.connection": {
+          "type": "string",
+          "default": "app",
+          "description": "The connection (from `slate connect --as`) whose app hover counts and the App tree show."
+        },
+        "slate.drive.to": {
+          "type": "string",
+          "default": "",
+          "description": "The connection tests run and debug against (`slate drive --to`). Empty: the file's app block or slate.toml decides."
+        },
+        "slate.tree.refreshMs": {
+          "type": "number",
+          "default": 2000,
+          "minimum": 0,
+          "description": "How often the App tree reads the app while it's showing, in milliseconds; 0 reads it only on Refresh."
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "slate",
+          "title": "Slate",
+          "icon": "media/slate.svg"
+        }
+      ]
+    },
+    "views": {
+      "slate": [
+        {
+          "id": "slate.tree",
+          "name": "App tree"
+        },
+        {
+          "id": "slate.inspector",
+          "name": "Inspector",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "slate.tree.refresh",
+        "title": "Refresh",
+        "category": "Slate",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "slate.tree.copySelector",
+        "title": "Copy Selector",
+        "category": "Slate"
+      },
+      {
+        "command": "slate.server.restart",
+        "title": "Restart Language Server",
+        "category": "Slate"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "slate.tree.refresh",
+          "when": "view == slate.tree",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "slate.tree.copySelector",
+          "when": "view == slate.tree && viewItem == node"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "slate.tree.copySelector",
+          "when": "false"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "tsc -p .",
+    "compile": "tsc -p .",
+    "watch": "tsc -p . --watch",
+    "test": "tsc -p . && node --test \"out/test/**/*.test.js\"",
+    "package": "npx @vscode/vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "@types/vscode": "~1.91.0",
+    "typescript": "~5.9.3",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.4.1"
+  }
+}
