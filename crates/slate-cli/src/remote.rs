@@ -324,10 +324,10 @@ pub fn scroll_pages(client: &Client, info: &Info, scroll: &Scroll) -> Result<(),
                 break;
             }
             if count.is_none() && started.elapsed() >= Duration::from_millis(scroll.timeout) {
+                let edge = format!("{:?}", scroll.to.unwrap_or(Edge::Bottom)).to_lowercase();
                 return Err(Problem::failure(format!(
-                    "{} didn't reach its {} edge in {} ms",
+                    "{} didn't reach its {edge} in {} ms",
                     area.describe(),
-                    way.name(),
                     scroll.timeout
                 )));
             }
