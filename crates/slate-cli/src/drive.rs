@@ -1,66 +1,112 @@
-//! `slate drive`: launch the app hidden with a steps file, wait while it plays
-//! them, then save each shot in points, each menu bar record and each
-//! accessibility tree.
+//! `slate drive` without `--to`: launch the app hidden with a steps file,
+//! wait while it plays them, then save each shot in points, each menu bar
+//! record and each accessibility tree, and tell what it played as a test.
+//!
+//! The app plays the steps itself, so a test here gets no time for each
+//! step, no shot after a failure and no recording: those need an app's
+//! server (`--to`).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use slate::protocol::{ENV_OUT, ENV_STEPS};
-use slate::steps::{self, Drive};
+use slate::steps::{self, Drive, Step};
 
 use crate::DriveArgs;
+use crate::report::{Problem, Saved, SavedKind, Status, TestReport, millis};
+use crate::run::{Item, Test};
 use crate::shoot::{App, launch, to_points};
 
-pub fn run(args: &DriveArgs) -> Result<(), String> {
-    // Read the steps here too, so a bad file is reported before the app starts.
-    let steps = steps::read(&args.steps)?;
-    if let Some(name) = &args.to {
-        return crate::remote::drive_command(&steps, name, &args.out, Duration::from_millis(args.wait));
+/// Plays a test in the app, saving what its steps save in `dir`.
+pub fn play(args: &DriveArgs, test: &Test, dir: &Path, out: &Path) -> TestReport {
+    let started = Instant::now();
+    let mut report = test.report();
+    let result = drive(args, &test.path, &test.steps(), dir);
+    report.duration_ms = millis(started.elapsed());
+    match result {
+        Ok((drive, saved)) => tell(&mut report, test, drive, saved, out),
+        Err(problem) => report.fail(Problem::error(problem), None),
     }
+    report
+}
+
+/// Puts what the app played and saved into the test's report.
+fn tell(report: &mut TestReport, test: &Test, drive: Drive, saved: Vec<AppSaved>, out: &Path) {
+    let steps = test.steps();
+    // Runner steps never reach here (`run::drive` refuses them without --to),
+    // so the app's step numbers are the test's.
+    for step in report.steps.iter_mut().take(drive.played) {
+        step.status = Status::Passed;
+    }
+    for (kind, name, path) in saved {
+        let step = test.lines.iter().position(|line| match &line.item {
+            Item::Step(Step::Shot(named) | Step::Menus(named) | Step::Tree(named)) => *named == name,
+            _ => false,
+        });
+        let saved = Saved::new(kind, out, &path);
+        match step.and_then(|index| report.steps.get_mut(index)) {
+            Some(step) => step.saved.push(saved),
+            None => report.saved.push(saved),
+        }
+    }
+    if let Some(error) = drive.error {
+        let prefix = steps.get(drive.played).map(|step| format!("step {} ({}): ", drive.played + 1, step.describe()));
+        match prefix.as_deref().and_then(|prefix| error.strip_prefix(prefix)) {
+            Some(said) => {
+                let problem = Problem::failure(said).of_step(&steps[drive.played]);
+                let step = &mut report.steps[drive.played];
+                step.status = Status::Failed;
+                step.problem = Some(problem.clone());
+                report.fail(problem, Some(drive.played + 1));
+            }
+            // Not a step's problem: the app couldn't read the steps or save.
+            None => report.fail(Problem::error(error), None),
+        }
+    }
+}
+
+/// What the app saved: its kind, the name from the steps and the file.
+type AppSaved = (SavedKind, String, PathBuf);
+
+fn drive(args: &DriveArgs, steps_file: &Path, steps: &[Step], out: &Path) -> Result<(Drive, Vec<AppSaved>), String> {
     let steps_file =
-        std::fs::canonicalize(&args.steps).map_err(|error| format!("reading {}: {error}", args.steps.display()))?;
+        std::fs::canonicalize(steps_file).map_err(|error| format!("reading {}: {error}", steps_file.display()))?;
     let dir = tempfile::Builder::new()
         .prefix("slate-drive-")
         .tempdir()
         .map_err(|error| format!("making a folder for the shots: {error}"))?;
     let mut app = launch(&args.app, args.size, args.wait, &[(ENV_STEPS, &steps_file), (ENV_OUT, dir.path())])?;
-    let timeout = Duration::from_millis(args.wait + args.timeout) + steps::duration(&steps);
+    let timeout = Duration::from_millis(args.wait + args.timeout) + steps::duration(steps);
     let drive = wait_for_drive(&mut app, dir.path(), timeout)?;
     drop(app);
-    std::fs::create_dir_all(&args.out).map_err(|error| format!("making {}: {error}", args.out.display()))?;
+    std::fs::create_dir_all(out).map_err(|error| format!("making {}: {error}", out.display()))?;
+    let mut saved = Vec::new();
     for shot in &drive.shots {
         let Some(image) = &shot.shot.image else {
             continue;
         };
         let image = image::open(image).map_err(|error| format!("reading {}: {error}", image.display()))?;
         let image = to_points(image.into_rgba8(), shot.shot.points());
-        let path = args.out.join(format!("{}.png", shot.name));
+        let path = out.join(format!("{}.png", shot.name));
         image
             .save_with_format(&path, image::ImageFormat::Png)
             .map_err(|error| format!("writing {}: {error}", path.display()))?;
-        println!("{} ({}x{} points)", path.display(), image.width(), image.height());
+        saved.push((SavedKind::Shot, shot.name.clone(), path));
     }
-    for path in copy_records(&drive, dir.path(), &args.out)? {
-        println!("{}", path.display());
-    }
-    match drive.error {
-        Some(problem) => Err(format!("played {} of {} steps, then {problem}", drive.played, steps.len())),
-        None => {
-            println!("played {} steps", drive.played);
-            Ok(())
-        }
-    }
+    saved.extend(copy_records(&drive, dir.path(), out)?);
+    Ok((drive, saved))
 }
 
 /// Copies each menu bar record and accessibility tree the app saved into
 /// `out`.
-fn copy_records(drive: &Drive, from: &Path, out: &Path) -> Result<Vec<PathBuf>, String> {
+fn copy_records(drive: &Drive, from: &Path, out: &Path) -> Result<Vec<AppSaved>, String> {
     let mut copied = Vec::new();
-    for name in drive.menus.iter().chain(&drive.trees) {
+    let records = drive.menus.iter().map(|name| (SavedKind::Menus, name));
+    for (kind, name) in records.chain(drive.trees.iter().map(|name| (SavedKind::Tree, name))) {
         let file = format!("{name}.json");
         let path = out.join(&file);
         std::fs::copy(from.join(&file), &path).map_err(|error| format!("copying {file}: {error}"))?;
-        copied.push(path);
+        copied.push((kind, name.clone(), path));
     }
     Ok(copied)
 }
@@ -120,28 +166,73 @@ mod tests {
         let drive =
             Drive { played: 2, menus: vec!["menu-bar".into()], trees: vec!["start".into()], ..Default::default() };
         let copied = copy_records(&drive, from.path(), out.path()).unwrap();
-        assert_eq!(copied, vec![out.path().join("menu-bar.json"), out.path().join("start.json")]);
-        assert_eq!(std::fs::read_to_string(&copied[0]).unwrap(), "[]");
-        assert_eq!(std::fs::read_to_string(&copied[1]).unwrap(), r#"{"nodes": []}"#);
+        assert_eq!(
+            copied,
+            vec![
+                (SavedKind::Menus, "menu-bar".into(), out.path().join("menu-bar.json")),
+                (SavedKind::Tree, "start".into(), out.path().join("start.json"))
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(&copied[0].2).unwrap(), "[]");
+        assert_eq!(std::fs::read_to_string(&copied[1].2).unwrap(), r#"{"nodes": []}"#);
         let missing = Drive { trees: vec!["gone".into()], ..drive };
         assert!(copy_records(&missing, from.path(), out.path()).unwrap_err().contains("gone.json"));
     }
 
-    #[test]
-    fn a_bad_steps_file_stops_before_the_app_starts() {
-        let dir = tempfile::tempdir().unwrap();
-        let steps = dir.path().join("steps.json");
-        std::fs::write(&steps, r#"[{"tap": {"x": 1, "y": 2}}]"#).unwrap();
-        let args = DriveArgs {
-            steps,
-            out: dir.path().join("out"),
+    fn args(app: &str) -> DriveArgs {
+        DriveArgs {
+            steps: vec![],
+            out: PathBuf::from("out"),
             size: None,
             wait: 0,
             timeout: 100,
             to: None,
-            app: vec!["/nonexistent/app".into()],
+            format: crate::report::Format::Text,
+            shots: crate::run::Shots::Failure,
+            record: false,
+            video: crate::record::Video::Auto,
+            app: vec![app.into()],
+        }
+    }
+
+    #[test]
+    fn what_the_app_played_is_told_step_by_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        std::fs::write(&path, "[{\"shot\": \"a\"},\n {\"press\": \"gone\"},\n {\"type\": \"b\"}]").unwrap();
+        let test = crate::run::read(&path).unwrap();
+        let mut report = test.report();
+        let drive = Drive {
+            played: 1,
+            error: Some("step 2 (press \"gone\"): expected a node, got none".into()),
+            ..Default::default()
         };
-        let problem = run(&args).unwrap_err();
-        assert!(!problem.contains("launching"), "{problem}");
+        let saved = vec![(SavedKind::Shot, "a".to_owned(), dir.path().join("a.png"))];
+        tell(&mut report, &test, drive, saved, dir.path());
+        let statuses: Vec<Status> = report.steps.iter().map(|step| step.status).collect();
+        assert_eq!(statuses, [Status::Passed, Status::Failed, Status::Skipped]);
+        assert_eq!(report.steps[0].saved, [Saved { kind: SavedKind::Shot, path: "a.png".into() }]);
+        assert_eq!(report.status, Status::Failed);
+        let problem = report.problem.clone().unwrap();
+        assert_eq!(problem.message, "expected a node, got none");
+        assert_eq!((problem.expected.as_deref(), problem.actual.as_deref()), (Some("a node"), Some("none")));
+        assert_eq!(report.place().unwrap(), format!("{}:2, step 2 (press \"gone\")", path.display()));
+
+        let mut report = test.report();
+        let drive = Drive { error: Some("making /x: denied".into()), ..Default::default() };
+        tell(&mut report, &test, drive, vec![], dir.path());
+        assert_eq!((report.status, report.failed_step), (Status::Error, None));
+    }
+
+    #[test]
+    fn an_app_that_does_not_launch_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        std::fs::write(&path, r#"[{"type": "a"}]"#).unwrap();
+        let test = crate::run::read(&path).unwrap();
+        let report = play(&args("/nonexistent/app"), &test, dir.path(), dir.path());
+        assert_eq!(report.status, Status::Error);
+        assert_eq!(report.failed_step, None);
+        assert_eq!(report.steps[0].status, Status::Skipped);
     }
 }
