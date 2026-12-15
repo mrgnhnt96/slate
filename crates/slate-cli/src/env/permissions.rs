@@ -71,7 +71,8 @@ pub enum Target {
         device: String,
         bundle: String,
     },
-    /// A real iPhone: no OS tool, and `tap_os` can't read its screen yet.
+    /// A real iPhone: no OS tool, so only a prompt the app shows moves a
+    /// permission, answered with `tap_os` over the accessibility daemon.
     Iphone,
     Mac {
         bundle: String,
@@ -359,10 +360,7 @@ fn route(target: &Target, permission: Permission, wanted: State, is: &Is, grant:
             if reset {
                 return Route::Reinstall("a real iPhone has no tool to reset it".into());
             }
-            match wanted {
-                State::Provisional => Route::Move { reset: false, then: Then::Ask(Answer::Provisional) },
-                _ => Route::NotApplied("tap_os can't read a real iPhone's screen yet".into()),
-            }
+            Route::Move { reset: false, then: forward(wanted) }
         }
         Target::Mac { .. } => unreachable!("the Mac is routed above"),
     }

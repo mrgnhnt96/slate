@@ -187,13 +187,30 @@ fn the_simulator_resets_what_simctl_privacy_has_and_needs_a_reinstall_for_the_re
 }
 
 #[test]
-fn a_real_iphone_reaches_provisional_and_nothing_that_needs_a_tap_or_a_reset() {
-    let now = read(&[(Camera, "granted"), (Photos, "not-asked"), (Notifications, "not-asked")]);
-    let plan =
-        plan(&Target::Iphone, &wanted(&[(Camera, NotAsked), (Photos, Granted), (Notifications, Provisional)]), &now);
+fn a_real_iphone_answers_the_prompt_from_not_asked_and_reinstalls_for_the_rest() {
+    let now = read(&[
+        (Camera, "granted"),
+        (Photos, "not-asked"),
+        (Notifications, "not-asked"),
+        (Location, "not-asked"),
+        (Contacts, "not-asked"),
+    ]);
+    let plan = plan(
+        &Target::Iphone,
+        &wanted(&[
+            (Camera, NotAsked),
+            (Photos, Limited),
+            (Notifications, Provisional),
+            (Location, Denied),
+            (Contacts, Granted),
+        ]),
+        &now,
+    );
     assert_eq!(plan[&Camera], Route::Reinstall("a real iPhone has no tool to reset it".into()));
-    assert_eq!(plan[&Photos], Route::NotApplied("tap_os can't read a real iPhone's screen yet".into()));
+    assert_eq!(plan[&Photos], moves(false, Then::Ask(Answer::Limit)));
     assert_eq!(plan[&Notifications], moves(false, Then::Ask(Answer::Provisional)));
+    assert_eq!(plan[&Location], moves(false, Then::Ask(Answer::Deny)));
+    assert_eq!(plan[&Contacts], moves(false, Then::Ask(Answer::Allow)));
 }
 
 #[test]
