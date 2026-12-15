@@ -118,11 +118,14 @@ pub fn permissions(
         ..record
     };
     record = setup.up(record)?;
-    for (permission, route) in &routes {
-        if let (Route::Reinstall(_), Some(applied)) = (route, record.permissions.get_mut(permission)) {
-            applied.how =
-                if applied.how == "already" { "reinstall".into() } else { format!("reinstall, {}", applied.how) };
-        }
+    // Every permission went back to not-asked: what setup did after says so.
+    for (permission, applied) in &mut record.permissions {
+        let before = routes.get(permission);
+        applied.how = match applied.how.as_str() {
+            "already" if before == Some(&Route::Already) => continue,
+            "already" => "reinstall".into(),
+            how => format!("reinstall, {how}"),
+        };
     }
     Ok(record)
 }
@@ -136,16 +139,7 @@ fn reinstall(setup: &mut Setup<'_>, link: &Link, keep: &Path) -> Result<(), Exit
     if let Some(cannot) = cannot(env) {
         return Err(Exit::config(format!("env {}: {cannot}", env.name)));
     }
-    let device_port = match link {
-        Link::Ios { device_port: None, .. } => {
-            return Err(Exit::connect(
-                "the connection doesn't say which port the app serves on the phone, so setup can't launch it \
-                 again after a reinstall: slate connect again",
-            ));
-        }
-        Link::Ios { device_port: Some(port), .. } => *port,
-        _ => 0,
-    };
+    let device_port = device_port(link, "a reinstall")?;
     let files = match &env.build {
         Some(build) => vec![build.value.clone()],
         None => copy_out(setup, link, keep).map_err(|why| {
@@ -174,6 +168,20 @@ fn reinstall(setup: &mut Setup<'_>, link: &Link, keep: &Path) -> Result<(), Exit
         let _ = std::fs::remove_dir_all(keep);
     }
     launch(setup, link, device_port)
+}
+
+/// The port the app serves on in the phone, which a launch gives it: 0
+/// on any other device. A connection saved before Slate kept it is refused,
+/// since setup can't launch the app again after `after`.
+pub(super) fn device_port(link: &Link, after: &str) -> Result<u16, Exit> {
+    match link {
+        Link::Ios { device_port: None, .. } => Err(Exit::connect(format!(
+            "the connection doesn't say which port the app serves on the phone, so setup can't launch it \
+             again after {after}: slate connect again"
+        ))),
+        Link::Ios { device_port: Some(port), .. } => Ok(*port),
+        _ => Ok(0),
+    }
 }
 
 /// The commands that delete the app on `link`'s device and install `files`:
@@ -250,9 +258,9 @@ fn copy_out(setup: &mut Setup<'_>, link: &Link, keep: &Path) -> Result<Vec<PathB
     Ok(copies)
 }
 
-/// Launches the app after the reinstall, which stopped it, and waits for
-/// its server.
-fn launch(setup: &mut Setup<'_>, link: &Link, device_port: u16) -> Result<(), Exit> {
+/// Launches the app after a reinstall or an install over it, either of
+/// which stops it, and waits for its server.
+pub(super) fn launch(setup: &mut Setup<'_>, link: &Link, device_port: u16) -> Result<(), Exit> {
     let Link::Ios { udid, bundle, .. } = link else {
         return setup.launch();
     };
@@ -272,7 +280,7 @@ fn launch(setup: &mut Setup<'_>, link: &Link, device_port: u16) -> Result<(), Ex
     setup.tools.run("xcrun", &args, &[]).map_err(|why| Exit::connect(format!("launching {bundle}: {why}")))?;
     crate::connect::wait_for_info(setup.client, LAUNCH_TIMEOUT)
         .map(|_| ())
-        .map_err(|why| Exit::connect(format!("after setup reinstalled the app: {why}")))
+        .map_err(|why| Exit::connect(format!("after setup installed the app: {why}")))
 }
 
 fn adb(serial: &Option<String>, args: &[&str]) -> Vec<String> {

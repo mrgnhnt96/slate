@@ -108,7 +108,7 @@ fn wipe(states: &Arc<Mutex<Value>>) {
 fn the_simulator_copies_the_app_out_reinstalls_it_and_a_matching_second_run_plans_no_uninstall() {
     let env = env(
         "{ simulator = \"iPhone 16\" }",
-        "permissions = { camera = \"not-asked\", notifications = \"not-asked\" }\nreinstall = \"if-needed\"",
+        "permissions = { camera = \"not-asked\", notifications = \"not-asked\", location = \"not-asked\" }\nreinstall = \"if-needed\"",
     );
     let dir = tempfile::tempdir().unwrap();
     let container = dir.path().join("Bundle/Application/A1/Runner.app");
@@ -117,6 +117,7 @@ fn the_simulator_copies_the_app_out_reinstalls_it_and_a_matching_second_run_plan
     let copy = keep.join("Runner.app");
 
     let states = granted();
+    states.lock().unwrap()["location"] = json!({"state": "not-asked"});
     let app = app(&states);
     let client = Client::new(app.port, TOKEN);
     let mut tools = {
@@ -156,14 +157,12 @@ fn the_simulator_copies_the_app_out_reinstalls_it_and_a_matching_second_run_plan
     assert_eq!(record.permissions[&Permission::Camera].state, "not-asked");
     assert_eq!(record.permissions[&Permission::Camera].how, "reinstall");
     assert_eq!(record.permissions[&Permission::Notifications].how, "reinstall");
+    assert_eq!(record.permissions[&Permission::Location].how, "already", "not-asked before the reinstall too");
     assert_eq!(record.not_applied, []);
     let fresh = record.fresh_install.clone().unwrap();
     assert_eq!(
         fresh.reason.as_deref(),
-        Some(
-            "camera wanted not-asked: simctl privacy has no camera service to reset it; notifications wanted \
-             not-asked: simctl privacy has no notifications service to reset it"
-        )
+        Some("notifications wanted not-asked: simctl privacy has no notifications service to reset it")
     );
     assert_eq!(fresh.used_by, None);
     assert_eq!(record.keychain.as_deref(), Some("kept"), "the iOS keychain outlives the uninstall");
@@ -178,7 +177,7 @@ fn the_simulator_copies_the_app_out_reinstalls_it_and_a_matching_second_run_plan
 
 #[test]
 fn never_is_never_reinstalled_and_says_so() {
-    let env = env("{ simulator = \"iPhone 16\" }", "permissions = { camera = \"not-asked\" }");
+    let env = env("{ simulator = \"iPhone 16\" }", "permissions = { notifications = \"not-asked\" }");
     assert_eq!(env.reinstall.value, Reinstall::Never, "the default");
     let states = granted();
     let app = app(&states);
@@ -192,10 +191,10 @@ fn never_is_never_reinstalled_and_says_so() {
     assert_eq!(
         record.not_applied,
         [NotApplied {
-            permission: Permission::Camera,
+            permission: Permission::Notifications,
             wanted: State::NotAsked,
             state: "granted".into(),
-            reason: "simctl privacy has no camera service to reset it, and reinstall is never".into()
+            reason: "simctl privacy has no notifications service to reset it, and reinstall is never".into()
         }]
     );
     assert_eq!(record.fresh_install, None);
@@ -378,8 +377,10 @@ fn android_reinstalls_for_a_fresh_install_from_the_pulled_apks_and_clears_the_re
 
 #[test]
 fn nothing_is_deleted_when_the_app_cant_be_copied_out() {
-    let env =
-        env("{ simulator = \"iPhone 16\" }", "permissions = { camera = \"not-asked\" }\nreinstall = \"if-needed\"");
+    let env = env(
+        "{ simulator = \"iPhone 16\" }",
+        "permissions = { notifications = \"not-asked\" }\nreinstall = \"if-needed\"",
+    );
     let states = granted();
     let app = app(&states);
     let client = Client::new(app.port, TOKEN);
@@ -402,8 +403,10 @@ fn nothing_is_deleted_when_the_app_cant_be_copied_out() {
 
 #[test]
 fn a_failed_install_keeps_the_copy_and_says_where() {
-    let env =
-        env("{ simulator = \"iPhone 16\" }", "permissions = { camera = \"not-asked\" }\nreinstall = \"if-needed\"");
+    let env = env(
+        "{ simulator = \"iPhone 16\" }",
+        "permissions = { notifications = \"not-asked\" }\nreinstall = \"if-needed\"",
+    );
     let states = granted();
     let app = app(&states);
     let client = Client::new(app.port, TOKEN);

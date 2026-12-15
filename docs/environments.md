@@ -150,10 +150,10 @@ For each permission whose state isn't the one the environment wants, setup takes
 | `granted` | From `not-asked`: the app asks, Slate taps allow | From `not-asked`: the app asks, Slate taps allow | From `not-asked`: the app asks, Slate taps allow |
 | `denied` | `pm clear-permission-flags … user-set user-fixed`, `pm revoke`, then `pm set-permission-flags <package> <permission> user-set user-fixed`, with no prompt | From `not-asked`: the app asks, Slate taps deny | From `not-asked`: the app asks, Slate taps deny |
 | `provisional` | Error when the file is read | From `not-asked`: the app asks for notifications with `{"request": "notifications", "provisional": true}`, which shows no prompt | The same as the simulator |
-| `limited` | Error when the file is read | From `not-asked`: the app asks for photos, Slate taps the prompt's limit choice ("Select Photos…" before iOS 17, "Limit Access…" from 17), then closes the picker that opens without picking | The same as the simulator |
+| `limited` | Error when the file is read | From `not-asked`: the app asks for photos, Slate taps the prompt's limit choice ("Select Photos…" before iOS 17, "Limit Access…" from 17), then relaunches the app, which closes the picker that opens with nothing picked: the picker runs in a process of its own whose buttons the screen read can't see | The same as the simulator |
 
 - On Android, setup clears the user flags before every revoke: Android keeps a `USER_FIXED` permission from being granted or asked again, so a revoke alone doesn't reach `not-asked` after the user refused for good. Denying through the prompt once only reaches `denied-once`, which is why `denied` is set with the flags instead.
-- On the iOS simulator, `simctl privacy` has services for `photos`, `location`, `contacts`, `calendar` and `microphone`. It has none for `notifications`, `camera` or `bluetooth`, so returning those to `not-asked` on the simulator needs a reinstall.
+- On the iOS simulator, `simctl privacy` has services for `camera`, `photos`, `location`, `contacts`, `calendar` and `microphone` (its help leaves out `camera`, but it resets it). It has none for `notifications` or `bluetooth`, so returning those to `not-asked` on the simulator needs a reinstall.
 - On a real iPhone, `tap_os` can't read the phone's screen yet, so the states that answer a prompt (`granted`, `denied`, `limited`) aren't reached there until it can, and are [not applied](#the-record) with that reason. `provisional` shows no prompt and is reached. Any permission that has already been answered needs a reinstall to change.
 - A state of `not-asked` is the OS's. An app that keeps its own note that it asked (to skip its own explainer screen, say) still has that note until its data is cleared, which only a reinstall does. Slate doesn't clear the app's data otherwise.
 
@@ -169,7 +169,7 @@ A reinstall deletes the app and installs it again, which takes every permission 
 
 Setup never reinstalls:
 
-- when `reinstall` is `never`, the default. The permission is [not applied](#the-record): `simctl privacy has no camera service to reset it, and reinstall is never`.
+- when `reinstall` is `never`, the default. The permission is [not applied](#the-record): `simctl privacy has no notifications service to reset it, and reinstall is never`.
 - when nothing was installed and the record and the device already match: a second run whose state matches deletes nothing.
 - for a state a reset or the app's own request reaches. Android never needs one for a permission (`pm` reaches every state), only for `fresh-install`.
 - on the Mac, which installs nothing (`the Mac installs nothing to reinstall`), or on a real iPhone with no `build` (below).
@@ -195,7 +195,7 @@ The iOS keychain outlives an uninstall: whatever the app saved there is still th
 Setup says when it reinstalls, and why, before deleting anything:
 
 ```text
-slate: env first-launch: reinstalling com.example.app on { simulator = "iPhone 16" }: camera wanted not-asked: simctl privacy has no camera service to reset it
+slate: env first-launch: reinstalling com.example.app on { simulator = "iPhone 16" }: notifications wanted provisional: simctl privacy has no notifications service to reset it
 ```
 
 The record keeps the reason in `fresh_install.reason`, and each permission the reinstall reached has `how` set to `reinstall`. `slate env up` prints it as `reinstalled: <reason>`.
@@ -237,14 +237,14 @@ The record is what setup did: every permission's wanted state, the state it reac
   "written": "2026-12-15T14:02:11Z",
   "fresh_install": {
     "installed": "2026-12-15T14:01:40Z",
-    "reason": "camera wanted not-asked: simctl privacy has no camera service to reset it",
+    "reason": "notifications wanted provisional: simctl privacy has no notifications service to reset it",
     "used_by": null
   },
   "keychain": "kept",
   "permissions": {
     "camera": { "wanted": "not-asked", "state": "not-asked", "how": "reinstall" },
-    "notifications": { "wanted": "provisional", "state": "provisional", "how": "app request" },
-    "photos": { "wanted": "limited", "state": "limited", "how": "app request, tapped Limit Access…" }
+    "notifications": { "wanted": "provisional", "state": "provisional", "how": "reinstall, app request" },
+    "photos": { "wanted": "limited", "state": "limited", "how": "reinstall, app request, tapped Limit Access…, closed the picker by relaunching the app" }
   },
   "not_applied": []
 }

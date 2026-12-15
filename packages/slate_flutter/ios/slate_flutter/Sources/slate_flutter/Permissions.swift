@@ -190,9 +190,11 @@ enum Permissions {
       guard let asker = AuthorizationWatch(framework: "CoreLocation", className: "CLLocationManager") else {
         return unloaded()
       }
+      // The watch's own manager is the one told of the answer: another
+      // manager's status may not have caught up yet when it is.
       asker.start(
         ask: { unsafeBitCast($0, to: LocationManager.self).requestWhenInUseAuthorization() },
-        answered: { _ in status("location") != 0 },
+        answered: { unsafeBitCast($0, to: LocationManager.self).authorizationStatus != 0 },
         done: answered)
     case "bluetooth":
       // Making a central manager is what asks.
