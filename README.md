@@ -676,7 +676,7 @@ Slate keeps a list of every process it starts for these touches: each `adb` and 
   ```
 
 - A pid is only signalled when the process holding it started when the entry says. A pid the OS has since handed to another program is never killed; its entry is just dropped.
-- A process kept warm between runs isn't stopped when its run ends. It stops once it has gone unused for its idle time (10 minutes by default), once its device is gone, or with `slate procs --clean`. Nothing is kept warm yet.
+- A process kept warm between runs isn't stopped when its run ends. It stops once it has gone unused for its idle time (10 minutes by default), once its device is gone, or with `slate procs --clean`. Today that's the iPhone's HID worker, which `slate procs` lists as kept warm.
 
 `slate procs` prints the list; `--json` prints the entries with `running` and `owner_running` added. `slate procs --clean` stops everything on the list, whoever started it:
 
