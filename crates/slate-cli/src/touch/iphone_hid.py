@@ -31,6 +31,12 @@
 # upright screen: slate turns points into them. A drag that doesn't move is
 # a press held for `ms`. A request that fails answers {"error": "..."}.
 #
+# A tap, drag or key on a locked phone, or one whose screen is off, is
+# refused with {"error": "...", "locked": true}: iOS takes those touches and
+# drops them, or hands them to the lock screen, while the app, suspended,
+# stops answering. Buttons still go, so Home and the side button work.
+# Phones before iOS 27.2 can't say, and are touched as they are.
+#
 # It stops on SIGTERM, after <idle seconds> with no slate connected and no
 # request, and when the phone stops answering (unplugged, restarted): it closes the touch session
 # and the tunnel, so nothing is left on the phone.
@@ -53,6 +59,7 @@ from pymobiledevice3.remote.core_device.hid_service import (
 )
 from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
 from pymobiledevice3.services.mobile_image_mounter import MobileImageMounterService
+from pymobiledevice3.services.notification_proxy import NotificationStateError, RemoteNotificationProxyService
 from pymobiledevice3.services.springboard import SpringBoardServicesService
 
 # A tap holds the finger down this long, as a quick tap does.
@@ -65,6 +72,10 @@ FRAME_SECONDS = 0.025
 HEARTBEAT_SECONDS = 15
 # How long the phone gets to answer that.
 HEARTBEAT_TIMEOUT = 10
+# What SpringBoard says, nonzero, while the phone is locked, and while its
+# screen is off.
+LOCKED = "com.apple.springboard.lockstate"
+BLANKED = "com.apple.springboard.hasBlankedScreen"
 
 
 def log(text):
@@ -120,6 +131,10 @@ class Phone:
         self.springboard = None
         self.buttons = None
         self.keyboard = None
+        self.notify = None
+        self.name = udid
+        # Until the phone shows it can't say whether it's locked.
+        self.tells_lock = True
 
     async def open(self):
         """The answer to hello: the phone ready, or why it isn't."""
@@ -130,6 +145,7 @@ class Phone:
         except Exception as error:
             return {"error": f"opening a tunnel to {self.udid}: {error}"}
         about = {"ios": self.rsd.product_version, "name": await self.rsd.get_value(key="DeviceName")}
+        self.name = about["name"] or self.udid
         try:
             if not await mounted(self.rsd):
                 return {"error": "the developer disk image isn't mounted", "mount": True, **about}
@@ -151,6 +167,29 @@ class Phone:
             self.springboard = None
             raise
 
+    async def unseen(self):
+        """Why a touch now wouldn't reach the app, or None when it would or
+        the phone can't say: it's locked, or its screen is off."""
+        if not self.tells_lock:
+            return None
+        try:
+            if self.notify is None:
+                self.notify = await self.stack.enter_async_context(RemoteNotificationProxyService(self.rsd))
+            locked = await self.notify.notify_get_state(LOCKED)
+            blanked = await self.notify.notify_get_state(BLANKED)
+        except NotificationStateError:
+            # Before iOS 27.2: no state to read.
+            self.tells_lock = False
+            return None
+        except Exception:
+            self.notify = None
+            raise
+        if blanked:
+            return f"{self.name}'s screen is off, so a touch would go nowhere: wake and unlock it, and turn Auto-Lock off"
+        if locked:
+            return f"{self.name} is locked, so a touch would reach the lock screen, not the app: unlock it, and turn Auto-Lock off"
+        return None
+
     async def button(self, page, code, hold):
         if self.buttons is None:
             self.buttons = await self.stack.enter_async_context(IndigoHIDService(self.rsd))
@@ -169,6 +208,8 @@ class Phone:
         op = request.get("op")
         if op == "orientation":
             return {"orientation": await self.orientation()}
+        if op in ("tap", "drag", "key") and (why := await self.unseen()):
+            return {"error": why, "locked": True}
         if op == "tap":
             await tap(self.hid, request["at"], request.get("count", 1))
         elif op == "drag":
@@ -249,8 +290,13 @@ async def serve(udid, path, idle):
     loop = asyncio.get_running_loop()
     phone = Phone(udid)
     server = Server(phone, idle)
+
+    def stopped_by(each):
+        log(f"{signal.Signals(each).name}: stopping")
+        server.stop.set()
+
     for each in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        loop.add_signal_handler(each, server.stop.set)
+        loop.add_signal_handler(each, stopped_by, each)
     with contextlib.suppress(FileNotFoundError):
         os.unlink(path)
     listening = await asyncio.start_unix_server(server.client, path)
