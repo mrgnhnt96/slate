@@ -13,6 +13,8 @@
 //! let open = mail | filter .unread > 0 | sort by .subject | map .subject
 //! let users = shell json "scripts/users.sh"   also csv (records from the header) and text
 //! let user = random users                one of a list; random between 1 and 6
+//! let due = now + 3d | format "yyyy-MM-dd"   a date-time, plus or minus a span (ms s m h d w)
+//! let id = uuid                          random email, random name, random text 12, random digits 6
 //! expect number(#unread-badge) == unread - 1
 //! expect open contains "Lunch"           ==, !=, >=, <=, >, <, between 1 and 5,
 //!                                        contains, starts with, matches /re/, is empty
@@ -82,7 +84,32 @@ pub enum Expr {
     /// `value ?? fallback`: the fallback when the value is a missing field
     /// or null.
     Coalesce(Box<Expr>, Box<Expr>),
+    /// `now`: the date-time the test began, the same all through it.
+    Now,
+    /// `uuid`: a random version 4 id, from the run's seed.
+    Uuid,
+    /// `date "2026-01-05"`: a date-time read from text.
+    Date(Box<Expr>),
+    /// A span like `3d` or `1.5h`, in milliseconds.
+    Duration(i64),
+    /// `random email`, `random text 12`, ...: made-up text from the run's seed.
+    Fake(Fake),
 }
+
+/// Made-up text a test can ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fake {
+    Email,
+    Name,
+    /// `random text 12`: this many characters of words.
+    Text(usize),
+    /// `random digits 6`: this many digits, as text (it may start with 0).
+    Digits(usize),
+}
+
+/// A span's units, and how many milliseconds each is.
+pub const SPANS: &[(&str, i64)] =
+    &[("ms", 1), ("s", 1000), ("m", 60_000), ("h", 3_600_000), ("d", 86_400_000), ("w", 604_800_000)];
 
 /// What a read gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +209,8 @@ pub enum Stage {
     Length,
     /// A list's lists as one list.
     Flatten,
+    /// `format "yyyy-MM-dd"`: a date-time as text.
+    Format(Expr),
 }
 
 /// What should hold for a value: a test, or with none, that it's true.
@@ -246,8 +275,9 @@ pub enum Statement {
 }
 
 /// Names that read as something else.
-const RESERVED: &[&str] =
-    &["it", "true", "false", "text", "number", "count", "node", "find", "shell", "random", "null"];
+const RESERVED: &[&str] = &[
+    "it", "true", "false", "text", "number", "count", "node", "find", "shell", "random", "null", "now", "uuid", "date",
+];
 
 /// Whether a name is the language's own, so no variable can have it.
 pub(super) fn reserved(name: &str) -> bool {
@@ -312,7 +342,7 @@ pub(super) fn starts_value(cursor: &mut Cursor, names: &Names) -> bool {
     let next = cursor.peek_word();
     let value = match next {
         Some(word) if names.has(word) => true,
-        Some("true" | "false" | "null" | "find" | "shell" | "random") => true,
+        Some("true" | "false" | "null" | "find" | "shell" | "random" | "now" | "uuid" | "date") => true,
         Some("node") => {
             cursor.eat("node");
             let call = cursor.eat_mark("(");
@@ -412,7 +442,16 @@ const A_VALUE: &str = "a value, like 3, \"text\", [1, 2], a variable or text(#no
 
 fn primary(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
     if cursor.peek_number() {
-        return Ok(Expr::Number(cursor.number("a number")?));
+        let at = cursor.here();
+        let number = cursor.number("a number")?;
+        if let Some(scale) = cursor.unit_after(SPANS) {
+            let ms = number * scale as f64;
+            if !ms.is_finite() || ms.abs() > 1e15 {
+                return Err(cursor.error_at(at, "that span is too long"));
+            }
+            return Ok(Expr::Duration(ms.round() as i64));
+        }
+        return Ok(Expr::Number(number));
     }
     if cursor.peek_mark("\"") {
         return Ok(Expr::Text(cursor.string("text in quotes")?));
@@ -486,7 +525,13 @@ fn primary(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
             let command = cursor.string("the command in quotes, like shell json \"scripts/users.sh\"")?;
             return Ok(Expr::Shell { format, command });
         }
+        "now" => return Ok(Expr::Now),
+        "uuid" => return Ok(Expr::Uuid),
+        "date" => return Ok(Expr::Date(Box::new(unary(cursor, place)?))),
         "random" => {
+            if let Some(fake) = fake(cursor, place)? {
+                return Ok(Expr::Fake(fake));
+            }
             if cursor.eat("between") {
                 let low = sum(cursor, place)?;
                 cursor.expect("and")?;
@@ -503,6 +548,38 @@ fn primary(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
     let known = if place.names.0.is_empty() { "none yet".to_owned() } else { place.names.0.join(", ") };
     Err(cursor.error_at(at, format!("`{word}` isn't a variable here: let it first (this test has {known})")))
 }
+
+/// What `random` makes up, after it: `email`, `name`, `text 12` or `digits
+/// 6`, unless a variable has the word's name (then `random` picks from it).
+fn fake(cursor: &mut Cursor, place: Place) -> Result<Option<Fake>, Error> {
+    let Some(word @ ("email" | "name" | "text" | "digits")) = cursor.peek_word() else {
+        return Ok(None);
+    };
+    if place.names.has(word) {
+        return Ok(None);
+    }
+    let at = cursor.here();
+    cursor.eat(word);
+    match word {
+        "email" => return Ok(Some(Fake::Email)),
+        "name" => return Ok(Some(Fake::Name)),
+        // `random text(#a)` is a pick from a list.
+        _ if cursor.peek_mark("(") => {
+            cursor.rewind(at);
+            return Ok(None);
+        }
+        _ => {}
+    }
+    let at_count = cursor.here();
+    let count = cursor.count(&format!("how many, like random {word} 6"))?;
+    if !(1..=FAKE_MOST).contains(&count) {
+        return Err(cursor.error_at(at_count, format!("random {word} makes 1 to {FAKE_MOST}, not {count}")));
+    }
+    Ok(Some(if word == "text" { Fake::Text(count) } else { Fake::Digits(count) }))
+}
+
+/// The most characters `random text` or `random digits` makes.
+pub const FAKE_MOST: usize = 10_000;
 
 /// `{ name: value, ... }`.
 fn record(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
@@ -535,7 +612,7 @@ fn list_of<T>(
 }
 
 const STAGES: &str = "filter, sort, map, capture, as number, as text, trim, upper, lower, replace, lines, first, last, \
-                      count, keys, values, has, join, split, unique, sum, min, max, round, length or flatten";
+                      count, keys, values, has, join, split, unique, sum, min, max, round, length, flatten or format";
 
 fn stage(cursor: &mut Cursor, place: Place) -> Result<Stage, Error> {
     let at = cursor.here();
@@ -595,6 +672,7 @@ fn stage(cursor: &mut Cursor, place: Place) -> Result<Stage, Error> {
         }
         "length" => Stage::Length,
         "flatten" => Stage::Flatten,
+        "format" => Stage::Format(sum(cursor, inner)?),
         other => return Err(cursor.error_at(at, format!("`{other}` isn't a stage: {STAGES}"))),
     })
 }
@@ -667,11 +745,15 @@ impl Expr {
             | Expr::Null
             | Expr::Var(_)
             | Expr::Item
-            | Expr::Shell { .. } => false,
+            | Expr::Shell { .. }
+            | Expr::Now
+            | Expr::Uuid
+            | Expr::Duration(_)
+            | Expr::Fake(_) => false,
             Expr::Read(..) | Expr::Find { .. } => true,
             Expr::List(items) => items.iter().any(Expr::reads_tree),
             Expr::Record(fields) => fields.iter().any(|(_, value)| value.reads_tree()),
-            Expr::Field(value, _) | Expr::Random(value) | Expr::Negate(value) => value.reads_tree(),
+            Expr::Field(value, _) | Expr::Random(value) | Expr::Negate(value) | Expr::Date(value) => value.reads_tree(),
             Expr::Index(value, at) => value.reads_tree() || at.reads_tree(),
             Expr::Slice(value, from, to) => value.reads_tree() || from.reads_tree() || to.reads_tree(),
             Expr::RandomBetween(low, high) | Expr::Math(low, _, high) | Expr::Coalesce(low, high) => {
@@ -686,7 +768,10 @@ impl Stage {
     fn reads_tree(&self) -> bool {
         match self {
             Stage::Filter(cond) => cond.reads_tree(),
-            Stage::Sort { by: Some(value), .. } | Stage::Map(value) | Stage::Replace(_, value) => value.reads_tree(),
+            Stage::Sort { by: Some(value), .. }
+            | Stage::Map(value)
+            | Stage::Replace(_, value)
+            | Stage::Format(value) => value.reads_tree(),
             Stage::Has(value) | Stage::Join(value) | Stage::Split(value) => value.reads_tree(),
             _ => false,
         }
@@ -736,6 +821,46 @@ mod tests {
 
     fn var(name: &str) -> Box<Expr> {
         Box::new(Expr::Var(name.into()))
+    }
+
+    #[test]
+    fn reads_now_spans_dates_ids_and_made_up_text() {
+        assert_eq!(read("now", &[]).unwrap(), Expr::Now);
+        assert_eq!(read("uuid", &[]).unwrap(), Expr::Uuid);
+        assert_eq!(
+            read("now + 3d", &[]).unwrap(),
+            Expr::Math(Box::new(Expr::Now), Op::Add, Box::new(Expr::Duration(259_200_000)))
+        );
+        assert_eq!(read("1.5h", &[]).unwrap(), Expr::Duration(5_400_000));
+        assert_eq!(read("500ms", &[]).unwrap(), Expr::Duration(500));
+        assert_eq!(read("2w", &[]).unwrap(), Expr::Duration(1_209_600_000));
+        assert_eq!(read("date \"2026-01-05\"", &[]).unwrap(), Expr::Date(Box::new(Expr::Text("2026-01-05".into()))));
+        let Expr::Pipe(_, stages) = read("now | format \"yyyy-MM-dd\"", &[]).unwrap() else { panic!("a pipe") };
+        assert_eq!(stages, [Stage::Format(Expr::Text("yyyy-MM-dd".into()))]);
+        assert_eq!(read("random email", &[]).unwrap(), Expr::Fake(Fake::Email));
+        assert_eq!(read("random name", &[]).unwrap(), Expr::Fake(Fake::Name));
+        assert_eq!(read("random text 12", &[]).unwrap(), Expr::Fake(Fake::Text(12)));
+        assert_eq!(read("random digits 6", &[]).unwrap(), Expr::Fake(Fake::Digits(6)));
+        assert!(!read("now + 1h", &[]).unwrap().reads_tree());
+        // A list called name is still a list to pick from.
+        assert_eq!(read("random name", &["name"]).unwrap(), Expr::Random(var("name")));
+        // A range's dots aren't a span.
+        assert!(read("[1, 2, 3][1..2]", &[]).is_ok());
+    }
+
+    #[test]
+    fn made_up_text_needs_a_sensible_length() {
+        assert!(read("random text", &[]).is_err());
+        assert!(read("random digits 0", &[]).unwrap_err().message.contains("1 to 10000"));
+        assert!(read("random text 20000", &[]).is_err());
+        assert!(read("3x", &[]).is_err());
+    }
+
+    #[test]
+    fn now_uuid_and_date_are_the_languages_own() {
+        for word in ["now", "uuid", "date"] {
+            assert!(reserved(word), "{word}");
+        }
     }
 
     #[test]

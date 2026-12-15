@@ -97,3 +97,13 @@ test('colours data stages, null and ??', async () => {
   assert.match(scope('null'), /constant\.language/);
   assert.match(scope('|'), /operator/);
 });
+
+test('colours dates, spans, ids and made-up values', async () => {
+  const said = tokens(await grammar(), 'let due = now + 3d | format "yyyy-MM-dd"\nlet who = random email\nlet id = uuid\nlet d = date "2026-01-05"');
+  assert.ok(said.some((line) => /^now: .*constant\.language/.test(line)), said.join('\n'));
+  assert.ok(said.some((line) => /^3d: .*numeric/.test(line)), said.join('\n'));
+  assert.ok(said.some((line) => /^format: .*keyword/.test(line)), said.join('\n'));
+  assert.ok(said.some((line) => /^uuid: .*constant\.language/.test(line)), said.join('\n'));
+  assert.ok(said.some((line) => /^email: .*keyword/.test(line)), said.join('\n'));
+  assert.ok(said.some((line) => /^date: .*keyword/.test(line)), said.join('\n'));
+});

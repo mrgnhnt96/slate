@@ -78,6 +78,13 @@ const VALUES: &[(&str, &str, &str)] = &[
     ("number", "number(${1:selector})", "a node's text as a number"),
     ("node", "node(${1:selector})", "a node, to read its properties"),
     ("null", "null", "no value, as JSON has it"),
+    ("now", "now", "the date-time the test began; now + 3d, now - 2h"),
+    ("uuid", "uuid", "a random id, from the run's seed"),
+    ("date", "date \"${1:2026-01-05}\"", "a date-time read from text"),
+    ("random email", "random email", "a made-up email address, from the run's seed"),
+    ("random name", "random name", "a made-up name, from the run's seed"),
+    ("random text", "random text ${1:12}", "made-up words of this many characters"),
+    ("random digits", "random digits ${1:6}", "this many random digits, as text"),
 ];
 
 /// Roles most apps have, beside those in the running app's tree.

@@ -308,6 +308,9 @@ test "marking one read" {
 | `find <selector>` | The list of nodes that match. With `{ name: <value>, … }` after it, a record for each: a selector in a field is looked for inside that match, and `.label`, `.id` (any of role, id, label, value, text, hint, checked, selected, expanded, enabled, focused, hidden) read the match itself. |
 | `shell json "<command>"` (`csv`, `text`) | A command's output, run by `sh` in the test file's folder: JSON as values, CSV as a list of records by its header row, text as text. It has 30 s and 1 MiB of output; past either it is stopped with every process it started. A command that fails stops the test (exit 3). |
 | `random <list>`, `random between 1 and 6` | A pick from the run's seed (below). |
+| `now`, `now + 3d`, `now - 2h`, `3d`, `date "2026-01-05"` | A date-time, to the second, in UTC. `now` is when the test began: the same all through it, and the first line that reads it says it in the report (`now is 2026-12-15T10:20:30Z`). A span is a number with a unit: `ms`, `s`, `m`, `h`, `d`, `w` (`1.5h`). A date-time plus or minus a span is a date-time, two date-times subtract to a span, spans add and subtract, and a span times or divided by a number is a span; `now + 3` with no unit is an error. `date "…"` reads `2026-01-05`, `2026-01-05T09:30`, `2026-01-05 09:30:15` or `2026-01-05T09:30:15.250Z`. Date-times compare with `==`, `<`, `between … and …` (text that reads as a date works on one side), and write as `2026-12-15T10:20:30Z` in text. |
+| `uuid` | A random version 4 id, from the run's seed. |
+| `random email`, `random name`, `random text 12`, `random digits 6` | Made-up text from the run's seed: `ada.chen482@example.com`, `Ada Chen`, 12 characters of words, 6 digits as text (they may start with 0). The count is 1 to 10000. If a variable is called `email`, `name`, `text` or `digits`, `random <that word>` picks from it instead. |
 | `a + b`, `-`, `*`, `/ `, `(…)`, `-a` | Arithmetic. `+` joins text when either side isn't a number, and joins lists. A `/` needs a space after it (a `/` right before text starts a regex). |
 | `name`, `name.field`, `list.field` | A value, a record's field or a node's, or that field of each item of a list. |
 | `list[0]`, `list[-1]`, `record["first name"]`, `list[1..3]` | An item by its place, counted from 0 (negative counts from the end), a record's field by its key in quotes, or a range of items with both ends in. The place can be any value that works out to a whole number, and indexes chain: `data.items[0].tags[-1]`, `map .tags[0]`. A place past the list's end, or a key the record lacks, stops the line and says the index and the list's length, or the keys it has. The `[` comes straight after the value, no space. |
@@ -330,6 +333,7 @@ A `|` after a value passes it through stages, which work on each item of a list 
 | `sum`, `min`, `max` | The total, least or most of a list of numbers (text that reads as a number counts). `sum` of nothing is 0; `min` or `max` of nothing fails the line. |
 | `round`, `round 2` | A number (or each in a list) rounded to a whole number, or to that many places (0 to 15). |
 | `length` | How many characters a text has, or items a list has. |
+| `format "yyyy-MM-dd"` | A date-time as text (each one of a list). Fields: `yyyy` `yy` `MM` `dd` `HH` `mm` `ss` `SSS`; `'text'` in single quotes is kept as it is, other punctuation too; any other letter is an error. `now + 3d \| format "yyyy-MM-dd"` is `2026-12-18` today. |
 
 `null` is no value, as JSON has it: a `null` in a command's JSON stays `null` (it used to read as empty text), and a report shows it as `null`. It equals only `null`, `is empty` holds for it, `+` joins it into text as nothing, and a value written back out as JSON writes it as `null`. `a ?? b` is `b` when `a` is a missing field, a key a record lacks or `null`, else `a`: `let nick = user.nick ?? user.name`. Without it a missing field still stops the line. `??` binds looser than `+` and tighter than `|`, and `a ?? b ?? c` tries each in turn. Any other problem in `a`, like an index past a list's end, still stops the line.
 
@@ -337,7 +341,7 @@ A `|` after a value passes it through stages, which work on each item of a list 
 
 A line with values in it reads the tree as it plays, so it needs the app's server: a test with one doesn't play in an app that doesn't serve. A plain check, or `type` and `set` with written-out text or a number, still does.
 
-Every run says its seed first (`seed 440762228 (replay with --seed 440762228)`), and keeps it in `report.json`; `--seed 440762228` makes every `random` pick the same as in that run. Each test's picks come from the seed and the test's name, so they don't change when tests around it do.
+Every run says its seed first (`seed 440762228 (replay with --seed 440762228)`), and keeps it in `report.json`; `--seed 440762228` makes every `random` pick (and every `uuid`) the same as in that run; `now` is the clock, so it isn't replayed. Each test's picks come from the seed and the test's name, so they don't change when tests around it do.
 
 [`hello.values.slate`](crates/slate/examples/hello.values.slate) drives the hello example with values:
 

@@ -147,6 +147,15 @@ mod tests {
     }
 
     #[test]
+    fn dates_ids_and_made_up_values_read_and_a_broken_one_is_pointed_at() {
+        let ok = "test \"t\" {\n  let due = now + 3d | format \"yyyy-MM-dd\"\n  let id = uuid\n  let at = date \"2026-01-05\"\n  \
+                  let who = random email\n  let pin = random digits 6\n  let note = random text 12\n}\n";
+        assert!(diagnose(ok).is_empty());
+        let found = diagnose("test \"t\" {\n  let x = random digits\n  let now = 1\n}\n");
+        assert_eq!(found.len(), 2, "{found:?}");
+    }
+
+    #[test]
     fn imports_are_read_from_the_file_s_folder_the_editor_s_text_first() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("slate.toml"), "").unwrap();

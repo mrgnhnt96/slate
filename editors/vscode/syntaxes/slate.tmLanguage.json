@@ -285,11 +285,11 @@
           "name": "keyword.other.selector.slate"
         },
         {
-          "match": "\\b(into|to|from|at|with|for|within|by|over|on|until|as|tolerance|allow|mask|times|up|down|top|bottom|left|right|between|and|or|not|is|contains|starts|matches|empty|json|csv|gif|mp4|desc)\\b",
+          "match": "\\b(into|to|from|at|with|for|within|by|over|on|until|as|tolerance|allow|mask|times|up|down|top|bottom|left|right|between|and|or|not|is|contains|starts|matches|empty|json|csv|gif|mp4|desc|date|format|email|digits)\\b",
           "name": "keyword.other.slate"
         },
         {
-          "match": "\\b(true|false|null)\\b",
+          "match": "\\b(true|false|null|now|uuid)\\b",
           "name": "constant.language.slate"
         },
         {
@@ -317,7 +317,7 @@
       ]
     },
     "number": {
-      "match": "(?<![\\w#])-?\\d+(?:\\.\\d+)?(ms|s|m|%|x\\d+)?\\b%?",
+      "match": "(?<![\\w#])-?\\d+(?:\\.\\d+)?(ms|s|m|h|d|w|%|x\\d+)?\\b%?",
       "name": "constant.numeric.slate"
     },
     "string": {

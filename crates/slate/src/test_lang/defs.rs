@@ -283,6 +283,9 @@ pub(super) const TAKEN: &[&str] = &[
     "find",
     "shell",
     "random",
+    "now",
+    "uuid",
+    "date",
     // Selectors' words.
     "in",
     "parent",
