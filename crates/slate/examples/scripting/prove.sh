@@ -246,9 +246,16 @@ run_items hello "$out/hello" "$out/logs/hello.log"
 if [ -n "$simulator" ]; then
   echo "slate_flutter example (iOS simulator $simulator)"
   example="$root/packages/slate_flutter/example"
+  # simctl install can wait on an authorization prompt, and can say it failed
+  # when the app went on: give it 60 s, then ask whether the app is there.
+  install_app() {
+    perl -e 'alarm 60; exec @ARGV' xcrun simctl install "$simulator" \
+      "$example/build/ios/iphonesimulator/Runner.app" > "$out/logs/install.log" 2>&1
+    xcrun simctl get_app_container "$simulator" dev.slate.slateFlutterExample > /dev/null 2>&1
+  }
   flutter="${FLUTTER:-flutter}"
   if (cd "$example" && "$flutter" build ios --simulator --debug > "$out/logs/flutter-build.log" 2>&1) \
-    && xcrun simctl install "$simulator" "$example/build/ios/iphonesimulator/Runner.app" > "$out/logs/install.log" 2>&1 \
+    && install_app \
     && "$slate" connect --simulator dev.slate.slateFlutterExample --device "$simulator" --as scripting-ios \
       > "$out/logs/connect.log" 2>&1; then
     SCRIPTING_APP=flutter "$slate" drive --to scripting-ios --out "$out/flutter" --steps scripting.slate \
