@@ -640,6 +640,31 @@ test "allows notifications" @phone {
 
 `packages/slate_flutter/example/os-dialog.slate` taps the example's "Ask permission" button and the prompt's Allow: for notifications on iOS and from Android 13, and for the camera on Android before 13, which shows no notification prompt.
 
+#### What slate leaves running: `slate procs`
+
+Slate keeps a list of every process it starts for these touches: each `adb` and `idb` it runs, and the `idb_companion` idb starts for a simulator, which slate finds by its `--udid` and lists too. The list is `procs.json` in `$SLATE_HOME` (`~/.slate` by default). Each entry has the pid, when the process started, its command, its device, the slate that started it and whether it's kept warm. Two slates running at once share the list through a lock.
+
+- Each process slate starts gets its own process group, and its output goes to a file rather than to slate's. So `slate drive … | tail` ends when slate does, even while a companion is still running.
+- When a run ends, when it's stopped with Ctrl-C, SIGTERM or SIGHUP, or when slate panics, slate stops what that run started. It sends TERM to the process's group, then KILL to anything still running after 2 s. A companion is also dropped from idb's own list (`idb disconnect <udid>`), so the next idb call starts a fresh one.
+- A slate killed with `kill -9` can't clean up after itself. The next slate command, whatever it is, stops what a slate that's gone left behind and says so on stderr:
+
+  ```text
+  slate: stopped /opt/homebrew/bin/idb_companion --udid 10C58C88-… (pid 53597): the slate that started it (pid 53447) is gone
+  ```
+
+- A pid is only signalled when the process holding it started when the entry says. A pid the OS has since handed to another program is never killed; its entry is just dropped.
+- A process kept warm between runs isn't stopped when its run ends. It stops once it has gone unused for its idle time (10 minutes by default), once its device is gone, or with `slate procs --clean`. Nothing is kept warm yet.
+
+`slate procs` prints the list; `--json` prints the entries with `running` and `owner_running` added. `slate procs --clean` stops everything on the list, whoever started it:
+
+```text
+$ slate procs
+PID    UP  DEVICE                                          STARTED BY                     KEPT  COMMAND
+54487  4s  simulator 10C58C88-F29D-4B4B-9160-338B32728665  slate 54414 (running) via idb  no    /opt/homebrew/bin/idb_companion --udid 10C58C88-… --grpc-domain…
+$ slate procs --clean
+stopped /opt/homebrew/bin/idb_companion --udid 10C58C88-… --grpc-domain… (pid 54487)
+```
+
 ### Screenshot baselines
 
 A `compare` step checks what the app draws against a picture saved earlier. It takes the app's server: `--to`, slate.toml's app run as instances, or an app launched after `--` that serves.
