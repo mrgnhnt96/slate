@@ -288,6 +288,8 @@ pub(super) const TAKEN: &[&str] = &[
     "now",
     "uuid",
     "date",
+    "file",
+    "env",
     // Selectors' words.
     "in",
     "parent",

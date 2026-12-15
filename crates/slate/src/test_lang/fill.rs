@@ -644,6 +644,8 @@ impl Values {
             Expr::Null | Expr::Now | Expr::Uuid | Expr::Duration(_) | Expr::Fake(_) => expr.clone(),
             Expr::Coalesce(value, or) => Expr::Coalesce(boxed(value)?, boxed(or)?),
             Expr::Date(value) => Expr::Date(boxed(value)?),
+            Expr::File { format, path } => Expr::File { format: *format, path: self.text(path) },
+            Expr::Env(name, default) => Expr::Env(self.text(name), default.as_deref().map(boxed).transpose()?),
         })
     }
 
@@ -705,6 +707,8 @@ impl Values {
             Statement::Expect { cond, within } => Statement::Expect { cond: self.cond(cond)?, within: *within },
             Statement::Type(value) => Statement::Type(self.expr(value)?),
             Statement::Set { node, value } => Statement::Set { node: self.target(node)?, value: self.expr(value)? },
+            Statement::Log(value) => Statement::Log(self.expr(value)?),
+            Statement::Save { value, name } => Statement::Save { value: self.expr(value)?, name: self.name(name) },
         };
         Ok(Eval { statement, code: self.text(&eval.code) })
     }

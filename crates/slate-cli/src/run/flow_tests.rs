@@ -27,6 +27,7 @@ pub(super) fn played(fake: &Fake, test: &Test) -> (TestReport, String) {
         debug: None,
         walk: None,
         seed: 0,
+        secrets: Vec::new(),
     };
     let mut reporter = Reporter::new(Format::Verbose, Vec::new());
     let report = play(
@@ -295,6 +296,7 @@ pub(super) fn debugged(
         debug: Some(Debugger::new(&breakpoints, input).unwrap()),
         walk: None,
         seed: 0,
+        secrets: Vec::new(),
     };
     let mut reporter = Reporter::new(Format::Ndjson, Vec::new());
     let report = play(
@@ -443,6 +445,7 @@ fn a_breakpoint_in_an_imported_file_pauses_there() {
         ),
         walk: None,
         seed: 0,
+        secrets: Vec::new(),
     };
     let mut reporter = Reporter::new(Format::Ndjson, Vec::new());
     let report = play(
@@ -526,4 +529,40 @@ fn a_return_in_a_branch_ends_the_function() {
     let (report, told) = played(&fake, &test);
     assert_eq!(report.status, Status::Passed, "{told}");
     assert_eq!(acts(&fake), ["type bigsmall"]);
+}
+
+#[test]
+fn log_shows_in_the_report_and_save_writes_a_listed_file() {
+    let fake = server(|_| Reply::json(200, json!({})));
+    let test = test("test \"t\" {\n  let u = {name: \"ann\", n: 2}\n  log u.name\n  save [u] to \"my users.csv\"\n}\n");
+    let out = tempfile::tempdir().unwrap();
+    let options = Options {
+        shots: Shots::Never,
+        record: false,
+        encoding: Encoding::Gif,
+        ffmpeg: None,
+        update_baselines: false,
+        debug: None,
+        walk: None,
+        seed: 0,
+        secrets: Vec::new(),
+    };
+    let mut reporter = Reporter::new(Format::Verbose, Vec::new());
+    let report = play(
+        &Client::new(fake.port, "t"),
+        &test,
+        out.path(),
+        out.path(),
+        &options,
+        &mut reporter,
+        &mut Around::alone(&mut || Span::Run),
+    );
+    assert_eq!(report.status, Status::Passed, "{report:?}");
+    let said = String::from_utf8(reporter.into_inner()).unwrap();
+    assert!(said.contains("log u.name → \"ann\""), "{said}");
+    assert_eq!(std::fs::read_to_string(out.path().join("my users.csv")).unwrap(), "name,n\nann,2\n");
+    let saved: Vec<_> = report.steps.iter().flat_map(|step| step.saved.iter()).collect();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert!(saved[0].path.ends_with("my users.csv"), "{saved:?}");
+    assert!(matches!(saved[0].kind, SavedKind::Data));
 }

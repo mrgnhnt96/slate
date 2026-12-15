@@ -29,6 +29,8 @@
 //! wait 300ms
 //! wait for <check> within 3s        until it holds (10s when it doesn't say)
 //! expect <check>                    it holds now
+//! log value                         a value into the report
+//! save users to "users.json"        a value into a file of the run's folder
 //! shot "name", tree "name", menus "name"
 //! compare "name" of #card tolerance 8 allow 0.5% mask #clock
 //! record "name" as gif, stop record "name"
@@ -67,6 +69,18 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
     let eval = |cursor: &Cursor, statement| Action::Value(Eval { statement, code: cursor.code().to_owned() });
     match word {
         "let" => Ok(vec![Action::Value(values::let_line(cursor, names)?)]),
+        "log" => {
+            let value = values::value(cursor, names)?;
+            Ok(vec![eval(cursor, Statement::Log(value))])
+        }
+        "save" => {
+            let value = values::value(cursor, names)?;
+            cursor.expect("to")?;
+            let at = cursor.here();
+            let name = cursor.string("a file name in quotes, like save users to \"users.json\"")?;
+            values::check_save_name(&name).map_err(|problem| cursor.error_at(at, problem))?;
+            Ok(vec![eval(cursor, Statement::Save { value, name })])
+        }
         "click" => step(click(cursor, Button::Left, 1)?),
         "double" | "triple" | "right" | "middle" => {
             cursor.expect("click")?;

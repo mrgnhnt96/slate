@@ -62,6 +62,8 @@ const STEPS: &[(&str, &str, &str)] = &[
     ("record", "record \"${1:name}\" as ${2|gif,mp4|}", "start a recording"),
     ("stop record", "stop record \"${1:name}\"", "end a recording"),
     ("let", "let ${1:name} = ${2:value}", "a variable"),
+    ("log", "log ${1:value}", "a value into the report"),
+    ("save", "save ${1:value} to \"${2:name}.json\"", "a value into a file of the run folder (.json, .csv, .txt)"),
     ("for", "for ${1:item} in ${2:list} {\n\t$0\n}", "a loop"),
     ("retry", "retry ${1:2} times {\n\t$0\n}", "lines tried again when they fail"),
     ("timeout", "timeout ${1:5s} {\n\t$0\n}", "lines that must finish in time"),
@@ -93,6 +95,10 @@ const VALUES: &[(&str, &str, &str)] = &[
     ),
     ("shell csv", "shell csv \"${1:command}\"", "a command's output as records from its CSV header"),
     ("shell text", "shell text \"${1:command}\"", "a command's output as text"),
+    ("file json", "file json \"${1:path}\"", "a file beside the test, read as JSON"),
+    ("file csv", "file csv \"${1:path}\"", "a file beside the test, as records from its CSV header"),
+    ("file text", "file text \"${1:path}\"", "a file beside the test, as text"),
+    ("env", "env(\"${1:NAME}\")", "a variable of the run's environment; env(\"NAME\", default) when it may be missing"),
     ("shell result", "shell result \"${1:command}\"", "{ code, stdout, stderr }; a failing exit isn't an error"),
 ];
 
@@ -400,6 +406,18 @@ mod tests {
         assert_eq!(labels(12, None), ["compose"]);
         assert!(labels(13, None).contains(&"label".to_owned()));
         assert!(labels(15, None).is_empty());
+    }
+
+    #[test]
+    fn log_save_file_and_env_are_offered() {
+        let labels = |source: &str, line: usize, byte: usize| {
+            complete(source, line, byte, None).into_iter().map(|item| item.label).collect::<Vec<_>>()
+        };
+        let lines = labels("test \"t\" {\n  \n}\n", 1, 2);
+        assert!(lines.contains(&"log".to_owned()) && lines.contains(&"save".to_owned()), "{lines:?}");
+        let source = "test \"t\" {\n  let u = f\n}\n";
+        let values = labels(source, 1, source.lines().nth(1).unwrap().len());
+        assert!(values.contains(&"file json".to_owned()) && values.contains(&"env".to_owned()), "{values:?}");
     }
 
     #[test]

@@ -15,6 +15,7 @@ use slate::check;
 use slate::test_lang::values::{Compare, Cond, Expr, Fake, Format, Op, Read, Stage, Statement, Test};
 use slate::tree::{Node, Target, Tree};
 
+use crate::config::Vars;
 use crate::report::{Kind, Problem};
 
 mod clock;
@@ -30,6 +31,10 @@ const SHELL_ERRORS: usize = 2000;
 const POLL: Duration = Duration::from_millis(250);
 /// How much of a value a report shows.
 const SHOWN: usize = 200;
+/// How much of a value `log` puts in the report.
+const LOGGED: usize = 4000;
+/// How much of a file `file` reads.
+pub const FILE_MOST: u64 = 1 << 20;
 
 /// A value as a test holds it.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,11 +72,16 @@ impl Value {
 
     /// How a report shows it: text in quotes, a list in brackets.
     pub fn show(&self) -> String {
+        self.show_to(SHOWN)
+    }
+
+    /// As `show`, in at most `most` characters.
+    fn show_to(&self, most: usize) -> String {
         let shown = self.shown();
-        if shown.chars().count() <= SHOWN {
+        if shown.chars().count() <= most {
             return shown;
         }
-        format!("{}…", shown.chars().take(SHOWN).collect::<String>())
+        format!("{}…", shown.chars().take(most).collect::<String>())
     }
 
     fn shown(&self) -> String {
@@ -154,6 +164,64 @@ impl Value {
     }
 }
 
+/// What a value is written as in a file the way its name says: `.json`, a
+/// `.csv` of a list of records, or `.txt`.
+fn save_contents(value: &Value, name: &str) -> Result<String, Problem> {
+    if name.ends_with(".json") {
+        let json = serde_json::to_string_pretty(&value.to_json()).map_err(|error| wrong(error.to_string()))?;
+        return Ok(json + "\n");
+    }
+    if name.ends_with(".csv") {
+        return csv_of(value, name);
+    }
+    let lines = match value {
+        Value::List(items) if items.iter().all(|item| item.text().is_ok()) => {
+            items.iter().map(Value::text).collect::<Result<Vec<_>, _>>()?
+        }
+        other => vec![other.text().map_err(|_| {
+            wrong(format!("save to {name} takes text, a number or a list of them, not {}: use .json", other.kind()))
+        })?],
+    };
+    Ok(lines.join("\n") + "\n")
+}
+
+/// A list of records as CSV: the first row the field names, in the order
+/// they first show.
+fn csv_of(value: &Value, name: &str) -> Result<String, Problem> {
+    let wrong_kind = || wrong(format!("save to {name} takes a list of records, not {}: use .json", value.kind()));
+    let Value::List(rows) = value else { return Err(wrong_kind()) };
+    let mut header: Vec<&str> = Vec::new();
+    for row in rows {
+        let Value::Record(fields) = row else { return Err(wrong_kind()) };
+        for (field, _) in fields {
+            if !header.contains(&field.as_str()) {
+                header.push(field);
+            }
+        }
+    }
+    let cell = |text: &str| {
+        if text.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", text.replace('"', "\"\""))
+        } else {
+            text.to_owned()
+        }
+    };
+    let mut out = header.iter().map(|field| cell(field)).collect::<Vec<_>>().join(",") + "\n";
+    for row in rows {
+        let Value::Record(fields) = row else { return Err(wrong_kind()) };
+        let cells: Vec<String> = header
+            .iter()
+            .map(|name| match fields.iter().find(|(field, _)| field == name).map(|(_, value)| value) {
+                None | Some(Value::Null) => String::new(),
+                Some(inner @ (Value::List(_) | Value::Record(_))) => cell(&inner.to_json().to_string()),
+                Some(other) => cell(&other.text().unwrap_or_default()),
+            })
+            .collect();
+        out.push_str(&(cells.join(",") + "\n"));
+    }
+    Ok(out)
+}
+
 /// A number as text: `3`, not `3.0`.
 fn number_text(number: f64) -> String {
     if number.fract() == 0. && number.abs() < 1e15 { format!("{}", number as i64) } else { number.to_string() }
@@ -221,6 +289,8 @@ pub struct Scope {
     /// Whether `now` was read, and whether the report has said it yet.
     now_read: bool,
     now_said: bool,
+    /// The run's secrets, masked in what `save` writes.
+    secrets: Vec<Vars>,
 }
 
 /// What a value line did, for the report.
@@ -229,6 +299,8 @@ pub enum Done {
     Shown(Option<String>),
     /// `type` or `set`: the step to play, and the value it got.
     Play(Box<slate::steps::Step>, String),
+    /// `save`: what to write to the run folder, under this name.
+    Save { name: String, contents: String, shown: String },
 }
 
 impl Scope {
@@ -244,6 +316,33 @@ impl Scope {
             now,
             now_read: false,
             now_said: false,
+            secrets: Vec::new(),
+        }
+    }
+
+    /// Masks `secrets`' values in what `save` writes.
+    pub fn hiding(mut self, secrets: &[Vars]) -> Self {
+        self.secrets = secrets.to_vec();
+        self
+    }
+
+    fn hide(&self, text: &str) -> String {
+        self.secrets.iter().fold(text.to_owned(), |text, vars| vars.redact(&text))
+    }
+
+    /// `value` with a secret's value in its text masked, before it's
+    /// written (so a secret that JSON would escape is masked too).
+    fn mask(&self, value: &Value) -> Value {
+        if self.secrets.is_empty() {
+            return value.clone();
+        }
+        match value {
+            Value::Text(text) => Value::Text(self.hide(text)),
+            Value::List(items) => Value::List(items.iter().map(|item| self.mask(item)).collect()),
+            Value::Record(fields) => {
+                Value::Record(fields.iter().map(|(name, item)| (self.hide(name), self.mask(item))).collect())
+            }
+            other => other.clone(),
         }
     }
 
@@ -282,6 +381,7 @@ impl Scope {
         Ok(match done {
             Done::Shown(shown) => Done::Shown(Some(shown.map_or(said.clone(), add))),
             Done::Play(step, shown) => Done::Play(step, add(shown)),
+            Done::Save { name, contents, shown } => Done::Save { name, contents, shown: add(shown) },
         })
     }
 
@@ -332,6 +432,17 @@ impl Scope {
                     other => NodeValue::Text(other.text()?),
                 };
                 Ok(Done::Play(Box::new(Step::SetValue(SetValue { node: node.clone(), value: set })), value.show()))
+            }
+            Statement::Log(value) => {
+                let value = Env::new(self, tree).value(value)?;
+                Ok(Done::Shown(Some(value.show_to(LOGGED))))
+            }
+            Statement::Save { value, name } => {
+                let value = Env::new(self, tree).value(value)?;
+                slate::test_lang::values::check_save_name(name).map_err(wrong)?;
+                let contents = self.hide(&save_contents(&self.mask(&value), name)?);
+                let shown = format!("{} bytes", contents.len());
+                Ok(Done::Save { name: name.clone(), contents, shown })
             }
         }
     }
@@ -515,6 +626,33 @@ impl<'s, 't> Env<'s, 't> {
                 }
             }
             Expr::Duration(ms) => Value::Span(*ms),
+            Expr::File { format, path } => {
+                let file = self.scope.folder.join(path);
+                let said = |problem: String| wrong(format!("file {path:?}: {problem}"));
+                let opened = std::fs::File::open(&file).map_err(|error| match error.kind() {
+                    std::io::ErrorKind::NotFound => said(format!("no such file in {}", self.scope.folder.display())),
+                    _ => said(error.to_string()),
+                })?;
+                let mut bytes = Vec::new();
+                opened.take(FILE_MOST + 1).read_to_end(&mut bytes).map_err(|error| said(error.to_string()))?;
+                if bytes.len() as u64 > FILE_MOST {
+                    return Err(said(format!("it's over the {} KiB a file may be", FILE_MOST >> 10)));
+                }
+                let text = String::from_utf8(bytes).map_err(|_| said("it isn't UTF-8".to_owned()))?;
+                parse_output(*format, &text).map_err(said)?
+            }
+            Expr::Env(name, default) => match std::env::var(name) {
+                Ok(value) => Value::Text(value),
+                Err(std::env::VarError::NotUnicode(_)) => return Err(wrong(format!("env({name:?}) isn't UTF-8"))),
+                Err(std::env::VarError::NotPresent) => match default {
+                    Some(default) => self.value(default)?,
+                    None => {
+                        return Err(wrong(format!(
+                            "env({name:?}) isn't set: give it a default, like env({name:?}, \"…\")"
+                        )));
+                    }
+                },
+            },
             Expr::Fake(fake) => {
                 let random = &mut self.scope.random;
                 let below = &mut |count| random.below(count);
@@ -1336,6 +1474,7 @@ mod tests {
                 said.push(match scope.run(&eval.statement, &eval.code, &mut fetch)? {
                     Done::Shown(shown) => shown,
                     Done::Play(step, shown) => Some(format!("{} {shown}", step.describe())),
+                    Done::Save { name, contents, .. } => Some(format!("{name}: {contents}")),
                 });
             }
         }
@@ -1765,6 +1904,7 @@ let g = user.age ?? 1 + 1"#,
                 said.push(match scope.run(&eval.statement, &eval.code, &mut fetch)? {
                     Done::Shown(shown) => shown,
                     Done::Play(step, shown) => Some(format!("{} {shown}", step.describe())),
+                    Done::Save { name, contents, .. } => Some(format!("{name}: {contents}")),
                 });
             }
         }
@@ -1832,5 +1972,115 @@ let g = user.age ?? 1 + 1"#,
         // Two in a row differ.
         let two = play_seeded("  let a = uuid\n  let b = uuid\n  expect a != b", &inbox(), 1).unwrap();
         assert_ne!(two[0], two[1]);
+    }
+
+    fn play_in(folder: &Path, lines: &str) -> Result<Vec<Option<String>>, Problem> {
+        play_with(folder, lines, &[])
+    }
+
+    fn play_with(folder: &Path, lines: &str, secrets: &[Vars]) -> Result<Vec<Option<String>>, Problem> {
+        let file = test_lang::parse(&format!("test \"t\" {{\n{lines}\n}}\n"))
+            .unwrap_or_else(|errors| panic!("{}", errors[0].pointed()));
+        let mut scope = Scope::new(1, "t", &folder.join("t.slate")).hiding(secrets);
+        let tree = Tree { nodes: Vec::new() };
+        let mut fetch = || Ok(tree.clone());
+        let mut said = Vec::new();
+        for line in &file.tests[0].lines {
+            if let test_lang::Action::Value(eval) = &line.action {
+                said.push(match scope.run(&eval.statement, &eval.code, &mut fetch)? {
+                    Done::Shown(shown) => shown,
+                    Done::Play(step, shown) => Some(format!("{} {shown}", step.describe())),
+                    Done::Save { name, contents, .. } => Some(format!("{name}: {contents}")),
+                });
+            }
+        }
+        Ok(said)
+    }
+
+    #[test]
+    fn files_are_read_beside_the_test_as_json_csv_and_text() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("users.json"), r#"[{"name": "Ann"}, {"name": "Bo"}]"#).unwrap();
+        std::fs::write(dir.path().join("users.csv"), "name,age\nAnn,3\n").unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hello\n").unwrap();
+        let said = play_in(
+            dir.path(),
+            "let a = file json \"users.json\"\nlet b = file csv \"users.csv\"\nlet c = file text \"note.txt\"\n\
+             expect a[1].name == \"Bo\"\nexpect b[0].age == \"3\"\nexpect c == \"hello\"",
+        )
+        .unwrap();
+        assert_eq!(said[0].as_deref(), Some(r#"[{name: "Ann"}, {name: "Bo"}]"#));
+        assert_eq!(said[2].as_deref(), Some(r#""hello""#));
+    }
+
+    #[test]
+    fn a_file_that_is_missing_or_wrong_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bad.json"), "{").unwrap();
+        std::fs::write(dir.path().join("big.txt"), vec![b'a'; (FILE_MOST + 1) as usize]).unwrap();
+        let said = |lines: &str| play_in(dir.path(), lines).expect_err("a problem").message;
+        assert!(said("let a = file json \"nope.json\"").contains("no such file"));
+        assert!(said("let a = file json \"bad.json\"").contains("isn't JSON"));
+        assert!(said("let a = file text \"big.txt\"").contains("1024 KiB"));
+    }
+
+    #[test]
+    fn env_reads_the_runs_environment_with_a_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = play_in(
+            dir.path(),
+            "let a = env(\"CARGO_PKG_NAME\")\nlet b = env(\"SLATE_NO_SUCH_VARIABLE\", \"fallback\")\n\
+             let c = env(\"SLATE_NO_SUCH_VARIABLE\", 3 + 4)",
+        )
+        .unwrap();
+        assert_eq!(said[0].as_deref(), Some("\"slate-cli\""));
+        assert_eq!(said[1].as_deref(), Some("\"fallback\""));
+        assert_eq!(said[2].as_deref(), Some("7"));
+        let missing = play_in(dir.path(), "let a = env(\"SLATE_NO_SUCH_VARIABLE\")").expect_err("a problem");
+        assert!(missing.message.contains("isn't set"), "{}", missing.message);
+    }
+
+    #[test]
+    fn log_puts_the_whole_value_in_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = play_in(dir.path(), "let a = [1, 2]\nlog a\nlog a[0] + 1").unwrap();
+        assert_eq!(said[1].as_deref(), Some("[1, 2]"));
+        assert_eq!(said[2].as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn save_writes_json_csv_and_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = play_in(
+            dir.path(),
+            "let rows = [{name: \"Ann, A\", n: 1}, {name: \"Bo\"}]\nsave rows to \"rows.json\"\n\
+             save rows to \"rows.csv\"\nsave [\"a\", \"b\"] to \"lines.txt\"",
+        )
+        .unwrap();
+        assert!(said[1].as_deref().unwrap().starts_with("rows.json: [\n  {\n    \"name\": \"Ann, A\""));
+        assert_eq!(said[2].as_deref(), Some("rows.csv: name,n\n\"Ann, A\",1\nBo,\n"));
+        assert_eq!(said[3].as_deref(), Some("lines.txt: a\nb\n"));
+        let wrong = play_in(dir.path(), "save {a: 1} to \"x.csv\"").expect_err("a problem");
+        assert!(wrong.message.contains("list of records"), "{}", wrong.message);
+    }
+
+    #[test]
+    fn save_masks_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let vars = Vars(
+            [(
+                "token".to_owned(),
+                crate::config::Var {
+                    env: "TOKEN".into(),
+                    secret: true,
+                    description: None,
+                    value: Some(crate::config::Set { value: "hunter2".into(), from: crate::config::Source::Flag }),
+                },
+            )]
+            .into(),
+        );
+        let said = play_with(dir.path(), "save {key: \"x hunter2 y\"} to \"k.json\"", &[vars]).unwrap();
+        assert!(said[0].as_deref().unwrap().contains("x *** y"), "{said:?}");
+        assert!(!said[0].as_deref().unwrap().contains("hunter2"));
     }
 }

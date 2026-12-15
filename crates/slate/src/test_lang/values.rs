@@ -13,6 +13,9 @@
 //! let open = mail | filter .unread > 0 | sort by .subject | map .subject
 //! let users = shell json "scripts/users.sh"   also csv (records from the header) and text
 //! let r = shell result "exit 3" env { A: 1 } input users timeout 2m   {code, stdout, stderr}
+//! let rows = file csv "fixtures/users.csv"   also json and text, from the test file's folder
+//! let key = env("API_KEY", "none")       a variable of the run's environment, with a default
+//! log rows | count                       into the report; save rows to "rows.json" (.csv, .txt)
 //! let user = random users                one of a list; random between 1 and 6
 //! let due = now + 3d | format "yyyy-MM-dd"   a date-time, plus or minus a span (ms s m h d w)
 //! let id = uuid                          random email, random name, random text 12, random digits 6
@@ -102,6 +105,14 @@ pub enum Expr {
     Duration(i64),
     /// `random email`, `random text 12`, ...: made-up text from the run's seed.
     Fake(Fake),
+    /// `file json "path"`: a file beside the test, read as JSON, CSV or text.
+    File {
+        format: Format,
+        path: String,
+    },
+    /// `env("NAME")`, or `env("NAME", default)`: a variable of the run's
+    /// environment, the default when it isn't set.
+    Env(String, Option<Box<Expr>>),
 }
 
 /// Made-up text a test can ask for.
@@ -285,11 +296,33 @@ pub enum Statement {
     Type(Expr),
     /// `set sel to value`.
     Set { node: Target, value: Expr },
+    /// `log value`: into the report.
+    Log(Expr),
+    /// `save value to "name.json"`: a file in the run's folder; `.csv` and
+    /// `.txt` too.
+    Save { value: Expr, name: String },
+}
+
+/// What a `save` may be named: a file name ending in `.json`, `.csv` or `.txt`.
+pub(super) const SAVE_EXTENSIONS: &[&str] = &["json", "csv", "txt"];
+
+/// A `save`'s name as written, or why it can't name a file.
+pub fn check_save_name(name: &str) -> Result<(), String> {
+    let fine = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ');
+    let stem = SAVE_EXTENSIONS.iter().find_map(|extension| name.strip_suffix(&format!(".{extension}")));
+    match stem {
+        None => Err(format!("{name:?} should end in .json, .csv or .txt, like save users to \"users.json\"")),
+        Some(stem) if stem.is_empty() || stem.starts_with('.') || !stem.chars().all(fine) => {
+            Err(format!("{name:?} can't name a file: use letters, digits, spaces, '-', '_' and '.', not first"))
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 /// Names that read as something else.
 const RESERVED: &[&str] = &[
     "it", "true", "false", "text", "number", "count", "node", "find", "shell", "random", "null", "now", "uuid", "date",
+    "file", "env",
 ];
 
 /// Whether a name is the language's own, so no variable can have it.
@@ -355,7 +388,13 @@ pub(super) fn starts_value(cursor: &mut Cursor, names: &Names) -> bool {
     let next = cursor.peek_word();
     let value = match next {
         Some(word) if names.has(word) => true,
-        Some("true" | "false" | "null" | "find" | "shell" | "random" | "now" | "uuid" | "date") => true,
+        Some("true" | "false" | "null" | "find" | "shell" | "random" | "now" | "uuid" | "date" | "file") => true,
+        Some("env") => {
+            cursor.eat("env");
+            let call = cursor.eat_mark("(");
+            cursor.rewind(at);
+            call
+        }
         Some("node") => {
             cursor.eat("node");
             let call = cursor.eat_mark("(");
@@ -538,6 +577,26 @@ fn primary(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
             let command = cursor.string("the command in quotes, like shell json \"scripts/users.sh\"")?;
             return shell_options(cursor, place, format, command);
         }
+        "file" => {
+            let format_at = cursor.here();
+            let format = match cursor.word("json, csv or text, like file json \"users.json\"")? {
+                "json" => Format::Json,
+                "csv" => Format::Csv,
+                "text" => Format::Text,
+                other => {
+                    return Err(cursor.error_at(format_at, format!("a file is read as json, csv or text, not {other}")));
+                }
+            };
+            let path = cursor.string("the file's path in quotes, like file json \"users.json\"")?;
+            return Ok(Expr::File { format, path });
+        }
+        "env" if cursor.eat_mark("(") => {
+            let name = cursor.string("the variable's name in quotes, like env(\"HOME\")")?;
+            let default = if cursor.eat_mark(",") { Some(Box::new(expr(cursor, place)?)) } else { None };
+            cursor.expect_mark(")")?;
+            return Ok(Expr::Env(name, default));
+        }
+        "env" => return Err(cursor.expected("env(\"NAME\"), or env(\"NAME\", default)")),
         "now" => return Ok(Expr::Now),
         "uuid" => return Ok(Expr::Uuid),
         "date" => return Ok(Expr::Date(Box::new(unary(cursor, place)?))),
@@ -820,6 +879,8 @@ impl Expr {
                 low.reads_tree() || high.reads_tree()
             }
             Expr::Pipe(value, stages) => value.reads_tree() || stages.iter().any(Stage::reads_tree),
+            Expr::File { .. } => false,
+            Expr::Env(_, default) => default.as_deref().is_some_and(Expr::reads_tree),
         }
     }
 }
@@ -1153,5 +1214,38 @@ mod tests {
         assert!(!starts("button \"Send\""));
         assert!(!starts("text(#a) == \"x\""));
         assert!(!starts("node \"x\""));
+    }
+
+    #[test]
+    fn reads_files_and_env() {
+        assert_eq!(
+            read("file json \"users.json\"", &[]).unwrap(),
+            Expr::File { format: Format::Json, path: "users.json".into() }
+        );
+        assert_eq!(
+            read("file csv \"a/b.csv\" | count", &[]).unwrap(),
+            Expr::Pipe(Box::new(Expr::File { format: Format::Csv, path: "a/b.csv".into() }), vec![Stage::Count])
+        );
+        assert_eq!(read("env(\"HOME\")", &[]).unwrap(), Expr::Env("HOME".into(), None));
+        assert_eq!(
+            read("env(\"PORT\", 80)", &[]).unwrap(),
+            Expr::Env("PORT".into(), Some(Box::new(Expr::Number(80.))))
+        );
+        let error = read("file result \"a\"", &[]).unwrap_err();
+        assert!(error.message.contains("json, csv or text"), "{}", error.message);
+        let error = read("file json users", &["users"]).unwrap_err();
+        assert!(error.message.contains("path in quotes"), "{}", error.message);
+        assert!(read("env", &[]).unwrap_err().message.contains("env(\"NAME\")"));
+        assert!(read("env(HOME)", &[]).is_err());
+    }
+
+    #[test]
+    fn a_saved_files_name_ends_in_json_csv_or_txt() {
+        for name in ["a.json", "my file.csv", "x-1_2.txt"] {
+            assert!(check_save_name(name).is_ok(), "{name}");
+        }
+        for name in ["a", "a.png", ".json", ".hidden.json", "dir/a.json", "a:b.json"] {
+            assert!(check_save_name(name).is_err(), "{name}");
+        }
     }
 }

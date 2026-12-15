@@ -431,3 +431,30 @@ fn value_line_problems() {
     let error = self::error("  let n = [1, 2] | wiggle");
     assert_eq!(error.column, 20);
 }
+
+#[test]
+fn log_and_save_read_as_value_lines() {
+    let file = parse(
+        "test \"t\" {\n  let users = file json \"users.json\"\n  log users[0]\n  save users to \"users ${users[0].id}.json\"\n}\n",
+    )
+    .unwrap_or_else(|errors| panic!("{}", errors[0].pointed()));
+    let lines = &file.tests[0].lines;
+    let Action::Value(log) = &lines[1].action else { panic!("a value line: {:?}", lines[1].action) };
+    assert!(matches!(log.statement, values::Statement::Log(_)));
+    let Action::Fill(fill) = &lines[2].action else { panic!("a fill: {:?}", lines[2].action) };
+    let Action::Value(save) = &*fill.action else { panic!("a value line") };
+    assert!(matches!(&save.statement, values::Statement::Save { name, .. } if name.ends_with(".json")));
+}
+
+#[test]
+fn log_and_save_say_what_is_wrong() {
+    assert!(error("log").message.contains("a value"), "log needs a value");
+    let said = error("let a = 1\nsave a \"a.json\"").message;
+    assert!(said.contains("to"), "{said}");
+    let said = error("let a = 1\nsave a to \"a.png\"").message;
+    assert!(said.contains(".json, .csv or .txt"), "{said}");
+    let said = error("let a = 1\nsave a to \"../a.json\"").message;
+    assert!(said.contains("can't name a file"), "{said}");
+    let said = error("let file = 1").message;
+    assert!(said.contains("language's own"), "{said}");
+}

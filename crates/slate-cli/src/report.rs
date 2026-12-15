@@ -229,6 +229,8 @@ pub enum SavedKind {
     Menus,
     /// A recording, GIF or MP4.
     Video,
+    /// A file a `save` line wrote: JSON, CSV or text.
+    Data,
 }
 
 impl Saved {
