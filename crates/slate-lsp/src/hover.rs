@@ -72,6 +72,9 @@ fn value_word(text: &str, byte: usize) -> Option<(String, (usize, usize))> {
     if word == "env" && after.starts_with('(') {
         return Some((stages::ENV.to_owned(), (start, end)));
     }
+    if word == "node" && after.starts_with('(') {
+        return Some((stages::NODE.to_owned(), (start, end)));
+    }
     if word == "for" && text.trim_start().starts_with("test ") && text[..start].matches('"').count() >= 2 {
         return Some((stages::ROWS.to_owned(), (start, end)));
     }
@@ -275,6 +278,18 @@ mod tests {
         assert!(said(2, "env").contains("run's environment"), "env");
         assert!(said(3, "log").starts_with("**log value**"), "log");
         assert!(said(4, "save").starts_with("**save value"), "save");
+    }
+
+    #[test]
+    fn node_says_what_fields_it_has() {
+        let source = "test \"t\" {\n  let slider = node(#volume)\n}\n";
+        let line = source.lines().nth(1).unwrap();
+        let (said, range) = hover(source, 1, line.find("node").unwrap(), &mut app()).unwrap();
+        assert!(said.starts_with("**node(selector)**"), "{said}");
+        for field in ["`.frame`", "`.center`", "`.x`", "`.width`", "`.enabled`"] {
+            assert!(said.contains(field), "{field} in {said}");
+        }
+        assert_eq!(&line[range.0..range.1], "node");
     }
 
     #[test]

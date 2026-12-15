@@ -66,6 +66,38 @@ pub const NULL: &str = "**null**: no value, as JSON has it. It equals only `null
 pub const COALESCE: &str = "**a ?? b**: `b` when `a` is a missing field or `null`; without `??` a missing field stops \
                             the line.";
 
+/// What `node(sel)` gives: a node's fields, what each is, and the fields
+/// inside the ones that are records.
+pub const NODE_FIELDS: &[(&str, &str)] = &[
+    ("role", "its role, as text"),
+    ("id", "its accessibility id"),
+    ("label", "its label"),
+    ("value", "its value"),
+    ("text", "its value, else its label"),
+    ("hint", "its hint"),
+    ("checked", "whether it's checked"),
+    ("selected", "whether it's selected"),
+    ("expanded", "whether it's expanded"),
+    ("enabled", "whether it's enabled"),
+    ("focused", "whether it has focus"),
+    ("hidden", "whether it's hidden"),
+    ("frame", "{x, y, width, height}, in window points from its top left"),
+    ("x", "its frame's left edge, in window points"),
+    ("y", "its frame's top edge, in window points"),
+    ("width", "its frame's width, in points"),
+    ("height", "its frame's height, in points"),
+    ("center", "{x, y}, its frame's middle, in window points"),
+];
+/// The fields of a node's `.frame` and `.center`.
+pub const FRAME_FIELDS: &[&str] = &["x", "y", "width", "height"];
+pub const CENTER_FIELDS: &[&str] = &["x", "y"];
+
+pub const NODE: &str = "**node(selector)**: the one node the selector finds, read as the line plays. Its fields: \
+`.role`, `.id`, `.label`, `.value`, `.text` (its value, else its label), `.hint`, `.checked`, `.selected`, `.expanded`, \
+`.enabled`, `.focused`, `.hidden`, and its frame: `.frame` is `{x, y, width, height}` and `.center` is `{x, y}`, in \
+window points from its top left; `.x`, `.y`, `.width` and `.height` read one of them as a number: \
+`expect node(#panel).width > 300`.";
+
 /// What hovering a stage's word shows.
 pub fn stage_about(word: &str) -> Option<String> {
     let (name, _, about) = STAGES.iter().find(|(name, ..)| name.split(' ').next() == Some(word))?;
