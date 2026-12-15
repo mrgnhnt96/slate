@@ -24,6 +24,18 @@ toml = "1"
 # feature brings aws-lc-rs, a C build). No gzip.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+# A simulator's touches go to its idb_companion over gRPC on a Unix socket,
+# one connection a run: tonic's client only (no server, no TLS), idb's
+# messages written out with prost's derives (no protoc), and a runtime with
+# one thread so the connection notices at once when the companion goes away.
+tonic = { version = "0.14", default-features = false, features = ["channel"] }
+tonic-prost = "0.14"
+prost = "0.14"
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time"] }
+tokio-stream = { version = "0.1", default-features = false }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+http = "1"
 
 [dev-dependencies]
 # A certificate for the local TLS server the https tests talk to.
