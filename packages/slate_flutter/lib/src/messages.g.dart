@@ -146,6 +146,49 @@ class AppInfo {
   }
 }
 
+/// Where the Flutter view's top left is on the screen, in physical pixels.
+class ViewOrigin {
+  ViewOrigin({required this.x, required this.y});
+
+  double x;
+
+  double y;
+
+  List<Object?> _toList() {
+    return <Object?>[x, y];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static ViewOrigin decode(Object result) {
+    result as List<Object?>;
+    return ViewOrigin(x: result[0]! as double, y: result[1]! as double);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! ViewOrigin || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(x, other.x) && _deepEquals(y, other.y);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'ViewOrigin(x: $x, y: $y)';
+  }
+}
+
 class _PigeonCodec extends StandardMessageCodec {
   const _PigeonCodec();
   @override
@@ -155,6 +198,9 @@ class _PigeonCodec extends StandardMessageCodec {
       buffer.putInt64(value);
     } else if (value is AppInfo) {
       buffer.putUint8(129);
+      writeValue(buffer, value.encode());
+    } else if (value is ViewOrigin) {
+      buffer.putUint8(130);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -166,6 +212,8 @@ class _PigeonCodec extends StandardMessageCodec {
     switch (type) {
       case 129:
         return AppInfo.decode(readValue(buffer)!);
+      case 130:
+        return ViewOrigin.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
     }
@@ -245,5 +293,27 @@ class SlateHostApi {
       isNullValid: true,
     );
     return pigeonVar_replyValue as String?;
+  }
+
+  /// Where the app's Flutter view is on the screen, so a tap the OS sends
+  /// lands where a node is. Android: the FlutterView's place on the screen.
+  /// iOS: the Flutter view controller's view in its window, which fills the
+  /// screen. Null when there's no view yet.
+  Future<ViewOrigin?> viewOrigin() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.slate_flutter.SlateHostApi.viewOrigin$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as ViewOrigin?;
   }
 }

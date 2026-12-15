@@ -115,6 +115,16 @@ test('colours shell options', async () => {
   }
 });
 
+test('colours like a finger, back and home', async () => {
+  const said = tokens(await grammar(), 'test "t" {\n  tap #allow like a finger\n  back\n  home\n}');
+  for (const word of ['like', 'finger']) {
+    assert.ok(said.some((line) => new RegExp(`^${word}: .*keyword`).test(line)), said.join('\n'));
+  }
+  for (const word of ['back', 'home']) {
+    assert.ok(said.some((line) => new RegExp(`^${word}: .*step`).test(line)), said.join('\n'));
+  }
+});
+
 test('colours file, env, log and save', async () => {
   const said = tokens(
     await grammar(),

@@ -2,6 +2,7 @@ import 'dart:ui' show SemanticsRole;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:slate_flutter/src/driver.dart';
 import 'package:slate_flutter/src/target.dart';
 
 import 'helpers.dart';
@@ -39,7 +40,23 @@ void main() {
     expect(send.describe(), 'Button "Send" (id "send") at 10,20');
 
     final tree = await driver.tree();
-    expect(tree['window'], {'width': 800.0, 'height': 600.0, 'scale': tester.view.devicePixelRatio});
+    expect(tree['window'], {
+      'x': 0.0,
+      'y': 0.0,
+      'width': 800.0,
+      'height': 600.0,
+      'scale': tester.view.devicePixelRatio,
+    });
+    driver.dispose();
+
+    // A view lower on the screen says where, in points.
+    final scale = tester.view.devicePixelRatio;
+    final placed = SlateDriver(frame: () => tester.pump(), origin: () async => Offset(0, 24 * scale))..start();
+    expect((await placed.tree())['window'], containsPair('y', 24.0));
+    placed.dispose();
+    final broken = SlateDriver(frame: () => tester.pump(), origin: () async => throw StateError('no view'))..start();
+    expect((await broken.tree())['window'], containsPair('x', 0.0));
+    broken.dispose();
     final root = (tree['nodes'] as List).single as Map;
     expect(root['frame'], {'x': 0.0, 'y': 0.0, 'width': 800.0, 'height': 600.0});
     driver.dispose();

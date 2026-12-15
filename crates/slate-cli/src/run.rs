@@ -1605,11 +1605,11 @@ fn sent(step: &Step, test_file: &Path) -> Step {
 fn prepare(client: &Client, test: &Test, dir: &Path) -> Result<(Info, Option<(usize, Problem)>), Problem> {
     let info = client.info().map_err(Problem::from)?;
     std::fs::create_dir_all(dir).map_err(|error| Problem::error(format!("making {}: {error}", dir.display())))?;
-    Ok((info.clone(), refused(&info, test).err()))
+    Ok((info.clone(), refused(&info, test, client.touch().is_some()).err()))
 }
 
 /// The first of the test's lines with a step the app can't play, and why.
-fn refused(info: &Info, test: &Test) -> Result<(), (usize, Problem)> {
+fn refused(info: &Info, test: &Test, touch: bool) -> Result<(), (usize, Problem)> {
     for (index, line) in test.lines.iter().enumerate() {
         // A block's or a called function's steps are its line's.
         for item in test.leaves(std::slice::from_ref(line)) {
@@ -1627,7 +1627,7 @@ fn refused(info: &Info, test: &Test) -> Result<(), (usize, Problem)> {
                 Item::Step(step) => Some(step),
                 _ => None,
             }) {
-                remote::check_form(info, step).map_err(|problem| (index + 1, problem))?;
+                remote::check_form(info, step, touch).map_err(|problem| (index + 1, problem))?;
             }
         }
     }

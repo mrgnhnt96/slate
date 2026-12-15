@@ -1,8 +1,12 @@
 package dev.slate.slate_flutter
 
+import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.view.View
+import android.view.ViewGroup
+import io.flutter.embedding.android.FlutterView
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -19,6 +23,9 @@ class SlateFlutterPlugin :
     ActivityAware,
     SlateHostApi {
     private var context: Context? = null
+
+    /** The activity the app shows, for where its Flutter view is on the screen. */
+    private var activity: Activity? = null
 
     /** Whether the launch intent has been read; it's read once, from the first activity. */
     private var read = false
@@ -44,6 +51,7 @@ class SlateFlutterPlugin :
      * `onNewIntent` or another activity, never change it.
      */
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
+        activity = binding.activity
         if (read) return
         val intent = binding.activity.intent
         val launched = intent?.getStringExtra(TOKEN_EXTRA)
@@ -51,11 +59,36 @@ class SlateFlutterPlugin :
         answer(launched)
     }
 
-    override fun onDetachedFromActivityForConfigChanges() {}
+    override fun onDetachedFromActivityForConfigChanges() {
+        activity = null
+    }
 
-    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {}
+    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
+        activity = binding.activity
+    }
 
-    override fun onDetachedFromActivity() {}
+    override fun onDetachedFromActivity() {
+        activity = null
+    }
+
+    /** The FlutterView's top left on the screen, in pixels. */
+    override fun viewOrigin(): ViewOrigin? {
+        val root = activity?.window?.decorView ?: return null
+        val view = flutterView(root) ?: return null
+        val place = IntArray(2)
+        view.getLocationOnScreen(place)
+        return ViewOrigin(x = place[0].toDouble(), y = place[1].toDouble())
+    }
+
+    private fun flutterView(view: View): View? {
+        if (view is FlutterView) return view
+        if (view is ViewGroup) {
+            for (index in 0 until view.childCount) {
+                flutterView(view.getChildAt(index))?.let { return it }
+            }
+        }
+        return null
+    }
 
     override fun launchToken(callback: (Result<String?>) -> Unit) {
         if (read) callback(Result.success(token)) else waiting.add(callback)

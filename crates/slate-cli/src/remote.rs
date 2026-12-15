@@ -23,10 +23,11 @@ use slate::steps::{Edge, POLL, Place, Scroll, Step, Until};
 use slate::tree::{Node, Target, Tree};
 use slate::wire::Info;
 
-use crate::client::Client;
+use crate::client::{Client, Failure};
 use crate::connect::{Connection, connections_dir};
 use crate::report::{Exit, Problem, SavedKind};
 use crate::shoot::to_points;
+use crate::touch;
 use crate::{ActArgs, ShotArgs, TreeArgs};
 
 /// The steps that aren't act forms, and the command or step to use instead.
@@ -121,6 +122,12 @@ pub fn check_act(body: &Value) -> Result<(), String> {
 /// Sends one act, a selector picked against the tree first. A `stale`
 /// answer to a picked `ref` reads the tree and picks once more.
 pub fn act(client: &Client, body: &Value) -> Result<Value, Problem> {
+    send(client, body)?.map_err(Problem::from)
+}
+
+/// [`act`], with the server's answer apart from what went wrong before it
+/// was asked, so a refusal can be told from a failure.
+fn send(client: &Client, body: &Value) -> Result<Result<Value, Failure>, Problem> {
     check_act(body)?;
     let picked = selectors(body)? > 0;
     for attempt in 0..2 {
@@ -130,10 +137,30 @@ pub fn act(client: &Client, body: &Value) -> Result<Value, Problem> {
         }
         match client.act(&sent) {
             Err(failure) if picked && attempt == 0 && failure.code() == Some("stale") => continue,
-            result => return result.map_err(Problem::from),
+            result => return Ok(result),
         }
     }
     unreachable!("the second attempt returns")
+}
+
+/// Plays a gesture through the app, or through the OS when the app can't:
+/// it doesn't do the gesture's form at all, or turns it down without
+/// running it (see [`touch::falls_back`]). Without OS touches, the app's
+/// answer stands.
+fn gesture(client: &Client, info: &Info, step: &Step, body: &Value) -> Result<(), Problem> {
+    let os = client.touch().filter(|_| touch::can_play(step));
+    if let Some(os) = os
+        && step.act_form().is_some_and(|form| !info.does(form))
+    {
+        return touch::play(client, os, step);
+    }
+    match send(client, body)? {
+        Ok(_) => Ok(()),
+        Err(failure) => match os {
+            Some(os) if touch::falls_back(step, &failure) => touch::play(client, os, step),
+            _ => Err(failure.into()),
+        },
+    }
 }
 
 /// Waits for what `until` waits for. A node by id, or by role and label,
@@ -197,10 +224,26 @@ pub fn shot(client: &Client) -> Result<RgbaImage, Problem> {
 /// Checks before anything plays that the server does a step's act form,
 /// and that the step's selectors can be sent as refs. A server that can't
 /// play a step can't run the test: that's an error, not a failure.
-pub fn check_form(info: &Info, step: &Step) -> Result<(), Problem> {
+///
+/// `touch` says whether the connection can touch the device with the OS. A
+/// step `like a finger`, `back` or `home` needs that; with it, a gesture the
+/// app doesn't do goes to the OS instead.
+pub fn check_form(info: &Info, step: &Step, touch: bool) -> Result<(), Problem> {
+    if step.os() {
+        if touch {
+            return Ok(());
+        }
+        return Err(Problem::error(format!(
+            "{} goes to the phone's OS: it needs a connection made with slate connect --android",
+            step.describe()
+        )));
+    }
     let Some(form) = step.act_form() else {
         return Ok(());
     };
+    if touch && !info.does(form) && touch::can_play(step) {
+        return Ok(());
+    }
     if let Step::Scroll(scroll) = step {
         if by_pages(info, scroll) {
             // Its selectors, `until`'s too, are picked here against the tree.
@@ -226,6 +269,15 @@ pub fn check_form(info: &Info, step: &Step) -> Result<(), Problem> {
 pub fn play_step(client: &Client, info: &Info, step: &Step, out: &Path) -> Result<Vec<(SavedKind, PathBuf)>, Problem> {
     let path = |name: &str, extension: &str| out.join(format!("{name}.{extension}"));
     match step {
+        _ if step.os() => {
+            let os = client.touch().ok_or_else(|| {
+                Problem::error(format!(
+                    "{} needs a phone connection made with slate connect --android",
+                    step.describe()
+                ))
+            })?;
+            touch::play(client, os, step)?;
+        }
         Step::Scroll(scroll) if by_pages(info, scroll) => scroll_pages(client, info, scroll)?,
         Step::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
         Step::Until(wanted) => until(client, wanted)?,
@@ -252,7 +304,7 @@ pub fn play_step(client: &Client, info: &Info, step: &Step, out: &Path) -> Resul
         }
         _ => {
             let body = serde_json::to_value(step).map_err(|error| Problem::error(error.to_string()))?;
-            act(client, &body)?;
+            gesture(client, info, step, &body)?;
         }
     }
     Ok(Vec::new())
@@ -903,12 +955,97 @@ mod tests {
         let flutter: Info = serde_json::from_value(fake::info(&["press", "scroll_node", "show"])).unwrap();
         let gpui: Info = serde_json::from_value(fake::info(&["press", "scroll"])).unwrap();
         let until = scroll(json!({"node": "list", "until": {"select": "#row-9"}}));
-        check_form(&flutter, &until).unwrap();
-        check_form(&flutter, &scroll(json!({"node": "list", "to": "top"}))).unwrap();
-        let problem = check_form(&flutter, &scroll(json!({"x": 1, "y": 2, "dy": 40}))).unwrap_err();
+        check_form(&flutter, &until, false).unwrap();
+        check_form(&flutter, &scroll(json!({"node": "list", "to": "top"})), false).unwrap();
+        let problem = check_form(&flutter, &scroll(json!({"x": 1, "y": 2, "dy": 40})), false).unwrap_err();
         assert!(problem.message.contains("doesn't scroll at a point; scroll over a node"), "{problem}");
-        check_form(&gpui, &scroll(json!({"x": 1, "y": 2, "dy": 40}))).unwrap();
-        assert!(check_form(&gpui, &until).unwrap_err().message.contains("in until"), "the server waits for it");
+        check_form(&gpui, &scroll(json!({"x": 1, "y": 2, "dy": 40})), false).unwrap();
+        assert!(check_form(&gpui, &until, false).unwrap_err().message.contains("in until"), "the server waits for it");
+    }
+
+    fn step(json: Value) -> Step {
+        slate::steps::parse(&format!("[{json}]")).unwrap().remove(0)
+    }
+
+    /// A Flutter-like server that turns each act down with `code`, and a
+    /// client for it with OS touches.
+    fn refusing(code: &'static str) -> (Fake, Client, touch::fake::Adb) {
+        let fake = Fake::start(move |request| match request.line().as_str() {
+            "GET /info" => Reply::json(200, fake::info(&["press", "long_press", "scroll_node"])),
+            "GET /tree" => Reply::json(200, fake::tree()),
+            "POST /act" => Reply::error(if code == "unsupported" { 501 } else { 422 }, code, "turned down"),
+            _ => Reply::error(404, "no_endpoint", "no"),
+        });
+        let (android, adb) = touch::fake::android();
+        let client = Client::new(fake.port, "t").with_touch(std::sync::Arc::new(android));
+        (fake, client, adb)
+    }
+
+    #[test]
+    fn a_gesture_the_app_turns_down_goes_to_the_os() {
+        for code in ["unsupported", "no_action", "out_of_view"] {
+            let (fake, client, adb) = refusing(code);
+            let info = client.info().unwrap();
+            play_step(&client, &info, &step(json!({"press": "send"})), Path::new("unused")).unwrap();
+            assert_eq!(acts(&fake), [r#"{"press":"send"}"#], "the app was asked first");
+            // send's middle, (60, 40) points, three pixels each.
+            assert_eq!(touch::fake::inputs(&adb), ["input tap 180 120"], "{code}");
+        }
+    }
+
+    #[test]
+    fn a_gesture_the_app_may_have_run_isnt_sent_again() {
+        for code in ["failed", "disabled", "no_node"] {
+            let (_fake, client, adb) = refusing(code);
+            let info = client.info().unwrap();
+            let problem = play_step(&client, &info, &step(json!({"press": "send"})), Path::new("unused")).unwrap_err();
+            assert!(problem.message.contains("turned down"), "{problem}");
+            assert_eq!(touch::fake::inputs(&adb), Vec::<String>::new(), "{code}");
+        }
+        // Without OS touches, a refusal stands.
+        let (fake, _, _) = refusing("no_action");
+        let client = Client::new(fake.port, "t");
+        let info = client.info().unwrap();
+        let problem = play_step(&client, &info, &step(json!({"press": "send"})), Path::new("unused")).unwrap_err();
+        assert!(problem.message.contains("no_action"), "{problem}");
+    }
+
+    #[test]
+    fn a_gesture_the_app_doesnt_do_and_a_finger_go_straight_to_the_os() {
+        let (fake, client, adb) = refusing("unsupported");
+        let info = client.info().unwrap();
+        let out = Path::new("unused");
+        play_step(&client, &info, &step(json!({"click": "inbox"})), out).unwrap();
+        play_step(&client, &info, &step(json!({"long_press": {"node": "send", "os": true}})), out).unwrap();
+        play_step(&client, &info, &step(json!("home")), out).unwrap();
+        assert_eq!(acts(&fake), Vec::<String>::new(), "the app has no click, and the rest asked for a finger");
+        assert_eq!(
+            touch::fake::inputs(&adb),
+            ["input tap 180 360", "input swipe 180 120 180 120 800", "input keyevent KEYCODE_HOME"]
+        );
+    }
+
+    #[test]
+    fn a_finger_or_back_needs_a_phone_connection() {
+        let flutter = Info { act: vec!["press".into(), "scroll_node".into()], ..Info::default() };
+        let back = step(json!("back"));
+        let problem = check_form(&flutter, &back, false).unwrap_err();
+        assert!(problem.message.contains("slate connect --android"), "{problem}");
+        check_form(&flutter, &back, true).unwrap();
+        let tap = step(json!({"click": {"node": "send", "os": true}}));
+        assert!(check_form(&flutter, &tap, false).is_err());
+        check_form(&flutter, &tap, true).unwrap();
+        // A click the app doesn't do goes to the OS when there is one.
+        let click = step(json!({"click": "send"}));
+        assert!(check_form(&flutter, &click, false).unwrap_err().message.contains("doesn't do click"));
+        check_form(&flutter, &click, true).unwrap();
+        // A finger can't right click, so that's still the app's to do.
+        let right = step(json!({"click": {"node": "send", "button": "right"}}));
+        assert!(check_form(&flutter, &right, true).is_err());
+        let fake = server(&["press"]);
+        let client = Client::new(fake.port, "t");
+        let problem = play_step(&client, &client.info().unwrap(), &back, Path::new("unused")).unwrap_err();
+        assert!(problem.message.contains("needs a phone connection"), "{problem}");
     }
 
     #[test]

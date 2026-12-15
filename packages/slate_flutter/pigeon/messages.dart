@@ -30,6 +30,14 @@ class AppInfo {
   String build;
 }
 
+/// Where the Flutter view's top left is on the screen, in physical pixels.
+class ViewOrigin {
+  ViewOrigin({required this.x, required this.y});
+
+  double x;
+  double y;
+}
+
 @HostApi()
 abstract class SlateHostApi {
   AppInfo appInfo();
@@ -46,4 +54,10 @@ abstract class SlateHostApi {
   /// `SLATE_PORT`, which Dart's `Platform.environment` can't see because
   /// it's empty on iOS. Android serves on a Unix socket and answers null.
   String? launchPort();
+
+  /// Where the app's Flutter view is on the screen, so a tap the OS sends
+  /// lands where a node is. Android: the FlutterView's place on the screen.
+  /// iOS: the Flutter view controller's view in its window, which fills the
+  /// screen. Null when there's no view yet.
+  ViewOrigin? viewOrigin();
 }

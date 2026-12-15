@@ -249,12 +249,62 @@ data class AppInfo (
     return "AppInfo(id=$id, name=$name, version=$version, build=$build)"
   }
 }
+
+/**
+ * Where the Flutter view's top left is on the screen, in physical pixels.
+ *
+ * Generated class from Pigeon that represents data sent in messages.
+ */
+data class ViewOrigin (
+  val x: Double,
+  val y: Double
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): ViewOrigin {
+      val x = pigeonVar_list[0] as Double
+      val y = pigeonVar_list[1] as Double
+      return ViewOrigin(x, y)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      x,
+      y,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as ViewOrigin
+    return MessagesPigeonUtils.deepEquals(this.x, other.x) && MessagesPigeonUtils.deepEquals(this.y, other.y)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.x)
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.y)
+    return result
+  }
+  override fun toString(): String {
+    return "ViewOrigin(x=$x, y=$y)"
+  }
+}
 private open class MessagesPigeonCodec : StandardMessageCodec() {
   override fun readValueOfType(type: Byte, buffer: ByteBuffer): Any? {
     return when (type) {
       129.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
           AppInfo.fromList(it)
+        }
+      }
+      130.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          ViewOrigin.fromList(it)
         }
       }
       else -> super.readValueOfType(type, buffer)
@@ -264,6 +314,10 @@ private open class MessagesPigeonCodec : StandardMessageCodec() {
     when (value) {
       is AppInfo -> {
         stream.write(129)
+        writeValue(stream, value.toList())
+      }
+      is ViewOrigin -> {
+        stream.write(130)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -289,6 +343,13 @@ interface SlateHostApi {
    * it's empty on iOS. Android serves on a Unix socket and answers null.
    */
   fun launchPort(): String?
+  /**
+   * Where the app's Flutter view is on the screen, so a tap the OS sends
+   * lands where a node is. Android: the FlutterView's place on the screen.
+   * iOS: the Flutter view controller's view in its window, which fills the
+   * screen. Null when there's no view yet.
+   */
+  fun viewOrigin(): ViewOrigin?
 
   companion object {
     /** The codec used by SlateHostApi. */
@@ -338,6 +399,21 @@ interface SlateHostApi {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
               listOf(api.launchPort())
+            } catch (exception: Throwable) {
+              MessagesPigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.slate_flutter.SlateHostApi.viewOrigin$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.viewOrigin())
             } catch (exception: Throwable) {
               MessagesPigeonUtils.wrapError(exception)
             }

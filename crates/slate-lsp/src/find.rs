@@ -25,6 +25,8 @@ const WORDS: &[&str] = &[
     "long",
     "press",
     "tap",
+    "like",
+    "finger",
     "focus",
     "type",
     "into",
@@ -300,6 +302,10 @@ mod tests {
         assert_eq!(found("  if #banner is visible within 2s {", "banner").unwrap(), "#banner = #banner");
         assert_eq!(found("  } else if count(row in #rows) > 2 {", "#rows").unwrap(), "row in #rows = row in #rows");
         assert_eq!(found("  } else {", "else"), None);
+        assert_eq!(found("  tap #allow like a finger", "allow").unwrap(), "#allow = #allow");
+        for word in ["like", "a", "finger"] {
+            assert_eq!(found("  tap #allow like a finger", word), None, "{word}");
+        }
     }
 
     #[test]

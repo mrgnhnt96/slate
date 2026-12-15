@@ -50,15 +50,25 @@ const Duration _maxTimeout = Duration(milliseconds: 120000);
 class SlateDriver {
   /// [frame] draws one frame and [pause] waits; tests pass the tester's
   /// pumps, since a widget test draws frames only when asked.
-  SlateDriver({ui.FlutterView? view, Future<void> Function()? frame, Future<void> Function(Duration)? pause})
-    : view = view ?? RendererBinding.instance.platformDispatcher.implicitView!,
-      _frame = frame ?? _drawFrame,
-      _pause = pause ?? Future<void>.delayed;
+  /// [origin] says where the view's top left is on the screen, in
+  /// physical pixels, or null when it can't; tests leave it out.
+  SlateDriver({
+    ui.FlutterView? view,
+    Future<void> Function()? frame,
+    Future<void> Function(Duration)? pause,
+    Future<ui.Offset?> Function()? origin,
+  }) : view = view ?? RendererBinding.instance.platformDispatcher.implicitView!,
+       _frame = frame ?? _drawFrame,
+       _pause = pause ?? Future<void>.delayed,
+       _origin = origin ?? _unplaced;
 
   /// The view the tree, points and shots belong to.
   final ui.FlutterView view;
   final Future<void> Function() _frame;
   final Future<void> Function(Duration) _pause;
+  final Future<ui.Offset?> Function() _origin;
+
+  static Future<ui.Offset?> _unplaced() async => null;
   SemanticsHandle? _semantics;
   int _rev = 0;
   String? _lastTree;
@@ -80,11 +90,28 @@ class SlateDriver {
 
   double get _scale => view.devicePixelRatio;
 
-  Map<String, Object?> get window => {
-    'width': view.physicalSize.width / _scale,
-    'height': view.physicalSize.height / _scale,
-    'scale': _scale,
-  };
+  /// The window as `GET /info` and `GET /tree` give it, in points: where
+  /// the view is on the screen, its size and its pixels per point.
+  Future<Map<String, Object?>> window() async {
+    final origin = await _locate();
+    return {
+      'x': origin.dx / _scale,
+      'y': origin.dy / _scale,
+      'width': view.physicalSize.width / _scale,
+      'height': view.physicalSize.height / _scale,
+      'scale': _scale,
+    };
+  }
+
+  /// The view's top left on the screen in pixels, or the screen's own when
+  /// the platform can't say.
+  Future<ui.Offset> _locate() async {
+    try {
+      return await _origin() ?? ui.Offset.zero;
+    } on Object {
+      return ui.Offset.zero;
+    }
+  }
 
   /// The tree as it is now. Until semantics have been built once, which
   /// takes a frame after [start], it draws one first.
@@ -103,7 +130,7 @@ class SlateDriver {
     return _rev;
   }
 
-  Map<String, Object?> info(AppInfo app) => {
+  Future<Map<String, Object?>> info(AppInfo app) async => {
     'protocol': protocolVersion,
     'server': serverName,
     'kit': 'flutter',
@@ -111,14 +138,14 @@ class SlateDriver {
     'app': {'id': app.id, 'name': app.name, 'version': app.version, 'build': app.build},
     'pid': pid,
     'mode': kReleaseMode ? 'release' : (kProfileMode ? 'profile' : 'debug'),
-    'window': window,
+    'window': await window(),
     'act': actForms,
   };
 
   /// `GET /tree`.
   Future<Map<String, Object?>> tree() async {
     final tree = await read();
-    return {'rev': _revOf(tree), 'window': window, ...tree.toJson()};
+    return {'rev': _revOf(tree), 'window': await window(), ...tree.toJson()};
   }
 
   /// `POST /act`: one step.

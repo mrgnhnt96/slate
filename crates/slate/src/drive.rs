@@ -93,6 +93,9 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
 /// takes as `POST /act` other than `menus`. Files to drop are named from
 /// `folder`.
 pub(crate) async fn act(handle: AnyWindowHandle, step: &Step, folder: &Path, cx: &mut AsyncApp) -> Result<(), String> {
+    if step.os() {
+        return Err(format!("{} goes to a phone's OS: it needs slate drive --to a phone connection", step.describe()));
+    }
     match step {
         Step::Menu(path) => choose_menu(path),
         Step::Press(target) => act::press(handle, target, cx).await,
@@ -114,7 +117,9 @@ pub(crate) async fn act(handle: AnyWindowHandle, step: &Step, folder: &Path, cx:
         | Step::Tree(_)
         | Step::Until(_)
         | Step::Expect(_)
-        | Step::Compare(_) => Err(format!("{} isn't something the app does", step.describe())),
+        | Step::Compare(_)
+        | Step::Back
+        | Step::Home => Err(format!("{} isn't something the app does", step.describe())),
     }
 }
 
@@ -391,7 +396,9 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
         | Step::Press(_)
         | Step::Focus(_)
         | Step::Expect(_)
-        | Step::Until(_) => {
+        | Step::Until(_)
+        | Step::Back
+        | Step::Home => {
             unreachable!("played by `play`")
         }
     }
