@@ -253,6 +253,11 @@ mod tests {
         assert_eq!(&source.lines().nth(1).unwrap()[range.0..range.1], "join");
         assert!(hover(source, 1, at("??"), &mut app()).unwrap().0.contains("missing field"));
         assert!(hover(source, 1, at("null"), &mut app()).unwrap().0.contains("no value"));
+        let source = "test \"t\" {\n  let due = now + 3d | format \"yyyy-MM-dd\"\n}\n";
+        let at = source.lines().nth(1).unwrap().find("format").unwrap();
+        let (said, range) = hover(source, 1, at, &mut app()).unwrap();
+        assert!(said.starts_with("**| format**") && said.contains("date-time"), "{said}");
+        assert_eq!(range, (at, at + "format".len()));
         let source = "test \"t\" {\n  let r = http post \"https://api.test\" body {a: 1}\n}\n";
         let (said, range) = hover(source, 1, 12, &mut app()).unwrap();
         assert!(said.starts_with("**http get|post"), "{said}");

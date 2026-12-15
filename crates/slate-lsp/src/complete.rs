@@ -508,7 +508,7 @@ mod tests {
             .into_iter()
             .map(|item| item.label)
             .collect();
-        for stage in ["filter", "keys", "join", "flatten", "round"] {
+        for stage in ["filter", "keys", "join", "flatten", "round", "format"] {
             assert!(found.contains(&stage.to_owned()), "{stage} in {found:?}");
         }
         assert!(!found.contains(&"button".to_owned()), "{found:?}");
