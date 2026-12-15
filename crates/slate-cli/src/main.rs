@@ -3,6 +3,7 @@
 //! Or connect to an app's built-in server (a Flutter app on a phone, a Mac
 //! app) and read and drive it over `docs/protocol.md`.
 
+mod bench;
 mod client;
 mod config;
 mod connect;
@@ -112,6 +113,21 @@ enum Command {
         #[command(subcommand)]
         command: DoctorCommand,
     },
+    /// Time how long things take on a device.
+    Bench {
+        #[command(subcommand)]
+        command: BenchCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BenchCommand {
+    /// Time the OS's touches on an Android device or iOS simulator, from the Mac: connecting, the first tap,
+    /// then taps, swipes, reading the screen, Back and Home, each --reps times, with p50 and p95. Back and
+    /// Home come last, as they leave the app in front.
+    ///
+    /// Example: slate bench os-taps --device emulator-5554 --json android.json
+    OsTaps(bench::OsTapsArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -373,6 +389,7 @@ fn main() -> ExitCode {
         Command::Act(args) => remote::act_command(&args).map(|()| Code::Pass),
         Command::Shot(args) => remote::shot_command(&args).map(|()| Code::Pass),
         Command::Doctor { command: DoctorCommand::Ids(args) } => doctor::ids(&args),
+        Command::Bench { command: BenchCommand::OsTaps(args) } => bench::os_taps(&args).map(|()| Code::Pass),
     };
     let code = match result {
         Ok(code) => code,
