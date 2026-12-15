@@ -265,7 +265,7 @@ slate: env iphone: not applied, so no test ran:
 
 ## The Mac
 
-On the Mac Slate only resets a permission to `not-asked`, with `tccutil reset <service> <bundle id>` and the service from the [table](#permissions). Every other state, and `not-asked` for `location` and `notifications` (which aren't `tccutil` services), is [not applied](#the-record): `the Mac reaches not-asked only, through tccutil`. A GPUI app's server has no `GET /permissions`, so on the Mac Slate doesn't check what the app declares, and the record says what `tccutil` did and isn't read back. An app that isn't a bundle with an id can't be reset, and is reported the same way.
+On the Mac Slate only resets a permission to `not-asked`, with `tccutil reset <service> <bundle id>` and the service from the [table](#permissions). Every other state, and `not-asked` for `location` and `notifications` (which aren't `tccutil` services), is [not applied](#the-record): `the Mac reaches not-asked only, through tccutil`. A GPUI app's server has no `GET /permissions`, so on the Mac Slate doesn't check what the app declares, and the record says what `tccutil` did and isn't read back. An app that isn't a bundle with an id can't be reset, and is reported the same way. `tccutil` also refuses a bundle id macOS doesn't know (`No such bundle identifier`): the app has to be a bundle registered with LaunchServices, in `/Applications` or `~/Applications` rather than a temp folder, and a bare binary such as `target/debug/examples/hello` is reported the same way. `scripts/prove-env-mac.sh` wraps the GPUI hello example in such a bundle and proves the states above.
 
 ## What Slate never does
 
