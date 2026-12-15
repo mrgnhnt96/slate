@@ -387,16 +387,17 @@ impl Tree {
     }
 
     /// Marks each node whose middle is out of view: outside the top nodes
-    /// (the window), or outside a scroll area it's in, scrolled out of it.
-    /// Other nodes don't clip what's in them, since a popover can draw
-    /// outside the node that holds it.
+    /// (the window), or outside a scroll area or web view it's in, scrolled
+    /// out of it. Other nodes don't clip what's in them, since a popover can
+    /// draw outside the node that holds it.
     pub fn mark_clipped(&mut self) {
         fn walk(nodes: &mut [Node], view: Option<Frame>) {
             for node in nodes {
                 node.clipped = view.is_some_and(|view| !view.contains(node.frame.center()));
+                let clips = scrolls(node) || same_role("WebArea", &node.role);
                 let inner = match view {
                     None if !node.frame.is_empty() => Some(node.frame),
-                    Some(view) if scrolls(node) && !node.frame.is_empty() => Some(view.intersect(&node.frame)),
+                    Some(view) if clips && !node.frame.is_empty() => Some(view.intersect(&node.frame)),
                     view => view,
                 };
                 walk(&mut node.children, inner);

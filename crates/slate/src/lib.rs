@@ -75,6 +75,9 @@ mod drive;
 #[cfg(all(feature = "gpui", target_os = "macos"))]
 mod native;
 
+#[cfg(all(feature = "gpui", target_os = "macos"))]
+mod page;
+
 #[cfg(feature = "gpui")]
 mod render;
 

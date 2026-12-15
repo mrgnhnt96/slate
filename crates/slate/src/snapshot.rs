@@ -10,14 +10,15 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::c_void;
 use std::rc::Rc;
 
 use block2::RcBlock;
-use objc::runtime::{BOOL, Class, Object, YES};
+use objc::runtime::{Object, YES};
 use objc::{class, msg_send, sel, sel_impl};
 
-use crate::mac::{NSPoint, NSRect, NSSize, View};
+use crate::mac::{NSPoint, NSRect, NSSize};
+use crate::page::{WebView, describe};
 use crate::render::Layer;
 
 type Id = *mut Object;
@@ -45,80 +46,6 @@ unsafe extern "C" {
 // A, with the colour already multiplied by the alpha.
 const RGBA_PREMULTIPLIED: u32 = 1 | (4 << 12);
 const INTERPOLATION_HIGH: i32 = 3;
-
-/// A web view the app hosts, and where it shows in the window.
-pub struct WebView {
-    view: Id,
-    /// In points from the window's top left.
-    frame: NSRect,
-    /// Its own alpha times its ancestors' up to GPUI's view.
-    opacity: f32,
-}
-
-impl View {
-    /// The web views laid over GPUI's view that show: not hidden, not
-    /// fully transparent and not empty. They come in the order AppKit draws
-    /// them, back first.
-    pub fn web_views(self) -> Vec<WebView> {
-        let Some(class) = Class::get("WKWebView") else {
-            // WebKit isn't loaded, so the app has no web view.
-            return Vec::new();
-        };
-        let mut found = Vec::new();
-        collect(self, self.id(), class, &mut found);
-        found
-    }
-}
-
-fn collect(gpui: View, parent: Id, class: &Class, found: &mut Vec<WebView>) {
-    // SAFETY: `parent` is a live view in GPUI's view's tree, on the main
-    // thread; `subviews` is an NSArray of views, read within its count.
-    unsafe {
-        let subviews: Id = msg_send![parent, subviews];
-        let count: usize = msg_send![subviews, count];
-        for index in 0..count {
-            let view: Id = msg_send![subviews, objectAtIndex: index];
-            let hidden: BOOL = msg_send![view, isHiddenOrHasHiddenAncestor];
-            if hidden == YES {
-                continue;
-            }
-            let is_web: BOOL = msg_send![view, isKindOfClass: class];
-            if is_web != YES {
-                collect(gpui, view, class, found);
-                continue;
-            }
-            if let Some(web) = web_view(gpui, view) {
-                found.push(web);
-            }
-        }
-    }
-}
-
-fn web_view(gpui: View, view: Id) -> Option<WebView> {
-    // SAFETY: `view` is a live web view inside GPUI's view; these read
-    // geometry and alpha, and walk superviews up to GPUI's view.
-    unsafe {
-        let bounds: NSRect = msg_send![view, bounds];
-        let rect: NSRect = msg_send![view, convertRect: bounds toView: gpui.id()];
-        let flipped: BOOL = msg_send![gpui.id(), isFlipped];
-        let gpui_bounds: NSRect = msg_send![gpui.id(), bounds];
-        let top = if flipped == YES {
-            rect.origin.y - gpui_bounds.origin.y
-        } else {
-            gpui_bounds.origin.y + gpui_bounds.size.height - (rect.origin.y + rect.size.height)
-        };
-        let frame = NSRect { origin: NSPoint { x: rect.origin.x - gpui_bounds.origin.x, y: top }, size: rect.size };
-        let mut opacity = 1.0;
-        let mut at = view;
-        while !at.is_null() && at != gpui.id() {
-            let alpha: f64 = msg_send![at, alphaValue];
-            opacity *= alpha;
-            at = msg_send![at, superview];
-        }
-        let shows = opacity > 0.0 && frame.size.width > 0.0 && frame.size.height > 0.0;
-        shows.then_some(WebView { view, frame, opacity: opacity as f32 })
-    }
-}
 
 /// A web view's picture on its way: WebKit hands it over on the main thread
 /// once it has drawn it.
@@ -222,20 +149,4 @@ fn pixels(image: Id, place: Place) -> Result<Vec<u8>, String> {
         CGContextRelease(context);
     }
     Ok(pixels)
-}
-
-fn describe(error: Id) -> String {
-    if error.is_null() {
-        return "no error either".into();
-    }
-    // SAFETY: `error` is a live NSError; its description is an NSString
-    // whose UTF-8 copy lives as long as it.
-    unsafe {
-        let text: Id = msg_send![error, localizedDescription];
-        if text.is_null() {
-            return "an error with no description".into();
-        }
-        let utf8: *const c_char = msg_send![text, UTF8String];
-        if utf8.is_null() { String::new() } else { CStr::from_ptr(utf8).to_string_lossy().into_owned() }
-    }
 }

@@ -29,9 +29,9 @@ const PURPLE: [u8; 3] = [0x6a, 0x1b, 0x9a];
 const TEAL: [u8; 3] = [0x00, 0x83, 0x8f];
 const YELLOW: [u8; 3] = [0xfd, 0xd8, 0x35];
 
-/// Points in the window: the page's block (top half of the web view) and
-/// its transparent bottom half.
-const BLOCK: (u32, u32) = (560, 160);
+/// Points in the window: the page's block (top half of the web view), clear
+/// of its controls, and its transparent bottom half.
+const BLOCK: (u32, u32) = (680, 200);
 const SEE_THROUGH: (u32, u32) = (560, 300);
 
 #[test]
@@ -51,9 +51,10 @@ fn a_shot_shows_the_web_view() {
     let image = image::open(&png).unwrap().into_rgb8();
     assert_color(&image, BLOCK, PURPLE, "the web view's block", &png);
     assert_color(&image, SEE_THROUGH, YELLOW, "GPUI's box through the page", &png);
-    // A third of the box is the block: 320x160 points less its text.
+    // A third of the box is the block: 320x160 points less its text and
+    // controls.
     let purple = image.pixels().filter(|pixel| close(pixel.0, PURPLE, 2)).count();
-    assert!(purple > 45_000, "only {purple} pixels of the web view's block in {}", png.display());
+    assert!(purple > 35_000, "only {purple} pixels of the web view's block in {}", png.display());
 }
 
 #[test]
@@ -79,6 +80,55 @@ fn a_drive_shows_the_web_view_change() {
     assert_color(&before, BLOCK, PURPLE, "the web view's block", &start);
     assert_color(&after, BLOCK, TEAL, "the web view's block after the click", &clicked);
     assert_color(&after, SEE_THROUGH, YELLOW, "GPUI's box through the page", &clicked);
+}
+
+/// The page's links, buttons, fields and disclosures, a shadow root's too,
+/// are nodes in the tree under the web view's `WebArea`, and a drive presses,
+/// waits for, types into and clicks them by node alone.
+#[test]
+#[ignore = "opens a hidden window: needs a macOS login session"]
+fn a_drive_reaches_the_page_by_node() {
+    let web = web();
+    let out = tempfile::tempdir().unwrap();
+    let steps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../slate/examples/web.nodes.slate");
+    let status = Command::new(env!("CARGO_BIN_EXE_slate"))
+        .args(["drive", "--steps"])
+        .arg(&steps)
+        .arg("--out")
+        .arg(out.path())
+        .arg("--")
+        .arg(&web)
+        .status()
+        .unwrap();
+    assert!(status.success(), "slate drive failed");
+    let start = tree(&out.path().join("start.json"));
+    let after = tree(&out.path().join("after.json"));
+    let area = &start["nodes"][0]["children"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(area["role"], "WebArea");
+    assert_eq!(area["label"], "Slate page");
+    assert_eq!(area["frame"], serde_json::json!({"x": 400.0, "y": 60.0, "width": 320.0, "height": 320.0}));
+    let reply = find(&start, "reply");
+    assert_eq!((reply["role"].as_str(), reply["label"].as_str()), (Some("Button"), Some("Reply")));
+    assert!(reply["frame"]["x"].as_f64().unwrap() >= 400.0, "the button's frame isn't in window points: {reply}");
+    assert_eq!(find(&start, "older-text")["hidden"], true, "a closed details' text should be hidden");
+    assert_eq!(find(&after, "older-text")["hidden"], serde_json::Value::Null);
+    assert_eq!(find(&after, "note")["value"], "hi");
+    assert_eq!(find(&after, "state")["label"], "More");
+}
+
+fn tree(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// The node with an accessibility id, anywhere in a tree.
+fn find(tree: &serde_json::Value, id: &str) -> serde_json::Value {
+    fn walk(nodes: &serde_json::Value, id: &str) -> Option<serde_json::Value> {
+        nodes
+            .as_array()?
+            .iter()
+            .find_map(|node| if node["id"] == id { Some(node.clone()) } else { walk(&node["children"], id) })
+    }
+    walk(&tree["nodes"], id).unwrap_or_else(|| panic!("no node {id:?} in the tree"))
 }
 
 /// The app's render of its window against `screencapture -l` of the same
