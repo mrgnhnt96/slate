@@ -22,7 +22,9 @@ fn record(env: &Environment) -> Record {
     Record {
         env: env.name.clone(),
         device: env.device.value.clone(),
+        model: None,
         app: RecordApp { id: env.app.value.clone(), version: None, build: None },
+        build: None,
         written: "2026-12-15T14:02:11Z".into(),
         fresh_install: Some(FreshInstall { installed: "2026-12-15T14:01:40Z".into(), used_by: None }),
         keychain: None,

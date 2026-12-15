@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{Set, Source};
 use crate::connect::Link;
 
+pub mod build;
+
 /// Slate's own need: the app was installed afresh by setup, and no test
 /// that needs it has run since.
 pub const FRESH_INSTALL: &str = "fresh-install";
@@ -524,7 +526,14 @@ pub struct Record {
     /// The environment it was written for.
     pub env: String,
     pub device: Device,
+    /// What the device calls itself: `ro.product.model`, the simulator's or
+    /// the iPhone's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub app: RecordApp,
+    /// The build setup installed, or found installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<RecordBuild>,
     /// When setup wrote it, RFC 3339.
     pub written: String,
     /// The fresh install setup made, when it made one.
@@ -546,6 +555,17 @@ pub struct RecordApp {
     pub version: Option<String>,
     #[serde(default)]
     pub build: Option<String>,
+}
+
+/// The environment's build, as setup last saw it on the device.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordBuild {
+    pub path: PathBuf,
+    /// The build's SHA-256, which tells a new build with the same version
+    /// and build number from the installed one. None on the Mac, where
+    /// nothing is installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -853,7 +873,9 @@ mod tests {
         Record {
             env: env.name.clone(),
             device: env.device.value.clone(),
+            model: None,
             app: RecordApp { id: env.app.value.clone(), version: Some("1.2.0".into()), build: Some("15".into()) },
+            build: None,
             written: "2026-12-15T14:02:11Z".into(),
             fresh_install: Some(FreshInstall { installed: "2026-12-15T14:01:40Z".into(), used_by: None }),
             keychain: Some("kept".into()),
