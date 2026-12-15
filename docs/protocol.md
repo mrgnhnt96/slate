@@ -482,9 +482,9 @@ When the steps are done or one fails, `slate` writes the [run report](../README.
 
 ### Touches the OS sends
 
-On a connection made with `slate connect --android`, `slate` can touch the phone itself, from the computer with `adb -s <serial> shell input`, so a step reaches what the app's server can't: a permission prompt, a system dialog, the keyboard, a native view, and the Back and Home buttons. Nothing about it runs in the app, and the server needs no new form.
+On a connection made with `slate connect --android` or `--simulator`, `slate` can touch the phone itself, from the computer: with `adb -s <serial> shell input` on Android and `idb ui … --udid <udid>` on the iOS simulator. That way a step reaches what the app's server can't: a permission prompt, a system dialog, the keyboard, a native view, and the Back and Home buttons. Nothing about it runs in the app, and the server needs no new form.
 
-| Step | What `slate` sends |
+| Step | What `slate` sends on Android |
 | --- | --- |
 | `back`, `home` | `input keyevent KEYCODE_BACK`, `KEYCODE_HOME` |
 | `{"click": {…, "os": true}}`, `press` | `input tap` at the place, `count` times. Only the left button with no modifiers |
@@ -492,14 +492,27 @@ On a connection made with `slate connect --android`, `slate` can touch the phone
 | `{"drag": {…, "os": true}}` | `input swipe` from `from` to `to` or `from` + `by` for `duration` ms (default 300). No modifiers |
 | `{"scroll": {…, "dy": 200, "os": true}}` | `input swipe` from the place, or the window's middle, by `-dx`, `-dy` points over 500 ms, kept on the screen. Only `dx` and `dy` |
 
-For each one but `back` and `home`, `slate` reads `GET /tree` and the screen's size (`dumpsys window displays`, its `cur=`), finds the place in window points as it does for any step and turns it into device pixels with the tree's `window`: `((x + px) * scale, (y + py) * scale)`. A place outside the window's view or off the screen fails without touching anything.
+On the simulator `slate` finds the UDID of the connection's `--device` with `xcrun simctl list devices`, the booted one when it is `booted`, and sends:
+
+| Step | What `slate` sends on the iOS simulator |
+| --- | --- |
+| `back` | `idb ui swipe --duration 0.3 0 <h/2> <0.6 w> <h/2>`: a swipe in from the left edge, which pops a navigation stack. iOS has no Back button |
+| `home` | `idb ui button HOME` |
+| `{"click": {…, "os": true}}`, `press` | `idb ui tap` at the place, `count` times. Only the left button with no modifiers |
+| `{"long_press": {…, "os": true}}` | `idb ui tap --duration <s>` at the place, for `duration` ms (default 800) |
+| `{"drag": {…, "os": true}}` | `idb ui swipe --duration <s>` from `from` to `to` or `from` + `by` (default 300 ms). No modifiers |
+| `{"scroll": {…, "dy": 200, "os": true}}` | `idb ui swipe` from the place, or the window's middle, by `-dx`, `-dy` points over 500 ms, kept on the screen. Only `dx` and `dy` |
+
+idb comes from `brew install facebook/fb/idb-companion && pipx install fb-idb`; when `slate` can't run it, the step fails and says how to install it.
+
+For each one but `home`, `slate` reads the screen's size: on Android in pixels from `dumpsys window displays` (its `cur=`), on the simulator in points from `idb describe --json` (`screen_dimensions`), taken upright. For each one but `back` and `home` it reads `GET /tree` too and finds the place in window points as it does for any step. On Android it turns that into device pixels with the tree's `window`: `((x + px) * scale, (y + py) * scale)`. On the simulator, whose touches are in points like Flutter's logical pixels, it is `(x + px, y + py)`. A place outside the window's view or off the screen fails without touching anything.
 
 A step without `"os"` goes to the server first. It goes to the OS instead only when the server can't have run any of it:
 
 - `GET /info`'s `act` doesn't list its form, which would get `501 unsupported`;
 - or the server answers `501 unsupported`, `422 no_action` or `422 out_of_view`.
 
-Any other answer stands, `disabled` and `failed` among them, and so does one that never came, since the app may have run the gesture. Only a gesture the OS can play falls back: a left click with no modifiers, `press`, `long_press`, a drag without modifiers and a scroll by `dx` or `dy`. Without a phone connection, `back`, `home` and a step with `"os": true` are errors before anything plays.
+Any other answer stands, `disabled` and `failed` among them, and so does one that never came, since the app may have run the gesture. Only a gesture the OS can play falls back: a left click with no modifiers, `press`, `long_press`, a drag without modifiers and a scroll by `dx` or `dy`. Without an Android or simulator connection, `back`, `home` and a step with `"os": true` are errors before anything plays.
 
 ## Versions
 

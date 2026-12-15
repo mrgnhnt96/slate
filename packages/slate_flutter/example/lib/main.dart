@@ -8,7 +8,8 @@ void main() {
 
 /// A screen with one of each kind of node slate drives: a button, a
 /// disabled one, a long press, a text field, a switch, a slider and a long
-/// list, each with a `Semantics` identifier.
+/// list, each with a `Semantics` identifier, and a details page to go back
+/// from.
 class ExampleApp extends StatelessWidget {
   const ExampleApp({super.key});
 
@@ -34,7 +35,20 @@ class _ExampleScreenState extends State<ExampleScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Slate example')),
+      appBar: AppBar(
+        title: const Text('Slate example'),
+        actions: [
+          Semantics(
+            identifier: 'details',
+            child: TextButton(
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const DetailsScreen()),
+              ),
+              child: const Text('Details'),
+            ),
+          ),
+        ],
+      ),
       body: Column(
         children: [
           Semantics(identifier: 'count', child: Text('Count: $_count')),
@@ -103,6 +117,25 @@ class _ExampleScreenState extends State<ExampleScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// A page pushed over the example screen, so Back (on iOS, a swipe in from
+/// the left edge) has somewhere to go back from.
+class DetailsScreen extends StatelessWidget {
+  const DetailsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Details')),
+      body: Center(
+        child: Semantics(
+          identifier: 'details-page',
+          child: const Text('Nothing more to see'),
+        ),
       ),
     );
   }

@@ -2,35 +2,45 @@
 # Proves slate touches a phone through its OS, from the computer and never
 # inside the app: real taps, long presses and swipes, and the Back and Home
 # buttons. The slate_flutter example is the app, on an Android phone or
-# emulator over adb (`adb shell input`).
+# emulator over adb (`adb shell input`) and on an iOS simulator over idb
+# (`idb ui`).
 #
-# It checks that
+# On each device it checks that
 #   - a test file of taps, a double tap, a long press and swipes like a
 #     finger passes through `slate drive --to` (packages/slate_flutter/
 #     example/os-taps.slate), and so do a click and a drag the app's server
 #     doesn't do, which go to the OS instead;
-#   - a tap like a finger on the name field shows the keyboard, and `back`
-#     hides it;
-#   - `home` leaves the app for the launcher.
+#   - Back works: on Android a tap like a finger on the name field shows the
+#     keyboard and `back` hides it; on the simulator, which has no Back
+#     button, a tap like a finger opens the details page and `back` (a swipe
+#     in from the left edge) closes it;
+#   - `home` leaves the app: for the launcher on Android, for the home
+#     screen on the simulator.
 #
-#   scripts/prove-os-taps.sh [--android SERIAL] [--out DIR]
+#   scripts/prove-os-taps.sh [--android SERIAL] [--simulator UDID] [--out DIR]
 #
-# It uses the only adb device unless --android picks one. It builds the
-# example with `flutter` (or $FLUTTER) and slate with cargo; adb comes from
-# PATH or $ANDROID_HOME. Connections are kept in DIR/slate-home, not ~/.slate.
+# With neither --android nor --simulator it does both, on the only adb
+# device and the booted simulator. It builds the example with `flutter` (or
+# $FLUTTER) and slate with cargo; adb comes from PATH or $ANDROID_HOME, idb
+# from PATH (brew install facebook/fb/idb-companion && pipx install fb-idb).
+# Connections are kept in DIR/slate-home, not ~/.slate.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/target/slate-proof/os-taps"
-serial=""
+serial="" device="" android=0 simulator=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --android) serial="${2:-}"; shift ;;
+    --android) android=1 serial="${2:-}"; shift ;;
+    --simulator) simulator=1 device="${2:-}"; shift ;;
     --out) out="$2"; shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
   shift
 done
+if [ $((android + simulator)) = 0 ]; then
+  android=1 simulator=1
+fi
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 cd "$root"
@@ -41,64 +51,130 @@ export SLATE_HOME="$out/slate-home"
 slate="$root/target/release/slate"
 example="$root/packages/slate_flutter/example"
 package=dev.slate.slate_flutter_example
+bundle=dev.slate.slateFlutterExample
 
 fail() {
   echo "FAIL: $*" >&2
   exit 1
 }
 
-# Whether the soft keyboard shows now.
-keyboard_shows() {
-  adb shell dumpsys input_method | grep -q 'mInputShown=true'
-}
-
-# The window that has the focus, as dumpsys window writes it.
-focused_window() {
-  adb shell dumpsys window | sed -n 's/.*mCurrentFocus=\(.*\)/\1/p' | tr -d '\r' | head -1
-}
-
-# Plays a steps file (JSON) given as its text.
+# Plays a steps file (JSON) given as its text over a connection.
 steps() {
-  local name="$1" json="$2"
+  local to="$1" name="$2" json="$3"
   printf '%s\n' "$json" > "$dir/$name.json"
-  "$slate" drive --to android --steps "$dir/$name.json" --out "$dir/$name" > "$dir/$name.log" 2>&1 \
+  "$slate" drive --to "$to" --steps "$dir/$name.json" --out "$dir/$name" > "$dir/$name.log" 2>&1 \
     || fail "$name: $(tail -3 "$dir/$name.log")"
+}
+
+# Plays os-taps.slate over a connection.
+os_taps() {
+  local to="$1"
+  "$slate" drive --to "$to" --steps "$example/os-taps.slate" --out "$dir/drive" > "$dir/drive.log" 2>&1 \
+    || fail "os-taps.slate: $(tail -5 "$dir/drive.log")"
+  echo "  os-taps.slate: tap, double tap, click, long press, scroll and drag like a finger passed"
+  echo "  shot: $dir/drive/end.png"
+}
+
+# Whether the app's tree, saved to a file, has a node with this id.
+has_node() {
+  local to="$1" id="$2" file="$dir/tree-$RANDOM.json"
+  "$slate" tree --to "$to" --out "$file" > /dev/null
+  grep -q "\"id\": \"$id\"" "$file"
 }
 
 echo "building slate"
 cargo build --quiet --release -p slate-cli
 
-[ -n "$serial" ] || serial="$(adb devices | awk 'NR > 1 && $2 == "device" { print $1 }' | head -1)"
-[ -n "$serial" ] || fail "no Android device; start one or pass --android SERIAL"
-export ANDROID_SERIAL="$serial"
-dir="$out/android"
-rm -rf "$dir" && mkdir -p "$dir"
-echo "android ($serial, $(adb shell getprop ro.product.model | tr -d '\r'), API $(adb shell getprop ro.build.version.sdk | tr -d '\r')):"
-(cd "$example" && "$flutter" build apk --debug > "$dir/build.log" 2>&1) || fail "flutter build apk --debug: $dir/build.log"
-adb install -r "$example/build/app/outputs/flutter-apk/app-debug.apk" > /dev/null
+if [ "$android" = 1 ]; then
+  [ -n "$serial" ] || serial="$(adb devices | awk 'NR > 1 && $2 == "device" { print $1 }' | head -1)"
+  [ -n "$serial" ] || fail "no Android device; start one or pass --android SERIAL"
+  export ANDROID_SERIAL="$serial"
+  dir="$out/android"
+  rm -rf "$dir" && mkdir -p "$dir"
 
-# Taps, long presses and swipes, on a fresh launch.
-"$slate" connect --android "$package" --serial "$serial" --as android > /dev/null
-"$slate" drive --to android --steps "$example/os-taps.slate" --out "$dir/drive" > "$dir/drive.log" 2>&1 \
-  || fail "os-taps.slate: $(tail -5 "$dir/drive.log")"
-echo "  os-taps.slate: tap, double tap, click, long press, scroll and drag like a finger passed"
-echo "  shot: $dir/drive/end.png"
+  # Whether the soft keyboard shows now.
+  keyboard_shows() {
+    grep -q 'mInputShown=true' <<< "$(adb shell dumpsys input_method)"
+  }
 
-# Back: a tap like a finger on the field brings the keyboard up, and Back
-# puts it away.
-steps keyboard '[{"click": {"node": "name", "os": true}}, {"wait": 1000}]'
-keyboard_shows || fail "a tap like a finger on the name field showed no keyboard"
-echo "  a tap like a finger on #name: the keyboard shows"
-steps back '["back", {"wait": 1000}]'
-! keyboard_shows || fail "back left the keyboard up"
-echo "  back: the keyboard is gone"
+  # The window that has the focus, as dumpsys window writes it.
+  focused_window() {
+    adb shell dumpsys window | sed -n 's/.*mCurrentFocus=\(.*\)/\1/p' | tr -d '\r' | head -1
+  }
 
-# Home: the launcher takes the focus from the app.
-[[ "$(focused_window)" == *"$package"* ]] || fail "the app isn't focused before home: $(focused_window)"
-steps home '["home", {"wait": 1500}]'
-focus="$(focused_window)"
-[[ "$focus" != *"$package"* ]] || fail "home left the app focused: $focus"
-echo "  home: the focus went to $focus"
-"$slate" disconnect --as android > /dev/null
+  echo "android ($serial, $(adb shell getprop ro.product.model | tr -d '\r'), API $(adb shell getprop ro.build.version.sdk | tr -d '\r')):"
+  (cd "$example" && "$flutter" build apk --debug > "$dir/build.log" 2>&1) || fail "flutter build apk --debug: $dir/build.log"
+  adb install -r "$example/build/app/outputs/flutter-apk/app-debug.apk" > /dev/null
+
+  # Taps, long presses and swipes, on a fresh launch.
+  "$slate" connect --android "$package" --serial "$serial" --as android > /dev/null
+  os_taps android
+
+  # Back: a tap like a finger on the field brings the keyboard up, and Back
+  # puts it away.
+  steps android keyboard '[{"click": {"node": "name", "os": true}}, {"wait": 1000}]'
+  keyboard_shows || fail "a tap like a finger on the name field showed no keyboard"
+  echo "  a tap like a finger on #name: the keyboard shows"
+  steps android back '["back", {"wait": 1000}]'
+  ! keyboard_shows || fail "back left the keyboard up"
+  echo "  back: the keyboard is gone"
+
+  # Home: the launcher takes the focus from the app.
+  [[ "$(focused_window)" == *"$package"* ]] || fail "the app isn't focused before home: $(focused_window)"
+  steps android home '["home", {"wait": 1500}]'
+  focus="$(focused_window)"
+  [[ "$focus" != *"$package"* ]] || fail "home left the app focused: $focus"
+  echo "  home: the focus went to $focus"
+  "$slate" disconnect --as android > /dev/null
+fi
+
+if [ "$simulator" = 1 ]; then
+  command -v idb > /dev/null \
+    || fail "idb isn't installed; brew install facebook/fb/idb-companion && pipx install fb-idb"
+  if [ -z "$device" ]; then
+    device="$(xcrun simctl list devices booted -j | python3 -c '
+import json, sys
+booted = [d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["state"] == "Booted"]
+print(booted[0] if len(booted) == 1 else "")')"
+    [ -n "$device" ] || fail "boot exactly one simulator, or pass --simulator UDID"
+  fi
+  dir="$out/simulator"
+  rm -rf "$dir" && mkdir -p "$dir"
+
+  # The label of the application in front, as idb's accessibility tree has it.
+  front_app() {
+    idb ui describe-all --udid "$device" --json \
+      | python3 -c 'import json, sys; print(next((e.get("AXLabel") or "" for e in json.load(sys.stdin) if e.get("type") == "Application"), ""))'
+  }
+
+  echo "iOS simulator ($device, $(idb describe --udid "$device" --json | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d["name"] + ", " + d["os_version"])')):"
+  (cd "$example" && "$flutter" build ios --simulator --debug > "$dir/build.log" 2>&1) \
+    || fail "flutter build ios --simulator --debug: $dir/build.log"
+  xcrun simctl install "$device" "$example/build/ios/iphonesimulator/Runner.app"
+
+  # Taps, long presses and swipes, on a fresh launch.
+  "$slate" connect --simulator "$bundle" --device "$device" --as simulator > /dev/null
+  os_taps simulator
+
+  # Back: a tap like a finger opens the details page, and Back, a swipe in
+  # from the left edge, goes back from it. The page has to have finished
+  # sliding in, or the swipe lands on the animation and is lost.
+  steps simulator details '[{"click": {"node": "details", "os": true}}, {"until": {"select": "#details-page"}}, {"wait": 1000}]'
+  has_node simulator details-page || fail "a tap like a finger on #details didn't open the details page"
+  echo "  a tap like a finger on #details: the details page shows"
+  steps simulator back '["back", {"wait": 1000}]'
+  ! has_node simulator details-page || fail "back left the details page up"
+  has_node simulator add || fail "back didn't come back to the example screen"
+  echo "  back: the details page is gone"
+
+  # Home: the home screen takes the app's place in front.
+  app="$(front_app)"
+  [ "$app" = "Slate Flutter" ] || fail "the app isn't in front before home: ${app:-nothing}"
+  steps simulator home '["home", {"wait": 1500}]'
+  app="$(front_app)"
+  [ "$app" != "Slate Flutter" ] || fail "home left the app in front"
+  echo "  home: the home screen is in front"
+  "$slate" disconnect --as simulator > /dev/null
+fi
 
 echo "ok: $out"

@@ -4,8 +4,9 @@
 //! `like a finger` (`"os": true`), or falls back to it when the app turns a
 //! gesture down without running it (see [`falls_back`]).
 //!
-//! The backend for a connection comes with its [`Client`]: today an Android
-//! phone or emulator, over `adb shell input`.
+//! The backend for a connection comes with its [`Client`]: an Android phone
+//! or emulator over `adb shell input` ([`Android`]), and an iOS simulator
+//! over `idb ui` ([`Simulator`]).
 
 use std::sync::Mutex;
 
@@ -23,18 +24,36 @@ pub const DRAG_MS: u64 = 300;
 /// far past where the swipe ends.
 pub const SCROLL_MS: u64 = 500;
 
-/// What the OS can do to a screen, in device pixels.
+/// An iOS edge swipe back takes this long, in milliseconds.
+pub const BACK_MS: u64 = 300;
+
+/// How to install idb, for a simulator's touches.
+pub const INSTALL_IDB: &str = "brew install facebook/fb/idb-companion && pipx install fb-idb";
+
+/// What a backend's places and sizes count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Units {
+    /// The screen's own pixels: Android.
+    Pixels,
+    /// Points, which are a Flutter view's logical pixels: iOS.
+    Points,
+}
+
+/// What the OS can do to a screen, in the backend's [`Units`].
 pub trait Touch: Send + Sync {
     /// What touches, for messages: `adb -s emulator-5554`.
     fn name(&self) -> String;
-    /// The screen's width and height in pixels, the way it's turned now.
+    /// What the places and sizes it takes and gives count.
+    fn units(&self) -> Units;
+    /// The screen's width and height, the way it's turned now.
     fn screen(&self) -> Result<(u32, u32), String>;
     /// Taps `count` times, one right after another.
     fn tap(&self, x: i32, y: i32, count: u32) -> Result<(), String>;
     /// Presses at `from`, moves to `to` over `ms` and lifts. A press that
     /// doesn't move is a long press.
     fn swipe(&self, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<(), String>;
-    /// Presses a key by the OS's name for it, such as `KEYCODE_BACK`.
+    /// Presses a key by the OS's name for it, such as `KEYCODE_BACK`, or an
+    /// iOS HID usage code, such as `40` for Return.
     fn key(&self, key: &str) -> Result<(), String>;
     /// The Back button.
     fn back(&self) -> Result<(), String>;
@@ -79,6 +98,10 @@ impl Touch for Android {
         }
     }
 
+    fn units(&self) -> Units {
+        Units::Pixels
+    }
+
     fn screen(&self) -> Result<(u32, u32), String> {
         let displays = self.shell(&["dumpsys".into(), "window".into(), "displays".into()])?;
         current_size(&displays).ok_or_else(|| "dumpsys window displays didn't give the screen's size (cur=WxH)".into())
@@ -120,6 +143,165 @@ fn current_size(displays: &str) -> Option<(u32, u32)> {
     Some((width.parse().ok()?, height.parse().ok()?))
 }
 
+/// An iOS simulator over `idb ui <command> --udid <udid>`, in points. iOS
+/// has no Back button: [`Touch::back`] swipes in from the left edge, the
+/// way a person goes back in a navigation stack.
+pub struct Simulator {
+    /// The simulator as `slate connect --simulator` was given it: its udid,
+    /// its name or `booted`.
+    device: String,
+    state: Mutex<SimulatorState>,
+}
+
+struct SimulatorState {
+    tools: Box<dyn Tools + Send>,
+    /// `device`'s udid, once `simctl list devices` has said it.
+    udid: Option<String>,
+}
+
+impl Simulator {
+    pub fn new(device: String, tools: Box<dyn Tools + Send>) -> Self {
+        Self { device, state: Mutex::new(SimulatorState { tools, udid: None }) }
+    }
+
+    /// Runs `idb <command> --udid <udid> <rest>`.
+    fn idb(&self, command: &[&str], rest: &[String]) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let udid = match &state.udid {
+            Some(udid) => udid.clone(),
+            None => {
+                let args = ["simctl", "list", "devices", "-j"].map(str::to_owned);
+                let listed = state.tools.run("xcrun", &args, &[])?;
+                let udid = udid_of(&self.device, &listed)?;
+                state.udid = Some(udid.clone());
+                udid
+            }
+        };
+        let mut args: Vec<String> = command.iter().map(|word| (*word).to_owned()).collect();
+        args.extend(["--udid".to_owned(), udid]);
+        args.extend(rest.iter().cloned());
+        state.tools.run("idb", &args, &[]).map_err(|why| idb_failed(&why))
+    }
+
+    fn ui(&self, command: &str, rest: &[String]) -> Result<(), String> {
+        self.idb(&["ui", command], rest).map(drop)
+    }
+}
+
+impl Touch for Simulator {
+    fn name(&self) -> String {
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        format!("idb --udid {}", state.udid.as_deref().unwrap_or(&self.device))
+    }
+
+    fn units(&self) -> Units {
+        Units::Points
+    }
+
+    fn screen(&self) -> Result<(u32, u32), String> {
+        let described = self.idb(&["describe"], &["--json".into()])?;
+        screen_points(&described).ok_or_else(|| "idb describe didn't give the screen's size in points".into())
+    }
+
+    fn tap(&self, x: i32, y: i32, count: u32) -> Result<(), String> {
+        for _ in 0..count.max(1) {
+            self.ui("tap", &[x.to_string(), y.to_string()])?;
+        }
+        Ok(())
+    }
+
+    fn swipe(&self, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<(), String> {
+        let seconds = (ms as f64 / 1000.).to_string();
+        // A swipe that doesn't move is a tap held down: idb's own long press.
+        if from == to {
+            return self.ui("tap", &["--duration".into(), seconds, from.0.to_string(), from.1.to_string()]);
+        }
+        let ends = [from.0, from.1, to.0, to.1].map(|n| n.to_string());
+        let mut rest = vec!["--duration".to_owned(), seconds];
+        rest.extend(ends);
+        self.ui("swipe", &rest)
+    }
+
+    fn key(&self, key: &str) -> Result<(), String> {
+        let code = hid_code(key)
+            .ok_or_else(|| format!("{key} isn't a key idb knows: give its HID usage code, such as 40 for Return"))?;
+        self.ui("key", &[code.to_string()])
+    }
+
+    fn back(&self) -> Result<(), String> {
+        let (width, height) = self.screen()?;
+        let middle = (height / 2) as i32;
+        self.swipe((0, middle), ((width as f32 * 0.6).round() as i32, middle), BACK_MS)
+    }
+
+    fn home(&self) -> Result<(), String> {
+        self.ui("button", &["HOME".into()])
+    }
+}
+
+/// The udid `simctl list devices -j` gives for `device`: the only booted
+/// simulator for `booted`, or the one with that udid or name.
+fn udid_of(device: &str, listed: &str) -> Result<String, String> {
+    let listed: serde_json::Value =
+        serde_json::from_str(listed).map_err(|error| format!("simctl list devices -j: {error}"))?;
+    let all: Vec<&serde_json::Value> = listed["devices"]
+        .as_object()
+        .map(|runtimes| runtimes.values().filter_map(|devices| devices.as_array()).flatten().collect())
+        .unwrap_or_default();
+    let text = |device: &serde_json::Value, key: &str| device[key].as_str().unwrap_or_default().to_owned();
+    let booted: Vec<_> = all.iter().filter(|each| text(each, "state") == "Booted").collect();
+    if device == "booted" {
+        return match booted.as_slice() {
+            [one] => Ok(text(one, "udid")),
+            [] => Err("no simulator is booted".into()),
+            many => {
+                let names: Vec<String> = many.iter().map(|each| text(each, "name")).collect();
+                Err(format!(
+                    "{} simulators are booted ({}): connect with --device <udid> to pick one",
+                    many.len(),
+                    names.join(", ")
+                ))
+            }
+        };
+    }
+    let by_udid = all.iter().find(|each| text(each, "udid").eq_ignore_ascii_case(device));
+    // A name can be on a simulator for each runtime; the booted one is meant.
+    let by_name = || booted.iter().copied().chain(&all).find(|each| text(each, "name") == device);
+    by_udid.or_else(by_name).map(|each| text(each, "udid")).ok_or_else(|| format!("simctl has no simulator {device}"))
+}
+
+/// The screen's size in points from `idb describe --json`.
+fn screen_points(described: &str) -> Option<(u32, u32)> {
+    let described: serde_json::Value = serde_json::from_str(described).ok()?;
+    let screen = &described["screen_dimensions"];
+    let points = |key: &str| screen[key].as_f64().map(|n| n.round() as u32);
+    Some((points("width_points")?, points("height_points")?))
+}
+
+/// A key's HID usage code: one given as a number, or a few by name.
+fn hid_code(key: &str) -> Option<u32> {
+    if let Ok(code) = key.parse() {
+        return Some(code);
+    }
+    Some(match key.to_ascii_uppercase().as_str() {
+        "RETURN" | "ENTER" => 40,
+        "ESCAPE" => 41,
+        "BACKSPACE" | "DELETE" => 42,
+        "TAB" => 43,
+        "SPACE" => 44,
+        _ => return None,
+    })
+}
+
+/// An idb failure, with how to install idb when it isn't there.
+fn idb_failed(why: &str) -> String {
+    let missing = why.starts_with("running idb:") || why.contains("idb_companion");
+    if missing && !why.contains(INSTALL_IDB) {
+        return format!("{why}\nidb touches the simulator; install it with: {INSTALL_IDB}");
+    }
+    why.to_owned()
+}
+
 /// Whether a step the app turned down with `failure` goes to the OS
 /// instead: a gesture the app says it didn't run, because it can't do that
 /// gesture (`unsupported`), the node takes no such action (`no_action`) or
@@ -158,7 +340,8 @@ pub fn play(client: &Client, touch: &dyn Touch, step: &Step) -> Result<(), Probl
     }
     let answer = client.tree()?;
     let screen = touch.screen().map_err(|why| Problem::error(format!("{}: {why}", touch.name())))?;
-    let at = |place: &Place| on_screen(place, &answer, screen).map_err(Problem::failure);
+    let units = touch.units();
+    let at = |place: &Place| on_screen(place, &answer, screen, units).map_err(Problem::failure);
     match step {
         Step::Press(node) => {
             let (x, y) = at(&Place::Node { node: node.clone(), at: None })?;
@@ -176,7 +359,7 @@ pub fn play(client: &Client, touch: &dyn Touch, step: &Step) -> Result<(), Probl
             let start = at(from)?;
             let end = match (to, by) {
                 (Some(to), _) => at(to)?,
-                (None, Some(by)) => moved(start, *by, answer.window, screen),
+                (None, Some(by)) => moved(start, *by, scale(answer.window, units), screen),
                 (None, None) => return Err(Problem::error("a drag needs to or by")),
             };
             os(touch.swipe(start, end, duration.unwrap_or(DRAG_MS)))
@@ -189,16 +372,25 @@ pub fn play(client: &Client, touch: &dyn Touch, step: &Step) -> Result<(), Probl
             };
             // Content moves the way the finger does: scrolling down by 300
             // drags the finger up 300.
-            let end = moved(start, Point { x: -dx, y: -dy }, answer.window, screen);
+            let end = moved(start, Point { x: -dx, y: -dy }, scale(answer.window, units), screen);
             os(touch.swipe(start, end, SCROLL_MS))
         }
         _ => Err(Problem::error(format!("{} can't go to the OS", step.describe()))),
     }
 }
 
-/// Where a place in the app is on the screen, in device pixels: a node's
-/// middle, or the point `at` names in it, and a point as it is.
-pub fn on_screen(place: &Place, answer: &TreeAnswer, screen: (u32, u32)) -> Result<(i32, i32), String> {
+/// How many of `units` a point in the window is: the window's scale in
+/// pixels, one in points.
+fn scale(window: Window, units: Units) -> f32 {
+    match units {
+        Units::Pixels => window.scale,
+        Units::Points => 1.,
+    }
+}
+
+/// Where a place in the app is on the screen, in `units`: a node's middle,
+/// or the point `at` names in it, and a point as it is.
+pub fn on_screen(place: &Place, answer: &TreeAnswer, screen: (u32, u32), units: Units) -> Result<(i32, i32), String> {
     let window = answer.window;
     let point = match place {
         Place::Point(point) => *point,
@@ -219,21 +411,24 @@ pub fn on_screen(place: &Place, answer: &TreeAnswer, screen: (u32, u32)) -> Resu
             point
         }
     };
-    let (x, y) = window.to_screen(point.x, point.y);
+    let (x, y) = Window { scale: scale(window, units), ..window }.to_screen(point.x, point.y);
     let (x, y) = (x.round() as i32, y.round() as i32);
     if x < 0 || y < 0 || x >= screen.0 as i32 || y >= screen.1 as i32 {
+        let unit = match units {
+            Units::Pixels => "pixel",
+            Units::Points => "point",
+        };
         return Err(format!(
-            "{:.0}, {:.0} is off the screen: it's pixel {x}, {y} of {}x{}",
+            "{:.0}, {:.0} is off the screen: it's {unit} {x}, {y} of {}x{}",
             point.x, point.y, screen.0, screen.1
         ));
     }
     Ok((x, y))
 }
 
-/// `start` moved by `by` points, kept on the screen.
-fn moved(start: (i32, i32), by: Point, window: Window, screen: (u32, u32)) -> (i32, i32) {
-    let along =
-        |from: i32, by: f32, size: u32| (from as f32 + by * window.scale).round().clamp(0., size as f32 - 1.) as i32;
+/// `start` moved by `by` points, `scale` units each, kept on the screen.
+fn moved(start: (i32, i32), by: Point, scale: f32, screen: (u32, u32)) -> (i32, i32) {
+    let along = |from: i32, by: f32, size: u32| (from as f32 + by * scale).round().clamp(0., size as f32 - 1.) as i32;
     (along(start.0, by.x, screen.0), along(start.1, by.y, screen.1))
 }
 
@@ -273,6 +468,50 @@ pub mod fake {
         std::mem::take(&mut *adb.0.lock().unwrap())
     }
 
+    /// Records each `xcrun` and `idb` call, and answers `simctl list` with
+    /// two simulators, one booted, and `describe` with a 402x874 screen.
+    #[derive(Clone, Default)]
+    pub struct Idb(pub Arc<Mutex<Vec<String>>>);
+
+    /// `simctl list devices -j` with `kaepora` booted and `spare` not.
+    pub const SIMCTL: &str = r#"{"devices": {
+        "com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
+            {"udid": "10C58C88-F29D-4B4B-9160-338B32728665", "name": "kaepora", "state": "Booted"},
+            {"udid": "51D80CAB-402C-404C-97FF-7A7CBFBCEE87", "name": "spare", "state": "Shutdown"}
+        ]}}"#;
+
+    impl Tools for Idb {
+        fn run(&mut self, program: &str, args: &[String], _: &[(String, String)]) -> Result<String, String> {
+            self.0.lock().unwrap().push(format!("{program} {}", args.join(" ")));
+            match args.first().map(String::as_str) {
+                Some("simctl") => Ok(SIMCTL.into()),
+                Some("describe") => Ok(r#"{"screen_dimensions": {"width": 1206, "height": 2622, "density": 3.0,
+                    "width_points": 402, "height_points": 874}}"#
+                    .into()),
+                _ => Ok(String::new()),
+            }
+        }
+        fn start(&mut self, _: &str, _: &[String], _: &[(String, String)], _: &Path) -> Result<u32, String> {
+            unreachable!("touches only run idb")
+        }
+        fn stop(&mut self, _: u32) {}
+    }
+
+    /// The booted simulator, and what it was sent.
+    pub fn simulator() -> (Simulator, Idb) {
+        let idb = Idb::default();
+        (Simulator::new("booted".into(), Box::new(idb.clone())), idb)
+    }
+
+    /// The `idb ui` commands sent since the last time, without `--udid`.
+    pub fn ui(idb: &Idb) -> Vec<String> {
+        std::mem::take(&mut *idb.0.lock().unwrap())
+            .into_iter()
+            .filter(|call| call.starts_with("idb ui "))
+            .map(|call| call.replace(" --udid 10C58C88-F29D-4B4B-9160-338B32728665", ""))
+            .collect()
+    }
+
     /// The `input` commands sent, without `adb -s … shell`.
     pub fn inputs(adb: &Adb) -> Vec<String> {
         calls(adb)
@@ -285,7 +524,7 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
-    use super::fake::{Adb, android, calls};
+    use super::fake::{Adb, android, calls, simulator, ui};
     use super::*;
     use crate::fake::{Fake, Reply};
     use serde_json::json;
@@ -344,15 +583,21 @@ mod tests {
         let node =
             |id: &str, at: Option<slate::steps::At>| Place::Node { node: slate::tree::Target::Id(id.into()), at };
         // (100 + 30, 8 + 200 + 10) points, three pixels each.
-        assert_eq!(on_screen(&node("allow", None), &answer(), (1080, 2340)), Ok((390, 654)));
+        assert_eq!(on_screen(&node("allow", None), &answer(), (1080, 2340), Units::Pixels), Ok((390, 654)));
         let corner = Some(slate::steps::At::Point { x: 0., y: 0. });
-        assert_eq!(on_screen(&node("allow", corner), &answer(), (1080, 2340)), Ok((300, 624)));
-        assert_eq!(on_screen(&Place::Point(Point { x: 1., y: 2. }), &answer(), (1080, 2340)), Ok((3, 30)));
-        let below = on_screen(&node("below", None), &answer(), (1080, 2340)).unwrap_err();
+        assert_eq!(on_screen(&node("allow", corner), &answer(), (1080, 2340), Units::Pixels), Ok((300, 624)));
+        assert_eq!(
+            on_screen(&Place::Point(Point { x: 1., y: 2. }), &answer(), (1080, 2340), Units::Pixels),
+            Ok((3, 30))
+        );
+        let below = on_screen(&node("below", None), &answer(), (1080, 2340), Units::Pixels).unwrap_err();
         assert!(below.contains("out of the window's view"), "{below}");
-        let off = on_screen(&Place::Point(Point { x: 400., y: 2. }), &answer(), (1080, 2340)).unwrap_err();
+        let off =
+            on_screen(&Place::Point(Point { x: 400., y: 2. }), &answer(), (1080, 2340), Units::Pixels).unwrap_err();
         assert!(off.contains("off the screen"), "{off}");
-        assert!(on_screen(&node("gone", None), &answer(), (1080, 2340)).unwrap_err().contains("no node"));
+        assert!(
+            on_screen(&node("gone", None), &answer(), (1080, 2340), Units::Pixels).unwrap_err().contains("no node")
+        );
     }
 
     #[test]
@@ -382,6 +627,115 @@ mod tests {
         let missing = play(&client, &android, &step(json!({"click": {"node": "gone", "os": true}}))).unwrap_err();
         assert_eq!(missing.kind, crate::report::Kind::Failure, "{missing:?}");
         assert!(calls(&adb).iter().all(|call| !call.contains("input")), "nothing was touched");
+    }
+
+    #[test]
+    fn a_simulator_sends_idb_ui_in_points() {
+        let (simulator, idb) = simulator();
+        assert_eq!(simulator.name(), "idb --udid booted");
+        assert_eq!(simulator.units(), Units::Points);
+        assert_eq!(simulator.screen().unwrap(), (402, 874));
+        simulator.tap(10, 20, 2).unwrap();
+        simulator.swipe((5, 6), (5, 6), 800).unwrap();
+        simulator.swipe((5, 6), (5, 106), 300).unwrap();
+        simulator.key("RETURN").unwrap();
+        simulator.home().unwrap();
+        // No Back button: a swipe in from the left edge, 60% across.
+        simulator.back().unwrap();
+        let calls = std::mem::take(&mut *idb.0.lock().unwrap());
+        let udid = "10C58C88-F29D-4B4B-9160-338B32728665";
+        assert_eq!(
+            calls,
+            [
+                "xcrun simctl list devices -j".to_owned(),
+                format!("idb describe --udid {udid} --json"),
+                format!("idb ui tap --udid {udid} 10 20"),
+                format!("idb ui tap --udid {udid} 10 20"),
+                format!("idb ui tap --udid {udid} --duration 0.8 5 6"),
+                format!("idb ui swipe --udid {udid} --duration 0.3 5 6 5 106"),
+                format!("idb ui key --udid {udid} 40"),
+                format!("idb ui button --udid {udid} HOME"),
+                format!("idb describe --udid {udid} --json"),
+                format!("idb ui swipe --udid {udid} --duration 0.3 0 437 241 437"),
+            ],
+            "simctl is asked for the udid once"
+        );
+        assert_eq!(simulator.name(), format!("idb --udid {udid}"));
+        assert!(simulator.key("F13").unwrap_err().contains("HID usage code"));
+    }
+
+    #[test]
+    fn finds_the_simulators_udid() {
+        let udid = |device: &str| udid_of(device, fake::SIMCTL);
+        assert_eq!(udid("booted").unwrap(), "10C58C88-F29D-4B4B-9160-338B32728665");
+        assert_eq!(udid("spare").unwrap(), "51D80CAB-402C-404C-97FF-7A7CBFBCEE87");
+        assert_eq!(udid("51d80cab-402c-404c-97ff-7a7cbfbcee87").unwrap(), "51D80CAB-402C-404C-97FF-7A7CBFBCEE87");
+        assert!(udid("gone").unwrap_err().contains("no simulator gone"));
+        let two = fake::SIMCTL.replace("Shutdown", "Booted");
+        let problem = udid_of("booted", &two).unwrap_err();
+        assert!(
+            problem.contains("2 simulators are booted (kaepora, spare)") && problem.contains("--device"),
+            "{problem}"
+        );
+        let none = fake::SIMCTL.replace("\"Booted\"", "\"Shutdown\"");
+        assert_eq!(udid_of("booted", &none).unwrap_err(), "no simulator is booted");
+    }
+
+    #[test]
+    fn says_how_to_install_idb_when_it_isnt_there() {
+        struct Missing;
+        impl Tools for Missing {
+            fn run(&mut self, program: &str, _: &[String], _: &[(String, String)]) -> Result<String, String> {
+                match program {
+                    "xcrun" => Ok(fake::SIMCTL.into()),
+                    _ => Err("running idb: No such file or directory (os error 2)".into()),
+                }
+            }
+            fn start(
+                &mut self,
+                _: &str,
+                _: &[String],
+                _: &[(String, String)],
+                _: &std::path::Path,
+            ) -> Result<u32, String> {
+                unreachable!()
+            }
+            fn stop(&mut self, _: u32) {}
+        }
+        let simulator = Simulator::new("booted".into(), Box::new(Missing));
+        let problem = simulator.tap(1, 2, 1).unwrap_err();
+        assert!(problem.contains(INSTALL_IDB), "{problem}");
+        let stale = idb_failed("idb ui tap failed (exit status: 1): companion went away");
+        assert!(!stale.contains(INSTALL_IDB), "{stale}");
+    }
+
+    #[test]
+    fn a_node_lands_at_its_middle_in_points_on_ios() {
+        let node = Place::Node { node: slate::tree::Target::Id("allow".into()), at: None };
+        // (100 + 30, 8 + 200 + 10) points, as they are.
+        assert_eq!(on_screen(&node, &answer(), (402, 874), Units::Points), Ok((130, 218)));
+        let off = on_screen(&Place::Point(Point { x: 1., y: 900. }), &answer(), (402, 874), Units::Points);
+        assert!(off.unwrap_err().contains("point 1, 908 of 402x874"));
+        let tree = serde_json::to_value(answer()).unwrap();
+        let fake = Fake::start(move |_| Reply::json(200, tree.clone()));
+        let client = Client::new(fake.port, "t");
+        let (simulator, idb) = simulator();
+        let step = |json: serde_json::Value| slate::steps::parse(&format!("[{json}]")).unwrap().remove(0);
+        for (json, sent) in [
+            (json!({"click": {"node": "allow", "os": true}}), "idb ui tap 130 218"),
+            (json!({"long_press": {"node": "allow", "os": true}}), "idb ui tap --duration 0.8 130 218"),
+            (
+                json!({"drag": {"from": "allow", "by": {"x": 0, "y": -100}, "os": true}}),
+                "idb ui swipe --duration 0.3 130 218 130 118",
+            ),
+            (
+                json!({"scroll": {"node": "allow", "dy": -2000, "os": true}}),
+                "idb ui swipe --duration 0.5 130 218 130 873",
+            ),
+        ] {
+            play(&client, &simulator, &step(json.clone())).unwrap();
+            assert_eq!(ui(&idb), [sent], "{json}");
+        }
     }
 
     #[test]
