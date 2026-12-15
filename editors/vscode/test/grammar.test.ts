@@ -55,6 +55,11 @@ test('colours a test file', async () => {
   assert.match(said.join('\n'), /2s?: [^\n]*numeric/);
 });
 
+test('colours return as a keyword', async () => {
+  const said = tokens(await grammar(), 'return add(1, 2)');
+  assert.ok(said.some((line) => /^return: .*keyword\.control/.test(line)), said.join('\n'));
+});
+
 test('colours indexes and ranges', async () => {
   const said = tokens(await grammar(), 'let tag = data.items[-1].tags[1..3]');
   assert.ok(said.some((line) => /^-1: .*numeric/.test(line)), said.join('\n'));

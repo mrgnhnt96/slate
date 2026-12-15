@@ -467,3 +467,63 @@ fn a_breakpoint_in_an_imported_file_pauses_there() {
         (Some(helpers.display().to_string().as_str()), Some(7))
     );
 }
+
+#[test]
+fn a_function_returns_its_value_to_a_let_an_argument_and_a_return() {
+    let fake = server(|_| Reply::json(200, json!({})));
+    let test = test(
+        r#"fn twice(n) {
+  return n * 2
+}
+fn quad(n) {
+  return twice(twice(n))
+}
+fn first_over(low) {
+  for i in 1..9 {
+    type "saw " + i
+    return i + low
+  }
+  type "never"
+}
+fn stop_early() {
+  type "once"
+  return
+  type "never"
+}
+test "t" {
+  let a = quad(3)
+  let b = twice(twice(a))
+  type a + b
+  let c = first_over(10)
+  stop_early()
+  type c
+}
+"#,
+    );
+    let (report, told) = played(&fake, &test);
+    assert_eq!(report.status, Status::Passed, "{told}");
+    assert_eq!(acts(&fake), ["type 60", "type saw 1", "type once", "type 11"]);
+}
+
+#[test]
+fn a_function_that_returned_nothing_gives_a_let_no_value() {
+    let fake = server(|_| Reply::json(200, json!({})));
+    let test = test(
+        "fn maybe(n) {\n  for i in [] {\n    return i\n  }\n}\ntest \"t\" {\n  let x = maybe(0)\n  type \"never\"\n}\n",
+    );
+    let (report, told) = played(&fake, &test);
+    assert_eq!(report.status, Status::Error, "{told}");
+    assert!(told.contains("maybe returned nothing"), "{told}");
+    assert!(acts(&fake).is_empty());
+}
+
+#[test]
+fn a_return_in_a_branch_ends_the_function() {
+    let fake = server(|_| Reply::json(200, json!({})));
+    let test = test(
+        "fn pick(n) {\n  if n > 1 {\n    return \"big\"\n  } else {\n    return \"small\"\n  }\n  type \"never\"\n}\ntest \"t\" {\n  let a = pick(5)\n  let b = pick(0)\n  type a + b\n}\n",
+    );
+    let (report, told) = played(&fake, &test);
+    assert_eq!(report.status, Status::Passed, "{told}");
+    assert_eq!(acts(&fake), ["type bigsmall"]);
+}

@@ -64,6 +64,7 @@ const STEPS: &[(&str, &str, &str)] = &[
     ("retry", "retry ${1:2} times {\n\t$0\n}", "lines tried again when they fail"),
     ("timeout", "timeout ${1:5s} {\n\t$0\n}", "lines that must finish in time"),
     ("on error", "on error {\n\t$0\n}", "lines run when the test fails"),
+    ("return", "return ${1:value}", "end the function, giving a value"),
     ("precondition", "precondition {\n\tcheck {\n\t\t$1\n\t}\n\tsetup {\n\t\t$0\n\t}\n}", "set up what a check needs"),
     ("if", "if ${1:condition} {\n\t$0\n}", "lines played when a check or condition holds"),
     ("if else", "if ${1:condition} {\n\t$2\n} else {\n\t$0\n}", "one set of lines or the other"),

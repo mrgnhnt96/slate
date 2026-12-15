@@ -326,3 +326,68 @@ test "sending" {
   tap mail.toolbar.archive timeout 2s
 }
 "#;
+
+const GIVES: &str = "fn two() {\n  return 2\n}\nfn none() {\n  return\n}\nfn add(a, b = 1) {\n  return a + b\n}\n";
+
+#[test]
+fn a_function_returns_a_value_to_a_let() {
+    let lines = test_lines(GIVES, "  let x = add(1)");
+    let [Line { action: Action::Call(call), .. }] = &lines[..] else { panic!("{lines:?}") };
+    assert_eq!((call.name.as_str(), call.bind.as_deref()), ("add", Some("x")));
+    let lines = test_lines(GIVES, "  let x = two()\n  expect x == 2");
+    assert_eq!(lines.len(), 2);
+}
+
+#[test]
+fn a_call_is_an_argument_or_a_return() {
+    let lines = test_lines(GIVES, "  let x = add(two(), add(1, 2))");
+    // Each inner call first, its result in a hidden variable; then the call.
+    let names: Vec<(&str, Option<&str>)> = lines
+        .iter()
+        .map(|line| match &line.action {
+            Action::Call(call) => (call.name.as_str(), call.bind.as_deref()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(names, [("two", Some("$call1")), ("add", Some("$call2")), ("add", Some("x"))]);
+    let file = file(&format!("{GIVES}fn wrap() {{\n  return add(1)\n}}\n"));
+    let wrap = file.functions.iter().find(|function| function.name == "wrap").unwrap();
+    assert!(matches!(
+        &wrap.lines[..],
+        [Line { action: Action::Call(_), .. }, Line { action: Action::Return(Return { value: Some(_), .. }), .. }]
+    ));
+}
+
+#[test]
+fn a_call_can_only_give_its_value_where_the_runner_plays_it() {
+    for line in ["  expect two() == 2", "  let x = two() + 1", "  let x = [1] | map(two())", "  let x = add(two() + 1)"]
+    {
+        assert!(parse(&format!("{GIVES}test \"t\" {{\n{line}\n}}\n")).is_err(), "{line}");
+    }
+}
+
+#[test]
+fn a_call_with_nothing_to_return_has_no_value() {
+    let defs = "fn log() {\n  wait 1ms\n}\n";
+    let error = first_error(&format!("{defs}test \"t\" {{\n  let x = log()\n}}\n"));
+    assert_eq!((error.line, error.message.as_str()), (5, "log returns nothing, so there's no value to take from it"));
+    // A bare return gives nothing either; later definitions count too.
+    let error = first_error(&format!("{GIVES}test \"t\" {{\n  let x = none()\n}}\n"));
+    assert!(error.message.contains("none returns nothing"), "{}", error.message);
+    assert!(parse("test \"t\" {\n  let x = later()\n}\nfn later() {\n  return 1\n}\n").is_ok());
+}
+
+#[test]
+fn return_goes_in_a_function() {
+    let error = first_error("test \"t\" {\n  return 1\n}\n");
+    assert!(error.message.starts_with("return goes in a fn"), "{}", error.message);
+    let error = first_error("before each {\n  return\n}\n");
+    assert!(error.message.starts_with("return goes in a fn"), "{}", error.message);
+    assert!(parse("fn f(a) {\n  for i in 1..3 {\n    return i\n  }\n}\n").is_ok());
+}
+#[test]
+fn a_misplaced_call_says_where_its_value_can_go() {
+    let message = |line: &str| first_error(&format!("{GIVES}test \"t\" {{\n{line}\n}}\n")).message;
+    assert!(message("  expect two() == 2").starts_with("two(...) can't go here"));
+    assert!(message("  let x = two() + 1").contains("take it with let first"));
+}

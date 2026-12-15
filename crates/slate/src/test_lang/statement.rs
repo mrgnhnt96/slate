@@ -453,7 +453,7 @@ pub(super) fn check_names(lines: &[Line]) -> Result<(), (usize, String)> {
                 };
                 recording.remove(at);
             }
-            Action::Step(_) | Action::Value(_) | Action::Call(_) | Action::Block(_) => {}
+            Action::Step(_) | Action::Value(_) | Action::Call(_) | Action::Block(_) | Action::Return(_) => {}
         }
     }
     Ok(())
