@@ -7,10 +7,16 @@
 //! The backend for a connection comes with its [`Client`]: an Android phone
 //! or emulator over `adb shell input` ([`Android`]), and an iOS simulator
 //! over `idb ui` ([`Simulator`]).
+//!
+//! The OS's own screen can be read too, for what the app's tree never has:
+//! `tap os "Allow"` finds a permission prompt's button by its label
+//! ([`Touch::elements`], [`tap_os`]).
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use slate::steps::{Click, Drag, LongPress, Place, Point, Scroll, Step};
+use slate::steps::{Click, Drag, LongPress, OS_SETTLE, OsTap, POLL, Place, Point, Scroll, Step};
+use slate::tree::Frame;
 use slate::wire::{TreeAnswer, Window};
 
 use crate::client::{Client, Failure};
@@ -39,6 +45,18 @@ pub enum Units {
     Points,
 }
 
+/// Where the Android screen is read to: `uiautomator dump` writes a file,
+/// and its own `/dev/tty` doesn't come back over `adb shell`.
+const DUMP: &str = "/data/local/tmp/slate-ui.xml";
+
+/// Something the OS shows, by its label, where it is in the backend's
+/// [`Units`]: a button of a permission prompt, as much as a view of the app.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Element {
+    pub label: String,
+    pub frame: Frame,
+}
+
 /// What the OS can do to a screen, in the backend's [`Units`].
 pub trait Touch: Send + Sync {
     /// What touches, for messages: `adb -s emulator-5554`.
@@ -59,6 +77,9 @@ pub trait Touch: Send + Sync {
     fn back(&self) -> Result<(), String>;
     /// The Home button.
     fn home(&self) -> Result<(), String>;
+    /// What the OS shows on the screen now, each with a label, read from
+    /// the OS's own accessibility: every app's, the system's dialogs too.
+    fn elements(&self) -> Result<Vec<Element>, String>;
 }
 
 /// An Android device over `adb -s <serial> shell input`, in physical pixels.
@@ -133,6 +154,87 @@ impl Touch for Android {
     fn home(&self) -> Result<(), String> {
         self.key("KEYCODE_HOME")
     }
+
+    fn elements(&self) -> Result<Vec<Element>, String> {
+        let dump = format!("uiautomator dump {DUMP} > /dev/null && cat {DUMP}");
+        let xml = self.shell(&[dump])?;
+        if !xml.contains("<hierarchy") {
+            return Err(format!("uiautomator dump didn't read the screen: {}", xml.trim()));
+        }
+        Ok(android_elements(&xml))
+    }
+}
+
+/// The labelled nodes of a `uiautomator dump`: each node's text, and its
+/// content description, with its bounds (`[x1,y1][x2,y2]`) in pixels.
+fn android_elements(xml: &str) -> Vec<Element> {
+    let mut elements = Vec::new();
+    for tag in xml.split("<node ").skip(1) {
+        let tag = tag.split_once('>').map_or(tag, |(tag, _)| tag);
+        let Some(frame) = attribute(tag, "bounds").as_deref().and_then(bounds) else {
+            continue;
+        };
+        if frame.width <= 0. || frame.height <= 0. {
+            continue;
+        }
+        let mut labels: Vec<String> = ["text", "content-desc"].iter().filter_map(|name| attribute(tag, name)).collect();
+        labels.dedup();
+        elements
+            .extend(labels.into_iter().filter(|label| !label.trim().is_empty()).map(|label| Element { label, frame }));
+    }
+    elements
+}
+
+/// An attribute's value in a tag's text, its entities read.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let start = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+    let value = &tag[start..start + tag[start..].find('"')?];
+    Some(unescape(value))
+}
+
+/// XML's entities, `&amp;` and `&#10;` and the rest, as their characters.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(end) = rest.find(';') else { break };
+        let entity = &rest[1..end];
+        let read = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .map(|hex| u32::from_str_radix(hex, 16))
+                .or_else(|| entity.strip_prefix('#').map(str::parse))
+                .and_then(Result::ok)
+                .and_then(char::from_u32),
+        };
+        match read {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `[x1,y1][x2,y2]` as a frame.
+fn bounds(text: &str) -> Option<Frame> {
+    let numbers: Vec<f32> =
+        text.split(['[', ']', ',']).filter(|part| !part.is_empty()).map(str::parse).collect::<Result<_, _>>().ok()?;
+    let [x1, y1, x2, y2] = numbers[..] else { return None };
+    Some(Frame { x: x1, y: y1, width: x2 - x1, height: y2 - y1 })
 }
 
 /// The `cur=1080x2340` size from `dumpsys window displays`: the screen as
@@ -237,6 +339,29 @@ impl Touch for Simulator {
     fn home(&self) -> Result<(), String> {
         self.ui("button", &["HOME".into()])
     }
+
+    fn elements(&self) -> Result<Vec<Element>, String> {
+        let described = self.idb(&["ui", "describe-all"], &["--json".into()])?;
+        simulator_elements(&described)
+    }
+}
+
+/// The labelled elements of `idb ui describe-all --json`: each one's
+/// `AXLabel` and `frame`, in points.
+fn simulator_elements(described: &str) -> Result<Vec<Element>, String> {
+    let described: serde_json::Value =
+        serde_json::from_str(described).map_err(|error| format!("idb ui describe-all --json: {error}"))?;
+    let all = described.as_array().ok_or("idb ui describe-all --json didn't give a list")?;
+    Ok(all
+        .iter()
+        .filter_map(|element| {
+            let label = element["AXLabel"].as_str().filter(|label| !label.trim().is_empty())?;
+            let frame = &element["frame"];
+            let number = |key: &str| frame[key].as_f64().map(|n| n as f32);
+            let frame = Frame { x: number("x")?, y: number("y")?, width: number("width")?, height: number("height")? };
+            (frame.width > 0. && frame.height > 0.).then(|| Element { label: label.to_owned(), frame })
+        })
+        .collect())
 }
 
 /// The udid `simctl list devices -j` gives for `device`: the only booted
@@ -302,6 +427,62 @@ fn idb_failed(why: &str) -> String {
     why.to_owned()
 }
 
+/// A label as `tap os` matches it: its words in lower case, one space
+/// apart, and iOS's curly apostrophe (`Don’t Allow`) a straight one.
+fn said(label: &str) -> String {
+    label.replace('\u{2019}', "'").split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// The first element whose label is `label`, as [`said`] reads both.
+pub fn find<'a>(elements: &'a [Element], label: &str) -> Option<&'a Element> {
+    let wanted = said(label);
+    elements.iter().find(|element| said(&element.label) == wanted)
+}
+
+/// Plays `tap os`: reads the OS's screen until `tap.label` is on it, lets
+/// it settle for `settle`, reads it once more for where it is now, and taps
+/// its middle. A prompt still sliding in when it's first seen takes a tap
+/// in the wrong place, so the settle comes before the tap, not after.
+pub fn tap_os(touch: &dyn Touch, tap: &OsTap, settle: Duration) -> Result<(), Problem> {
+    let os = |why: String| Problem::error(format!("{}: {why}", touch.name()));
+    let deadline = Instant::now() + Duration::from_millis(tap.timeout);
+    let mut settled = false;
+    loop {
+        let elements = touch.elements().map_err(os)?;
+        if let Some(found) = find(&elements, &tap.label) {
+            if !settled {
+                settled = true;
+                std::thread::sleep(settle);
+                continue;
+            }
+            let (x, y) = found.frame.center();
+            return touch.tap(x.round() as i32, y.round() as i32, 1).map_err(os);
+        }
+        if Instant::now() >= deadline {
+            return Err(Problem::failure(not_shown(&tap.label, tap.timeout, &elements)));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Why `tap os` found nothing: what the OS showed instead.
+fn not_shown(label: &str, timeout: u64, elements: &[Element]) -> String {
+    let mut labels: Vec<String> = Vec::new();
+    for element in elements {
+        let shown = format!("{:?}", element.label.trim());
+        if !labels.contains(&shown) {
+            labels.push(shown);
+        }
+    }
+    let seconds = timeout as f64 / 1000.;
+    let shows = match labels.len() {
+        0 => "nothing with a label".to_owned(),
+        n if n > 20 => format!("{} and {} more", labels[..20].join(", "), n - 20),
+        _ => labels.join(", "),
+    };
+    format!("the OS showed nothing labelled {label:?} within {seconds}s; it shows {shows}")
+}
+
 /// Whether a step the app turned down with `failure` goes to the OS
 /// instead: a gesture the app says it didn't run, because it can't do that
 /// gesture (`unsupported`), the node takes no such action (`no_action`) or
@@ -336,6 +517,7 @@ pub fn play(client: &Client, touch: &dyn Touch, step: &Step) -> Result<(), Probl
     match step {
         Step::Back => return os(touch.back()),
         Step::Home => return os(touch.home()),
+        Step::TapOs(tap) => return tap_os(touch, tap, OS_SETTLE),
         _ => {}
     }
     let answer = client.tree()?;
@@ -449,6 +631,9 @@ pub mod fake {
             if args.contains(&"dumpsys".to_owned()) {
                 return Ok("Display: mDisplayId=0\n  init=1080x2340 440dpi cur=1080x2340 app=1080x2208\n".into());
             }
+            if args.iter().any(|arg| arg.starts_with("uiautomator dump")) {
+                return Ok(DUMPED.into());
+            }
             Ok(String::new())
         }
         fn start(&mut self, _: &str, _: &[String], _: &[(String, String)], _: &Path) -> Result<u32, String> {
@@ -456,6 +641,16 @@ pub mod fake {
         }
         fn stop(&mut self, _: u32) {}
     }
+
+    /// API 29's camera prompt over the app, as `uiautomator dump` writes it.
+    pub const DUMPED: &str = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">
+<node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.android.permissioncontroller" content-desc="" bounds="[0,0][1080,2340]">
+<node index="0" text="Allow &lt;b&gt;Example&lt;/b&gt; to take pictures and record video?" resource-id="com.android.permissioncontroller:id/permission_message" class="android.widget.TextView" content-desc="" bounds="[105,1080][975,1180]" />
+<node index="1" text="Deny" resource-id="com.android.permissioncontroller:id/permission_deny_button" class="android.widget.Button" content-desc="" bounds="[600,1250][780,1376]" />
+<node index="2" text="ALLOW" resource-id="com.android.permissioncontroller:id/permission_allow_button" class="android.widget.Button" content-desc="" bounds="[780,1250][975,1376]" />
+<node index="3" text="" resource-id="" class="android.widget.ImageView" content-desc="Don&apos;t ask again" bounds="[105,1200][180,1240]" />
+<node index="4" text="Hidden" resource-id="" class="android.view.View" content-desc="" bounds="[0,0][0,0]" />
+</node></hierarchy>"#;
 
     /// An Android device on `emulator-5554`, and what it was sent.
     pub fn android() -> (Android, Adb) {
@@ -485,6 +680,7 @@ pub mod fake {
             self.0.lock().unwrap().push(format!("{program} {}", args.join(" ")));
             match args.first().map(String::as_str) {
                 Some("simctl") => Ok(SIMCTL.into()),
+                Some("ui") if args.get(1).is_some_and(|arg| arg == "describe-all") => Ok(DESCRIBED.into()),
                 Some("describe") => Ok(r#"{"screen_dimensions": {"width": 1206, "height": 2622, "density": 3.0,
                     "width_points": 402, "height_points": 874}}"#
                     .into()),
@@ -496,6 +692,17 @@ pub mod fake {
         }
         fn stop(&mut self, _: u32) {}
     }
+
+    /// The notification prompt over the app, as `idb ui describe-all --json`
+    /// gives it, in points.
+    pub const DESCRIBED: &str = r#"[
+        {"AXLabel": "Slate Flutter", "type": "Application", "frame": {"x": 0, "y": 0, "width": 402, "height": 874}},
+        {"AXLabel": "“Slate Flutter” Would Like to Send You Notifications", "type": "StaticText",
+         "frame": {"x": 61, "y": 360, "width": 280, "height": 40}},
+        {"AXLabel": "Don’t Allow", "type": "Button", "frame": {"x": 61, "y": 470, "width": 140, "height": 44}},
+        {"AXLabel": "Allow", "type": "Button", "frame": {"x": 201, "y": 470, "width": 140, "height": 44}},
+        {"AXLabel": null, "type": "Group", "frame": {"x": 0, "y": 0, "width": 10, "height": 10}}
+    ]"#;
 
     /// The booted simulator, and what it was sent.
     pub fn simulator() -> (Simulator, Idb) {
@@ -736,6 +943,73 @@ mod tests {
             play(&client, &simulator, &step(json.clone())).unwrap();
             assert_eq!(ui(&idb), [sent], "{json}");
         }
+    }
+
+    #[test]
+    fn reads_androids_screen_from_uiautomator() {
+        let (android, adb) = android();
+        let elements = android.elements().unwrap();
+        let labels: Vec<&str> = elements.iter().map(|element| element.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Allow <b>Example</b> to take pictures and record video?", "Deny", "ALLOW", "Don't ask again"],
+            "entities read, empty and zero-sized nodes left out"
+        );
+        assert_eq!(elements[2].frame, Frame { x: 780., y: 1250., width: 195., height: 126. });
+        assert_eq!(
+            calls(&adb),
+            [format!("adb -s emulator-5554 shell uiautomator dump {DUMP} > /dev/null && cat {DUMP}")]
+        );
+        assert_eq!(unescape("a &amp;&#65;&#x42; &nope; & b"), "a &AB &nope; & b");
+        assert_eq!(bounds("[1,2][30,40]"), Some(Frame { x: 1., y: 2., width: 29., height: 38. }));
+        assert_eq!(bounds("[1,2]"), None);
+    }
+
+    #[test]
+    fn finds_a_label_whole_in_any_case() {
+        let elements = simulator_elements(fake::DESCRIBED).unwrap();
+        assert_eq!(elements.len(), 4, "the label-less group is left out");
+        assert_eq!(find(&elements, "allow").unwrap().frame.x, 201., "not Don’t Allow");
+        assert_eq!(find(&elements, "Don't  Allow").unwrap().frame.x, 61., "a straight apostrophe finds a curly one");
+        assert!(find(&elements, "Allo").is_none());
+        assert!(simulator_elements("{}").unwrap_err().contains("didn't give a list"));
+    }
+
+    #[test]
+    fn taps_an_os_label_at_its_middle() {
+        let (phone, adb) = android();
+        tap_os(&phone, &OsTap::new("Allow"), Duration::ZERO).unwrap();
+        assert_eq!(fake::inputs(&adb), ["input tap 878 1313"], "ALLOW's middle");
+        let (phone, adb) = android();
+        tap_os(&phone, &OsTap::new("Deny"), Duration::ZERO).unwrap();
+        let dump = format!("uiautomator dump {DUMP} > /dev/null && cat {DUMP}");
+        assert_eq!(calls(&adb).iter().filter(|call| call.ends_with(&dump)).count(), 2, "read again once settled");
+
+        let (simulator, idb) = simulator();
+        tap_os(&simulator, &OsTap::new("Allow"), Duration::ZERO).unwrap();
+        let taps: Vec<String> = ui(&idb).into_iter().filter(|call| call.starts_with("idb ui tap")).collect();
+        assert_eq!(taps, ["idb ui tap 271 492"], "in points");
+
+        let (phone, adb) = android();
+        let missing = tap_os(&phone, &OsTap { label: "Always".into(), timeout: 0 }, Duration::ZERO).unwrap_err();
+        assert_eq!(missing.kind, crate::report::Kind::Failure);
+        assert!(
+            missing.message.contains("nothing labelled \"Always\" within 0s; it shows \"Allow <b>Example</b>"),
+            "{}",
+            missing.message
+        );
+        assert_eq!(fake::inputs(&adb), Vec::<String>::new(), "nothing was tapped");
+    }
+
+    #[test]
+    fn says_what_the_os_shows_when_the_label_isnt_there() {
+        let many: Vec<Element> = (0..25)
+            .map(|n| Element { label: format!("row {}", n % 23), frame: Frame { x: 0., y: 0., width: 1., height: 1. } })
+            .collect();
+        let said = not_shown("Allow", 2500, &many);
+        assert!(said.ends_with("\"row 19\" and 3 more"), "{said}");
+        assert!(said.contains("within 2.5s"), "{said}");
+        assert!(not_shown("Allow", 1000, &[]).ends_with("it shows nothing with a label"));
     }
 
     #[test]

@@ -160,6 +160,54 @@ pub enum Step {
     /// The phone's Home button, pressed by the OS: `"home"`. Needs a phone
     /// connection (`slate drive --to`).
     Home,
+    /// Taps something the phone's OS draws, found by its label on the OS's
+    /// own screen, not in the app's tree: a permission prompt's `Allow`, a
+    /// system dialog's button. `{"tap_os": "Allow"}`, or `{"tap_os":
+    /// {"label": "Allow", "timeout": 5000}}`. Needs a phone connection
+    /// (`slate drive --to`).
+    TapOs(OsTap),
+}
+
+/// A `tap_os` step: waits up to `timeout` for `label` on the OS's screen,
+/// lets it settle for [`OS_SETTLE`], and taps its middle.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OsTap {
+    /// The label the OS gives it, matched whole but in any case: `Allow`
+    /// finds `ALLOW` and not `Don't Allow`.
+    pub label: String,
+    /// Milliseconds to wait for it at most.
+    pub timeout: u64,
+}
+
+/// How long a `tap_os` step lets what it found settle before it taps: a
+/// prompt that's still sliding in takes the tap somewhere else.
+pub const OS_SETTLE: Duration = Duration::from_millis(1000);
+
+impl OsTap {
+    pub fn new(label: impl Into<String>) -> Self {
+        Self { label: label.into(), timeout: UNTIL_TIMEOUT }
+    }
+}
+
+impl<'de> Deserialize<'de> for OsTap {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Form {
+            label: String,
+            #[serde(default = "until_timeout")]
+            timeout: u64,
+        }
+
+        match Value::deserialize(deserializer)? {
+            Value::String(label) => Ok(OsTap::new(label)),
+            value @ Value::Object(_) => {
+                let Form { label, timeout } = serde_json::from_value(value).map_err(D::Error::custom)?;
+                Ok(OsTap { label, timeout })
+            }
+            _ => Err(D::Error::custom("tap_os takes a label, or {\"label\": …, \"timeout\": …}")),
+        }
+    }
 }
 
 /// A `compare` step: `{"compare": "home"}`, or `{"compare": {"name": "card",
@@ -1052,6 +1100,7 @@ impl Step {
             Step::Until(until) => format!("until {}", until.check().describe()),
             Step::Back => "back".into(),
             Step::Home => "home".into(),
+            Step::TapOs(tap) => format!("tap os {:?}", tap.label),
         }
     }
 
@@ -1065,7 +1114,7 @@ impl Step {
             | Step::LongPress(LongPress { os, .. })
             | Step::Scroll(Scroll { os, .. })
             | Step::Drag(Drag { os, .. }) => *os,
-            Step::Back | Step::Home => true,
+            Step::Back | Step::Home | Step::TapOs(_) => true,
             _ => false,
         }
     }
@@ -1100,7 +1149,8 @@ impl Step {
             | Step::Until(_)
             | Step::Expect(_)
             | Step::Back
-            | Step::Home => {
+            | Step::Home
+            | Step::TapOs(_) => {
                 return None;
             }
         })
@@ -1120,6 +1170,7 @@ impl Step {
             Step::Choose(choose) => Duration::from_millis(choose.timeout),
             Step::Clear(_) | Step::SetValue(_) => SETTLE * 2,
             Step::Until(until) => Duration::from_millis(until.timeout),
+            Step::TapOs(tap) => Duration::from_millis(tap.timeout) + OS_SETTLE,
             _ => Duration::ZERO,
         }
     }
@@ -1186,6 +1237,12 @@ impl Step {
                 Ok(())
             }
             Step::Menu(path) => menu_path(path).map(drop),
+            Step::TapOs(tap) => {
+                if tap.label.trim().is_empty() {
+                    return Err("say what to tap by the label the OS gives it, like tap os \"Allow\"".into());
+                }
+                Ok(())
+            }
             Step::Press(node) | Step::Focus(node) | Step::Unhover(node) | Step::Clear(node) => node.check(),
             Step::Expect(check) => check.check(),
             Step::Until(until) => until.node.check(),
@@ -1745,6 +1802,28 @@ mod tests {
             (r#"[{"scroll": {"node": "a", "ticks": 2, "os": true}}]"#, "by dx or dy"),
             (r#"[{"scroll": {"until": "a", "dy": 40, "os": true}}]"#, "until a node"),
             (r#"[{"drag": {"from": "a", "by": {"x": 1, "y": 0}, "modifiers": "alt", "os": true}}]"#, "modifier"),
+        ] {
+            let problem = parse(bad).unwrap_err();
+            assert!(problem.contains(says), "{bad}: {problem}");
+        }
+    }
+
+    #[test]
+    fn tap_os_takes_a_label_or_a_label_and_timeout() {
+        let steps =
+            parse(r#"["home", {"tap_os": "Allow"}, {"tap_os": {"label": "Don't Allow", "timeout": 2000}}]"#).unwrap();
+        assert_eq!(steps[1], Step::TapOs(OsTap::new("Allow")));
+        assert_eq!(steps[2], Step::TapOs(OsTap { label: "Don't Allow".into(), timeout: 2000 }));
+        assert!(steps[1].os() && steps[1].act_form().is_none());
+        assert_eq!(steps[1].describe(), "tap os \"Allow\"");
+        assert_eq!(steps[2].duration(), Duration::from_millis(2000) + OS_SETTLE);
+        let written = serde_json::to_value(&steps).unwrap();
+        assert_eq!(written[1], serde_json::json!({"tap_os": {"label": "Allow", "timeout": UNTIL_TIMEOUT}}));
+        assert_eq!(parse(&written.to_string()).unwrap(), steps);
+        for (bad, says) in [
+            (r#"[{"tap_os": " "}]"#, "the label the OS gives it"),
+            (r#"[{"tap_os": 3}]"#, "tap_os takes a label"),
+            (r#"[{"tap_os": {"label": "Allow", "node": "a"}}]"#, "unknown field"),
         ] {
             let problem = parse(bad).unwrap_err();
             assert!(problem.contains(says), "{bad}: {problem}");

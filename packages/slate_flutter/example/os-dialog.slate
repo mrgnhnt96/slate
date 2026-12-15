@@ -1,0 +1,23 @@
+// A prompt the OS draws over the app, found by its label on the OS's own
+// screen and tapped: the app's tree never has it. "Ask permission" asks for
+// notifications (the camera on Android before 13), and the OS asks the
+// person, with Allow, which `tap os` finds and taps once it has settled.
+//
+// The OS asks once: install the app afresh (iOS), or revoke the permission
+// (adb shell pm revoke dev.slate.slate_flutter_example
+// android.permission.CAMERA), before playing it again.
+//
+//   slate connect --android dev.slate.slate_flutter_example --as phone
+//   slate connect --simulator dev.slate.slateFlutterExample --as phone
+//   slate drive --to phone --steps packages/slate_flutter/example/os-dialog.slate --out run
+
+test "taps the permission prompt's Allow by its label" @phone {
+  wait for #ask within 10s
+  expect text(#permission) == "Permission: not asked"
+
+  tap #ask
+  tap os "Allow" within 10s
+  wait for text(#permission) == "Permission: granted" within 5s
+
+  shot "granted"
+}

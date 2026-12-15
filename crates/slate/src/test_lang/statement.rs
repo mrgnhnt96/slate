@@ -14,6 +14,8 @@
 //! tap #allow like a finger          a real tap by the OS (a phone): also click, long
 //!                                   press, scroll by and drag end with like a finger
 //! back, home                        the phone's Back and Home buttons, by the OS
+//! tap os "Allow" within 5s          what the phone's OS draws, by its label: a
+//!                                   permission prompt's button (10s when it doesn't say)
 //! focus #message
 //! type "hi"                         typed into what has focus
 //! type "hi" into #message           focus, then type
@@ -42,7 +44,7 @@
 use serde_json::Value;
 
 use crate::steps::{
-    self, At, Button, Choose, Click, Compare, Drag, Edge, FileDrop, LongPress, NodeValue, Place, Point, Scroll,
+    self, At, Button, Choose, Click, Compare, Drag, Edge, FileDrop, LongPress, NodeValue, OsTap, Place, Point, Scroll,
     SetValue, Step, Until,
 };
 
@@ -108,6 +110,12 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
             step(Step::LongPress(LongPress { place, duration, os }))
         }
         "tap" => {
+            if cursor.peek_word() == Some("os") {
+                cursor.expect("os")?;
+                let label = cursor.string("the label the OS shows, in quotes, like tap os \"Allow\"")?;
+                let timeout = within(cursor)?.unwrap_or(steps::UNTIL_TIMEOUT);
+                return step(Step::TapOs(OsTap { label, timeout }));
+            }
             let place = place(cursor)?;
             if finger(cursor)? {
                 return step(Step::Click(Click { place, ..Click::at(0., 0.) }.by_finger()));
@@ -301,7 +309,7 @@ const VALUE_MARKS: &[&str] = &["==", "!=", ">", "<", "+", "-", "*", "/", "|", ".
 fn known() -> &'static str {
     "a line is let, click, double/triple/right/middle click, hover, unhover, move, long press, tap, focus, type, press, \
      clear, set, choose, scroll, drag, drop, menu, menus, resize, wait, wait for, expect, shot, tree, compare, \
-     record, stop record, back or home"
+     record, stop record, back, home or tap os"
 }
 
 /// A name in quotes after a step that saves something.

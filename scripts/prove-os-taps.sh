@@ -15,7 +15,13 @@
 #     button, a tap like a finger opens the details page and `back` (a swipe
 #     in from the left edge) closes it;
 #   - `home` leaves the app: for the launcher on Android, for the home
-#     screen on the simulator.
+#     screen on the simulator;
+#   - a permission prompt the OS draws over the app, which the app's tree
+#     never has, is found by its label and its Allow tapped (`tap os
+#     "Allow"`, packages/slate_flutter/example/os-dialog.slate), and the OS
+#     then holds the permission as granted.
+#
+# The example is installed afresh on each device, so the OS asks again.
 #
 #   scripts/prove-os-taps.sh [--android SERIAL] [--simulator UDID] [--out DIR]
 #
@@ -75,6 +81,15 @@ os_taps() {
   echo "  shot: $dir/drive/end.png"
 }
 
+# Plays os-dialog.slate over a connection: Allow on the permission prompt.
+os_dialog() {
+  local to="$1"
+  "$slate" drive --to "$to" --steps "$example/os-dialog.slate" --out "$dir/dialog" > "$dir/dialog.log" 2>&1 \
+    || fail "os-dialog.slate: $(tail -5 "$dir/dialog.log")"
+  echo "  os-dialog.slate: tap os \"Allow\" found the permission prompt's button by its label and tapped it"
+  echo "  shot: $dir/dialog/granted.png"
+}
+
 # Whether the app's tree, saved to a file, has a node with this id.
 has_node() {
   local to="$1" id="$2" file="$dir/tree-$RANDOM.json"
@@ -104,11 +119,20 @@ if [ "$android" = 1 ]; then
 
   echo "android ($serial, $(adb shell getprop ro.product.model | tr -d '\r'), API $(adb shell getprop ro.build.version.sdk | tr -d '\r')):"
   (cd "$example" && "$flutter" build apk --debug > "$dir/build.log" 2>&1) || fail "flutter build apk --debug: $dir/build.log"
-  adb install -r "$example/build/app/outputs/flutter-apk/app-debug.apk" > /dev/null
+  adb uninstall "$package" > /dev/null 2>&1 || true
+  adb install "$example/build/app/outputs/flutter-apk/app-debug.apk" > /dev/null
 
   # Taps, long presses and swipes, on a fresh launch.
   "$slate" connect --android "$package" --serial "$serial" --as android > /dev/null
   os_taps android
+
+  # The permission prompt: notifications from Android 13, the camera before.
+  permission=android.permission.CAMERA
+  [ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" -lt 33 ] || permission=android.permission.POST_NOTIFICATIONS
+  os_dialog android
+  adb shell dumpsys package "$package" | grep -q "$permission: granted=true" \
+    || fail "the prompt was tapped, but Android doesn't hold $permission as granted"
+  echo "  Android holds $permission as granted"
 
   # Back: a tap like a finger on the field brings the keyboard up, and Back
   # puts it away.
@@ -150,11 +174,16 @@ print(booted[0] if len(booted) == 1 else "")')"
   echo "iOS simulator ($device, $(idb describe --udid "$device" --json | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d["name"] + ", " + d["os_version"])')):"
   (cd "$example" && "$flutter" build ios --simulator --debug > "$dir/build.log" 2>&1) \
     || fail "flutter build ios --simulator --debug: $dir/build.log"
+  xcrun simctl uninstall "$device" "$bundle" > /dev/null 2>&1 || true
   xcrun simctl install "$device" "$example/build/ios/iphonesimulator/Runner.app"
 
   # Taps, long presses and swipes, on a fresh launch.
   "$slate" connect --simulator "$bundle" --device "$device" --as simulator > /dev/null
   os_taps simulator
+
+  # The notification prompt, which only the OS's screen has. The app says
+  # Permission: granted only when iOS answers that it was allowed.
+  os_dialog simulator
 
   # Back: a tap like a finger opens the details page, and Back, a swipe in
   # from the left edge, goes back from it. The page has to have finished

@@ -66,6 +66,7 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | `{"expect": {"node": "send", "is": "enabled"}}` | Checks a node once, now: a [check](#checks). Fails with what it saw instead. |
 | `{"click": {"node": "allow", "os": true}}` | `"os": true` on `click`, `long_press`, `scroll` or `drag` sends it as a real touch from the phone's OS instead of through the app ([touches the OS sends](#touches-the-os-sends)): a click is a tap (`count` taps, left button, no modifiers), a long press a swipe that doesn't move, a drag a swipe (default 300 ms), a scroll a swipe by `dx` and `dy` only. Only on an Android or simulator connection, with `slate drive --to`. |
 | `"back"`, `"home"` | Presses the phone's Back or Home button. On the iOS simulator, which has no Back button, `back` swipes in from the left edge. Only on an Android or simulator connection. |
+| `{"tap_os": "Allow"}`, `{"tap_os": {"label": "Allow", "timeout": 5000}}` | Taps something the phone's OS draws, which the app's tree never has, such as a permission prompt's button, found by its label on the OS's own screen ([OS labels](#tapping-what-the-os-draws-by-its-label)). Waits up to `timeout` ms (default 10 s) for it, then 1 s more for it to settle. Only on an Android or simulator connection. |
 
 After each step Slate waits 50 ms and draws a frame, so the next click lands on what the window shows now.
 
@@ -244,6 +245,7 @@ Each `test "name" { … }` block is a test, with its steps one to a line between
 | `record "typing" as gif` (or `mp4`), `stop record "typing"` | `record`, `stop_record` ([run reports](#run-reports)) |
 | `tap #allow like a finger`, `tap at 120, 40 like a finger`, `double click #pad like a finger`, `long press #pad for 1s like a finger`, `scroll #rows by 0, 300 like a finger`, `drag #chip to #bin over 400ms like a finger` | the step with `"os": true`: a real touch from the phone's OS ([touches the OS sends](#touches-the-os-sends)); `tap … like a finger` is a `click` |
 | `back`, `home` | `back`, `home`: the phone's buttons |
+| `tap os "Allow"`, `tap os "Don't Allow" within 5s` | `tap_os`: what the phone's OS draws, by its label (10 s when it doesn't say `within`) |
 
 A check is a node and what holds of it ([checks](#checks)):
 
@@ -617,6 +619,26 @@ On a connection made with `slate connect --android` or `--simulator`, slate can 
 - A node is found in the app's tree as it is when the step plays, and touched in its middle (or where `at` says): `(window.x + x) * window.scale` device pixels across and `(window.y + y) * window.scale` down on Android, `window.x + x` and `window.y + y` points on the simulator, the window being `GET /tree`'s. A place outside the window or off the screen fails, without touching anything.
 - A long press is a swipe that doesn't move, for its `duration`. A scroll swipes from its place (the window's middle without one) the other way by `dx` and `dy` points over 500 ms, kept on the screen, so a list can coast a little past it.
 - On the simulator, `back` is an edge swipe from the left side, at half the height, to 60% of the width over 300 ms. It pops a navigation stack, as it does under a finger, and does nothing else; wait for a page to finish sliding in before swiping it away. `home` presses the simulator's Home button. The simulator is taken to be upright.
+
+#### Tapping what the OS draws, by its label
+
+A permission prompt, a system alert or a share sheet is drawn by the OS, over the app, and the app's tree never has it. `tap os "Allow"` (`{"tap_os": "Allow"}`) finds it on the OS's own screen by its label and taps its middle:
+
+```
+test "allows notifications" @phone {
+  tap #ask
+  tap os "Allow" within 10s
+  wait for text(#permission) == "Permission: granted"
+}
+```
+
+- Slate reads what the OS shows: `uiautomator dump` on Android (each node's `text` and `content-desc`, bounds in pixels), `idb ui describe-all --json` on the simulator (each element's `AXLabel`, frame in points).
+- The label matches whole, in any case, with runs of spaces as one and `’` as `'`: `"allow"` finds `ALLOW`, and `"Allow"` never finds `Don't Allow`.
+- It looks again every 100 ms until the label shows, for up to `within` (10 s by default). Once it shows, slate waits 1 s for the prompt to finish sliding in and reads the screen again before it taps, since a tap on a prompt still moving can miss it.
+- When the label doesn't show in time, the test fails and says what the OS shows instead: `the OS showed nothing labelled "Allow" within 10s; it shows "Deny", "ALLOW"…`.
+- The OS asks for a permission once. To be asked again, install the app afresh (both), or revoke it on Android: `adb shell pm revoke <package> android.permission.CAMERA`.
+
+`packages/slate_flutter/example/os-dialog.slate` taps the example's "Ask permission" button and the prompt's Allow: for notifications on iOS and from Android 13, and for the camera on Android before 13, which shows no notification prompt.
 
 ### Screenshot baselines
 

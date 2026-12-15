@@ -119,7 +119,8 @@ pub(crate) async fn act(handle: AnyWindowHandle, step: &Step, folder: &Path, cx:
         | Step::Expect(_)
         | Step::Compare(_)
         | Step::Back
-        | Step::Home => Err(format!("{} isn't something the app does", step.describe())),
+        | Step::Home
+        | Step::TapOs(_) => Err(format!("{} isn't something the app does", step.describe())),
     }
 }
 
@@ -398,7 +399,8 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
         | Step::Expect(_)
         | Step::Until(_)
         | Step::Back
-        | Step::Home => {
+        | Step::Home
+        | Step::TapOs(_) => {
             unreachable!("played by `play`")
         }
     }

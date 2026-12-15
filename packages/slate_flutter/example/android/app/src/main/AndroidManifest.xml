@@ -1,4 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- What the example's "Ask permission" button asks for, so slate can
+         tap the OS's prompt by its label: notifications from Android 13,
+         the camera before it. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
     <application
         android:label="slate_flutter_example"
         android:name="${applicationName}"
