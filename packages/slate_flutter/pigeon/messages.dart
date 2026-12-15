@@ -38,6 +38,29 @@ class ViewOrigin {
   double y;
 }
 
+/// One permission as the OS has it, before the Dart side turns it into a
+/// state: see `lib/src/permissions.dart`.
+class PermissionReading {
+  PermissionReading({required this.name, required this.status, required this.exists, this.rationale});
+
+  /// Slate's name for it, such as `camera`.
+  String name;
+
+  /// iOS: the framework's own authorization status, as its raw value
+  /// (`AVAuthorizationStatus`, `PHAuthorizationStatus` and so on), or -1
+  /// when the framework can't be loaded. Android: 1 when granted, 0 when
+  /// not.
+  int status;
+
+  /// Android: false when this API level has no runtime permission for it,
+  /// so the app has it from install. iOS: always true.
+  bool exists;
+
+  /// Android: `shouldShowRequestPermissionRationale`, null without an
+  /// activity. iOS: null.
+  bool? rationale;
+}
+
 @HostApi()
 abstract class SlateHostApi {
   AppInfo appInfo();
@@ -60,4 +83,17 @@ abstract class SlateHostApi {
   /// iOS: the Flutter view controller's view in its window, which fills the
   /// screen. Null when there's no view yet.
   ViewOrigin? viewOrigin();
+
+  /// Every permission in [names], read without asking. Async because iOS
+  /// reads notifications' settings with a callback.
+  @asyncCallback
+  List<PermissionReading> permissions(List<String> names);
+
+  /// Makes the app's own OS request for [name] and answers once the user
+  /// has, or at once when the OS shows no prompt: a permission already
+  /// answered, Android below the API level it starts at, or iOS
+  /// notifications with [provisional]. Fails with code `failed` when the
+  /// app can't ask, such as with no activity on Android.
+  @asyncCallback
+  PermissionReading requestPermission(String name, bool provisional);
 }

@@ -294,6 +294,75 @@ data class ViewOrigin (
     return "ViewOrigin(x=$x, y=$y)"
   }
 }
+
+/**
+ * One permission as the OS has it, before the Dart side turns it into a
+ * state: see `lib/src/permissions.dart`.
+ *
+ * Generated class from Pigeon that represents data sent in messages.
+ */
+data class PermissionReading (
+  /** Slate's name for it, such as `camera`. */
+  val name: String,
+  /**
+   * iOS: the framework's own authorization status, as its raw value
+   * (`AVAuthorizationStatus`, `PHAuthorizationStatus` and so on), or -1
+   * when the framework can't be loaded. Android: 1 when granted, 0 when
+   * not.
+   */
+  val status: Long,
+  /**
+   * Android: false when this API level has no runtime permission for it,
+   * so the app has it from install. iOS: always true.
+   */
+  val exists: Boolean,
+  /**
+   * Android: `shouldShowRequestPermissionRationale`, null without an
+   * activity. iOS: null.
+   */
+  val rationale: Boolean? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): PermissionReading {
+      val name = pigeonVar_list[0] as String
+      val status = pigeonVar_list[1] as Long
+      val exists = pigeonVar_list[2] as Boolean
+      val rationale = pigeonVar_list[3] as Boolean?
+      return PermissionReading(name, status, exists, rationale)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      name,
+      status,
+      exists,
+      rationale,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as PermissionReading
+    return MessagesPigeonUtils.deepEquals(this.name, other.name) && MessagesPigeonUtils.deepEquals(this.status, other.status) && MessagesPigeonUtils.deepEquals(this.exists, other.exists) && MessagesPigeonUtils.deepEquals(this.rationale, other.rationale)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.name)
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.status)
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.exists)
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.rationale)
+    return result
+  }
+  override fun toString(): String {
+    return "PermissionReading(name=$name, status=$status, exists=$exists, rationale=$rationale)"
+  }
+}
 private open class MessagesPigeonCodec : StandardMessageCodec() {
   override fun readValueOfType(type: Byte, buffer: ByteBuffer): Any? {
     return when (type) {
@@ -307,6 +376,11 @@ private open class MessagesPigeonCodec : StandardMessageCodec() {
           ViewOrigin.fromList(it)
         }
       }
+      131.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          PermissionReading.fromList(it)
+        }
+      }
       else -> super.readValueOfType(type, buffer)
     }
   }
@@ -318,6 +392,10 @@ private open class MessagesPigeonCodec : StandardMessageCodec() {
       }
       is ViewOrigin -> {
         stream.write(130)
+        writeValue(stream, value.toList())
+      }
+      is PermissionReading -> {
+        stream.write(131)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -350,6 +428,19 @@ interface SlateHostApi {
    * screen. Null when there's no view yet.
    */
   fun viewOrigin(): ViewOrigin?
+  /**
+   * Every permission in [names], read without asking. Async because iOS
+   * reads notifications' settings with a callback.
+   */
+  fun permissions(names: List<String>, callback: (Result<List<PermissionReading>>) -> Unit)
+  /**
+   * Makes the app's own OS request for [name] and answers once the user
+   * has, or at once when the OS shows no prompt: a permission already
+   * answered, Android below the API level it starts at, or iOS
+   * notifications with [provisional]. Fails with code `failed` when the
+   * app can't ask, such as with no activity on Android.
+   */
+  fun requestPermission(name: String, provisional: Boolean, callback: (Result<PermissionReading>) -> Unit)
 
   companion object {
     /** The codec used by SlateHostApi. */
@@ -418,6 +509,47 @@ interface SlateHostApi {
               MessagesPigeonUtils.wrapError(exception)
             }
             reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.slate_flutter.SlateHostApi.permissions$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val namesArg = args[0] as List<String>
+            api.permissions(namesArg) { result: Result<List<PermissionReading>> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(MessagesPigeonUtils.wrapError(error))
+              } else {
+                val data = result.getOrNull()
+                reply.reply(MessagesPigeonUtils.wrapResult(data))
+              }
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.slate_flutter.SlateHostApi.requestPermission$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val nameArg = args[0] as String
+            val provisionalArg = args[1] as Boolean
+            api.requestPermission(nameArg, provisionalArg) { result: Result<PermissionReading> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(MessagesPigeonUtils.wrapError(error))
+              } else {
+                val data = result.getOrNull()
+                reply.reply(MessagesPigeonUtils.wrapResult(data))
+              }
+            }
           }
         } else {
           channel.setMessageHandler(null)

@@ -156,7 +156,7 @@ class SlateDriver {
         // A steps file's long press, which slate sends with its hold time.
         // A semantics long press has no hold, so the time is checked and
         // left unused.
-        final fields = _fields(value, form, required: const {'node'}, optional: const {'duration'});
+        final fields = bodyFields(value, form, required: const {'node'}, optional: const {'duration'});
         final duration = fields['duration'];
         if (duration != null && (duration is! int || duration < 1)) {
           throw const SlateError.badRequest('long_press.duration: should be milliseconds, 1 or more');
@@ -167,12 +167,12 @@ class SlateDriver {
       case 'press' || 'long_press' || 'focus' || 'show' || 'increase' || 'decrease':
         return _nodeAction(form, Target.parse(value, form));
       case 'set_text':
-        final fields = _fields(value, form, required: const {'node', 'text'});
+        final fields = bodyFields(value, form, required: const {'node', 'text'});
         final text = fields['text'];
         if (text is! String) throw const SlateError.badRequest('set_text.text: should be a string');
         return _nodeAction('set_text', Target.parse(fields['node'], 'set_text.node'), text);
       case 'scroll' when value is Map && value.containsKey('node'):
-        final fields = _fields(value, form, required: const {'node', 'direction'});
+        final fields = bodyFields(value, form, required: const {'node', 'direction'});
         final direction = fields['direction'];
         if (direction is! String || !const {'up', 'down', 'left', 'right'}.contains(direction)) {
           throw const SlateError.badRequest('scroll.direction: should be up, down, left or right');
@@ -229,8 +229,8 @@ class SlateDriver {
 
   /// `POST /wait`.
   Future<Map<String, Object?>> wait(Object? body) async {
-    final fields = _fields(body, 'wait', optional: const {'node', 'gone', 'changed', 'timeout'});
-    final timeout = _timeout(fields['timeout']);
+    final fields = bodyFields(body, 'wait', optional: const {'node', 'gone', 'changed', 'timeout'});
+    final timeout = bodyTimeout(fields['timeout']);
     final watch = Stopwatch()..start();
     bool late() => watch.elapsed >= timeout;
 
@@ -315,7 +315,7 @@ Future<void> _drawFrame() async {
 
 /// [value] as an object with every field in [required], and no field
 /// outside those and [optional].
-Map<String, Object?> _fields(
+Map<String, Object?> bodyFields(
   Object? value,
   String field, {
   Set<String> required = const {},
@@ -333,8 +333,10 @@ Map<String, Object?> _fields(
   return value;
 }
 
-Duration _timeout(Object? value) {
-  if (value == null) return _defaultTimeout;
+/// A body's `timeout` in milliseconds, [fallback] when it's left out and at
+/// most 120000.
+Duration bodyTimeout(Object? value, {Duration fallback = _defaultTimeout}) {
+  if (value == null) return fallback;
   if (value is! int || value < 0) throw const SlateError.badRequest('timeout: should be milliseconds, 0 or more');
   final timeout = Duration(milliseconds: value);
   return timeout > _maxTimeout ? _maxTimeout : timeout;

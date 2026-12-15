@@ -9,6 +9,7 @@ import 'driver.dart';
 import 'handler.dart';
 import 'messages.g.dart';
 import 'peer.dart';
+import 'permissions.dart';
 
 /// The first port the server tries on iOS, and how many after it.
 const int firstPort = 7528;
@@ -71,7 +72,9 @@ abstract final class SlateServer {
       // launch this one with a token of its own, but none connects as shell.
       final server = HttpServer.listenOn(Platform.isAndroid ? GuardedServerSocket(socket, fromAdb) : socket);
       final driver = SlateDriver(origin: _viewOrigin)..start();
-      server.listen(SlateHandler(driver: driver, app: app, token: plan.token).call);
+      server.listen(
+        SlateHandler(driver: driver, app: app, permissions: SlatePermissions(host), token: plan.token).call,
+      );
       _socket = socket;
       _server = server;
       _driver = driver;

@@ -189,6 +189,71 @@ class ViewOrigin {
   }
 }
 
+/// One permission as the OS has it, before the Dart side turns it into a
+/// state: see `lib/src/permissions.dart`.
+class PermissionReading {
+  PermissionReading({required this.name, required this.status, required this.exists, this.rationale});
+
+  /// Slate's name for it, such as `camera`.
+  String name;
+
+  /// iOS: the framework's own authorization status, as its raw value
+  /// (`AVAuthorizationStatus`, `PHAuthorizationStatus` and so on), or -1
+  /// when the framework can't be loaded. Android: 1 when granted, 0 when
+  /// not.
+  int status;
+
+  /// Android: false when this API level has no runtime permission for it,
+  /// so the app has it from install. iOS: always true.
+  bool exists;
+
+  /// Android: `shouldShowRequestPermissionRationale`, null without an
+  /// activity. iOS: null.
+  bool? rationale;
+
+  List<Object?> _toList() {
+    return <Object?>[name, status, exists, rationale];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static PermissionReading decode(Object result) {
+    result as List<Object?>;
+    return PermissionReading(
+      name: result[0]! as String,
+      status: result[1]! as int,
+      exists: result[2]! as bool,
+      rationale: result[3] as bool?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! PermissionReading || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(name, other.name) &&
+        _deepEquals(status, other.status) &&
+        _deepEquals(exists, other.exists) &&
+        _deepEquals(rationale, other.rationale);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'PermissionReading(name: $name, status: $status, exists: $exists, rationale: $rationale)';
+  }
+}
+
 class _PigeonCodec extends StandardMessageCodec {
   const _PigeonCodec();
   @override
@@ -202,6 +267,9 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is ViewOrigin) {
       buffer.putUint8(130);
       writeValue(buffer, value.encode());
+    } else if (value is PermissionReading) {
+      buffer.putUint8(131);
+      writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
     }
@@ -214,6 +282,8 @@ class _PigeonCodec extends StandardMessageCodec {
         return AppInfo.decode(readValue(buffer)!);
       case 130:
         return ViewOrigin.decode(readValue(buffer)!);
+      case 131:
+        return PermissionReading.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
     }
@@ -315,5 +385,48 @@ class SlateHostApi {
       isNullValid: true,
     );
     return pigeonVar_replyValue as ViewOrigin?;
+  }
+
+  /// Every permission in [names], read without asking. Async because iOS
+  /// reads notifications' settings with a callback.
+  Future<List<PermissionReading>> permissions(List<String> names) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.slate_flutter.SlateHostApi.permissions$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[names]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return (pigeonVar_replyValue! as List<Object?>).cast<PermissionReading>();
+  }
+
+  /// Makes the app's own OS request for [name] and answers once the user
+  /// has, or at once when the OS shows no prompt: a permission already
+  /// answered, Android below the API level it starts at, or iOS
+  /// notifications with [provisional]. Fails with code `failed` when the
+  /// app can't ask, such as with no activity on Android.
+  Future<PermissionReading> requestPermission(String name, bool provisional) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.slate_flutter.SlateHostApi.requestPermission$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[name, provisional]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as PermissionReading;
   }
 }

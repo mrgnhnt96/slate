@@ -46,6 +46,26 @@ public class SlateFlutterPlugin: NSObject, FlutterPlugin, SlateHostApi {
     return ViewOrigin(x: Double(origin.x * scale), y: Double(origin.y * scale))
   }
 
+  /// Each permission as iOS has it.
+  func permissions(names: [String], completion: @escaping (Result<[PermissionReading], Error>) -> Void) {
+    Permissions.read(names) { completion(.success($0)) }
+  }
+
+  /// Makes the app's own request for [name] and answers once iOS has its
+  /// answer, read afresh.
+  func requestPermission(
+    name: String, provisional: Bool, completion: @escaping (Result<PermissionReading, Error>) -> Void
+  ) {
+    Permissions.request(name, provisional: provisional) { result in
+      switch result {
+      case .failure(let error):
+        completion(.failure(error))
+      case .success:
+        Permissions.read([name]) { completion(.success($0[0])) }
+      }
+    }
+  }
+
   private func flutterView(in controller: UIViewController?) -> UIView? {
     guard let controller else { return nil }
     if let flutter = controller as? FlutterViewController { return flutter.view }
