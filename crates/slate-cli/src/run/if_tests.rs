@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::flow_tests::{acts, played, server, steps, test};
+use super::flow_tests::{acts, debugged, played, server, steps, stops, test};
 use super::*;
 use crate::fake::Reply;
 
@@ -49,7 +49,12 @@ fn the_first_branch_that_holds_plays_and_the_report_says_which() {
     let said: Vec<&str> = steps(&report).into_iter().map(|(step, _)| step).collect();
     assert_eq!(
         said,
-        ["let n = 2 → 2", r#"else if n > 1 › press "send""#, r#"if #send is visible › press "first""#, r#"else › press "last""#]
+        [
+            "let n = 2 → 2",
+            r#"else if n > 1 › press "send""#,
+            r#"if #send is visible › press "first""#,
+            r#"else › press "last""#
+        ]
     );
     assert!(told.contains(r#"else if n > 1 › press "send""#), "{told}");
 }
@@ -120,10 +125,24 @@ fn an_after_each_can_shoot_only_a_failed_test() {
     let (report, told) = played(&fake, &test(&format!("{hook}test \"t\" {{\n  tap #gone\n}}\n")));
     assert_eq!(report.status, Status::Failed, "{told}");
     assert_eq!(acts(&fake), ["tap gone", "type failed t"]);
-    assert_eq!(steps(&report)[1].0, r#"after each › if test.status == "failed" › type "failed " + test.name → "failed t""#);
+    assert_eq!(
+        steps(&report)[1].0,
+        r#"after each › if test.status == "failed" › type "failed " + test.name → "failed t""#
+    );
 
     let fake = self::fake();
     let (report, told) = played(&fake, &test(&format!("{hook}test \"t\" {{\n  tap #send\n}}\n")));
     assert_eq!(report.status, Status::Passed, "{told}");
     assert_eq!(acts(&fake), ["tap send", "type fine"]);
+}
+
+#[test]
+fn the_debugger_stops_at_an_if_and_at_the_else_it_asks() {
+    let fake = fake();
+    let text = "test \"t\" {\n  if #banner {\n    tap #never\n  } else if #send {\n    tap #send\n  } else {\n    tap #never\n  }\n}\n";
+    let (report, told) = debugged(&fake, text, &[2, 4, 6], "resume\nresume\nresume\n");
+    assert_eq!(report.status, Status::Passed);
+    // The else after the branch that played isn't asked.
+    assert_eq!(stops(&told), [(2, "breakpoint"), (4, "breakpoint")]);
+    assert_eq!(acts(&fake), ["tap send"]);
 }

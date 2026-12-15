@@ -272,7 +272,12 @@ fn a_launched_app_without_a_server_cannot_play_calls_and_blocks() {
 
 /// Plays the first test of `text` with breakpoints on `lines` and `commands`
 /// on stdin; gives the report and what was told as ndjson.
-fn debugged(fake: &Fake, text: &str, lines: &[usize], commands: &str) -> (TestReport, Vec<serde_json::Value>) {
+pub(super) fn debugged(
+    fake: &Fake,
+    text: &str,
+    lines: &[usize],
+    commands: &str,
+) -> (TestReport, Vec<serde_json::Value>) {
     let out = tempfile::tempdir().unwrap();
     let file = out.path().join("t.slate");
     std::fs::write(&file, text).unwrap();
@@ -306,7 +311,7 @@ fn debugged(fake: &Fake, text: &str, lines: &[usize], commands: &str) -> (TestRe
 }
 
 /// The line and reason of each stop.
-fn stops(told: &[serde_json::Value]) -> Vec<(u64, &str)> {
+pub(super) fn stops(told: &[serde_json::Value]) -> Vec<(u64, &str)> {
     told.iter()
         .filter(|event| event["event"] == "paused")
         .map(|event| (event["line"].as_u64().unwrap(), event["reason"].as_str().unwrap()))

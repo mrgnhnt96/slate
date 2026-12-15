@@ -23,6 +23,17 @@ test('finds each test block with its tags and lines', () => {
   ]);
 });
 
+test('an else closes one branch and opens the next', () => {
+  const text = ['test "a" {', '  if #a {', '    tap #a', '  } else {', '    tap #b', '  }', '}', 'test "b" {', '}'].join('\n');
+  assert.deepEqual(
+    findTests(text).map((found) => [found.name, found.endLine]),
+    [
+      ['a', 6],
+      ['b', 8],
+    ],
+  );
+});
+
 test('a comment ends the code, not a // in quotes', () => {
   assert.equal(withoutComment('tap "http://x" // go'), 'tap "http://x" ');
   assert.equal(withoutComment('tap #a'), 'tap #a');

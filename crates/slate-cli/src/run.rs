@@ -1108,6 +1108,10 @@ impl<W: Write> Player<'_, '_, W> {
                     let Item::Block { flow: Flow::Branch(guard), code, lines: inner } = &branch.item else {
                         continue;
                     };
+                    // The first is on the if's line, which paused already.
+                    if branch.line != line.line {
+                        self.pause(branch)?;
+                    }
                     let outer = self.names.len();
                     let names = self.names_of(branch);
                     self.names.extend(names);

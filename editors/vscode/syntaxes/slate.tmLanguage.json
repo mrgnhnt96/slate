@@ -176,6 +176,28 @@
           "name": "keyword.control.slate"
         },
         {
+          "match": "^\\s*(if)\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.control.conditional.slate"
+            }
+          }
+        },
+        {
+          "match": "^\\s*(\\})\\s*(else)(?:\\s+(if))?\\b",
+          "captures": {
+            "1": {
+              "name": "punctuation.section.block.end.slate"
+            },
+            "2": {
+              "name": "keyword.control.conditional.slate"
+            },
+            "3": {
+              "name": "keyword.control.conditional.slate"
+            }
+          }
+        },
+        {
           "match": "^\\s*(on)\\s+(error)\\b",
           "name": "keyword.control.slate"
         },

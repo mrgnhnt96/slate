@@ -1120,10 +1120,15 @@ impl<'a> Reader<'a> {
 
     /// A body's lines up to its `}`, and with `branches` the `} else` line
     /// that ended it, when one did.
-    fn lines_until(&mut self, start: usize, what: &str, ctx: &mut Ctx, branches: bool) -> (Vec<Line>, Option<Cursor<'a>>) {
+    fn lines_until(
+        &mut self,
+        start: usize,
+        what: &str,
+        ctx: &mut Ctx,
+        branches: bool,
+    ) -> (Vec<Line>, Option<Cursor<'a>>) {
         let mut lines = Vec::new();
-        let closer =
-            self.body_until(start, what, branches, |reader, cursor| reader.body_line(cursor, ctx, &mut lines));
+        let closer = self.body_until(start, what, branches, |reader, cursor| reader.body_line(cursor, ctx, &mut lines));
         let mut handler = None;
         for line in &lines {
             if matches!(&line.action, Action::Block(Block { flow: Flow::OnError, .. })) {

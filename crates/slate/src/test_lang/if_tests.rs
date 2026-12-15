@@ -103,7 +103,8 @@ fn a_branch_s_let_is_its_own() {
     // Known in its branch.
     test_lines("  if #a {\n    let n = 1\n    expect n == 1\n  }");
     // Not after it, nor in the next branch: it may not have played.
-    let said = messages("test \"t\" {\n  if #a {\n    let n = 1\n  } else {\n    expect n == 1\n  }\n  expect n == 1\n}\n");
+    let said =
+        messages("test \"t\" {\n  if #a {\n    let n = 1\n  } else {\n    expect n == 1\n  }\n  expect n == 1\n}\n");
     assert_eq!(said.len(), 2, "{said:?}");
     assert!(said[0].starts_with("5:12: `n` isn't a variable"), "{said:?}");
     assert!(said[1].starts_with("7:10: `n` isn't a variable"), "{said:?}");
@@ -127,7 +128,10 @@ fn problems_in_ifs_say_where() {
     // Its } closes the test, so the test's own } closes nothing.
     let said = messages("test \"t\" {\n  } else if #a {\n    tap #a\n  }\n}\n");
     assert_eq!(said, ["2:3: this test isn't an if block, so no else goes after it", "5:1: this } closes nothing"]);
-    assert_eq!(one("  if #a {\n    tap #a\n  }\n  else {\n    tap #b\n  }"), "5:3: else goes on the line of its if block's }, like } else {");
+    assert_eq!(
+        one("  if #a {\n    tap #a\n  }\n  else {\n    tap #b\n  }"),
+        "5:3: else goes on the line of its if block's }, like } else {"
+    );
     assert_eq!(
         one("  if #a {\n    tap #a\n  } else {\n    tap #b\n  } else if #c {\n    tap #c\n  }"),
         "6:5: an if block's else is its last branch: else if goes before it"

@@ -61,3 +61,23 @@ test('colours indexes and ranges', async () => {
   assert.ok(said.some((line) => /^\.\.: .*operator/.test(line)), said.join('\n'));
   assert.ok(said.some((line) => /^3: .*numeric/.test(line)), said.join('\n'));
 });
+
+test('colours if, else if and else', async () => {
+  const said = tokens(
+    await grammar(),
+    [
+      'test "t" {',
+      '  if #banner is visible within 2s {',
+      '    tap #close',
+      '  } else if n > 3 {',
+      '    shot "x"',
+      '  } else {',
+      '  }',
+      '}',
+    ].join('\n'),
+  );
+  const keywords = said.filter((line) => /keyword\.control\.conditional/.test(line)).map((line) => line.split(':')[0]);
+  assert.deepEqual(keywords, ['if', 'else', 'if', 'else']);
+  assert.ok(said.some((line) => line.startsWith('#banner:') && /entity|constant|variable/.test(line)), said.join('\n'));
+  assert.ok(said.some((line) => line.startsWith('tap:') && /step/.test(line)));
+});
