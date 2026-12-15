@@ -886,6 +886,8 @@ slate health           # does each instance answer? exits 3 when one doesn't; --
 slate cleanup          # quit the instances slate launched that no run is using; --all too, --data their data folders
 ```
 
+Named test environments, which put the app's permissions, build and device in a known state before the first test, are planned in [docs/environments.md](docs/environments.md); none of it is built yet.
+
 ## Add Slate to an app
 
 ```toml
