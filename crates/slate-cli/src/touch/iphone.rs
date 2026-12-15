@@ -4,44 +4,59 @@
 //! the Mac in iOS 27; an older phone answers `CoreDeviceError 9021`.
 //!
 //! The touches come from a Python worker, [`WORKER`], run with
-//! [pymobiledevice3](https://github.com/doronz88/pymobiledevice3) through
-//! `uv`. It opens a userspace tunnel to the phone and a touch session once,
-//! then plays one JSON request a line, so a tap costs a round trip, not a
-//! tunnel. It starts at the first touch and stops when the connection's
-//! client is dropped.
+//! [pymobiledevice3](https://github.com/doronz88/pymobiledevice3). slate
+//! installs the pinned pymobiledevice3 once, with `uv`, into an environment
+//! of its own in `$SLATE_HOME/iphone`, and runs the worker from it. The
+//! worker opens a userspace tunnel to the phone and a touch session, then
+//! serves a Unix socket, one JSON request a line, so a tap costs a round
+//! trip, not a tunnel.
+//!
+//! It's kept warm: listed with slate's processes, it keeps running after
+//! the run that started it, and the next run reaches it through its socket
+//! instead of opening the tunnel again. It stops after [`procs::IDLE`]
+//! with no slate connected, when the phone stops answering, on
+//! `slate procs --clean`, and when a request fails, so the next touch
+//! starts it afresh.
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::{Element, Touch, Units, edge_swipe_back};
 use crate::connect::Tools;
-use crate::procs::{self, Host};
+use crate::procs;
 
-/// The worker's source, given to `python -c` with the phone's udid.
+/// The worker's source, written to [`SCRIPT`] in `$SLATE_HOME/iphone`.
 pub const WORKER: &str = include_str!("iphone_hid.py");
+
+/// The file the worker runs from.
+const SCRIPT: &str = "iphone_hid.py";
 
 /// The pymobiledevice3 the worker was written and proven against.
 pub const PYMOBILEDEVICE3: &str = "pymobiledevice3==11.41.2";
 
-/// How to install uv, which runs the worker.
+/// How to install uv, which installs pymobiledevice3.
 pub const INSTALL_UV: &str = "brew install uv";
 
 /// The first iOS whose HID service takes touches from the Mac.
 pub const FIRST_IOS: u32 = 27;
 
-/// How long the worker gets to say it's ready: the first time, uv fetches
-/// pymobiledevice3 and Python 3.13.
-const START: Duration = Duration::from_secs(180);
+/// How long a new worker gets to say it's ready: opening the tunnel and
+/// the touch session takes about a second and a half.
+const START: Duration = Duration::from_secs(60);
 
 /// How long one request gets, a long press or a slow drag included.
 const REQUEST: Duration = Duration::from_secs(30);
+
+/// How often a run marks the worker it uses as used, so another `slate`
+/// doesn't stop it as idle.
+const MARK: Duration = Duration::from_secs(60);
 
 /// The Home button: HID's consumer page, its Menu usage.
 const HOME: (u32, u32) = (0x0C, 0x40);
@@ -53,10 +68,13 @@ const HID_MAX: f64 = 65535.;
 pub trait Worker: Send {
     /// Sends a request and gives its answer, or why there's none.
     fn ask(&mut self, request: &Value, timeout: Duration) -> Result<Value, String>;
+    /// Stops it for good, kept warm or not: it failed, so the next touch
+    /// starts a new one.
+    fn stop(&mut self) {}
 }
 
-/// Starts a worker for a udid: gives it with its first line, the one that
-/// says it's ready.
+/// Gives a worker for a udid, the one kept warm or a new one, with its
+/// answer to `hello`: ready, or why not.
 pub type Start = Box<dyn Fn(&str) -> Result<(Box<dyn Worker>, Value), String> + Send>;
 
 /// A real iPhone on iOS 27 or later, in points, upright or turned.
@@ -79,7 +97,7 @@ struct Running {
 
 impl Iphone {
     pub fn new(udid: String, tools: Box<dyn Tools + Send>) -> Self {
-        Self::with_worker(udid, tools, Box::new(Process::start))
+        Self::with_worker(udid, tools, Box::new(Warm::start))
     }
 
     pub fn with_worker(udid: String, tools: Box<dyn Tools + Send>, start: Start) -> Self {
@@ -87,8 +105,8 @@ impl Iphone {
     }
 
     /// Sends a request to the worker, starting it first when it isn't
-    /// running. A worker that fails a request is stopped, so the next one
-    /// starts afresh: a lost tunnel or a locked phone doesn't come back.
+    /// running. A worker that fails a request is stopped, kept warm or
+    /// not, so the next one starts afresh: a lost tunnel doesn't come back.
     fn ask(&self, request: Value) -> Result<(Value, (u32, u32)), String> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.running.is_none() {
@@ -99,43 +117,56 @@ impl Iphone {
         match running.worker.ask(&request, REQUEST) {
             Ok(answer) if answer["error"].is_null() => Ok((answer, upright)),
             Ok(answer) => {
+                running.worker.stop();
                 state.running = None;
                 Err(format!("{}: {}", request["op"].as_str().unwrap_or("request"), text(&answer["error"])))
             }
             Err(why) => {
+                running.worker.stop();
                 state.running = None;
                 Err(why)
             }
         }
     }
 
-    /// Checks the phone runs an iOS whose HID service takes touches, makes
-    /// sure the developer disk image is mounted, and starts the worker.
+    /// Gets a worker: the one kept warm, else a new one. A new one checks
+    /// the phone's iOS and that the developer disk image is mounted, which
+    /// goes away when the phone restarts: only then does slate mount it.
     fn start(&self, state: &mut State) -> Result<Running, String> {
-        let listed =
-            state.tools.run("xcrun", &words(&["devicectl", "list", "devices", "-q", "--json-output", "-"]), &[]);
-        // An unread version isn't a reason to stop: the worker says what's wrong.
-        if let Some((name, version)) = listed.ok().and_then(|listed| ios_version(&listed, &self.udid)) {
-            let major = version.split('.').next().and_then(|major| major.parse::<u32>().ok());
-            if major.is_some_and(|major| major < FIRST_IOS) {
-                return Err(format!(
-                    "{name} runs iOS {version}; touches from the Mac reach an iPhone on iOS {FIRST_IOS} or later, \
-                     through CoreDevice's HID service. Older phones need an XCUITest runner slate doesn't have yet"
-                ));
-            }
+        let (mut worker, mut ready) = (state.start)(&self.udid)?;
+        if ready["mount"] == true {
+            worker.stop();
+            let mount = ["devicectl", "device", "info", "ddiServices", "--device", &self.udid, "--auto-mount-ddis"];
+            state
+                .tools
+                .run("xcrun", &words(&mount), &[])
+                .map_err(|why| format!("mounting the developer disk image: {why}"))?;
+            (worker, ready) = (state.start)(&self.udid)?;
         }
-        // The disk image goes away when the phone restarts.
-        let mount = ["devicectl", "device", "info", "ddiServices", "--device", &self.udid, "--auto-mount-ddis"];
-        state
-            .tools
-            .run("xcrun", &words(&mount), &[])
-            .map_err(|why| format!("mounting the developer disk image: {why}"))?;
-        let (worker, ready) = (state.start)(&self.udid)?;
+        let name = ready["name"].as_str().unwrap_or(&self.udid).to_owned();
+        if let Some(why) = ready["ios"].as_str().and_then(|version| too_old(&name, version)) {
+            worker.stop();
+            return Err(why);
+        }
         if !ready["error"].is_null() {
+            worker.stop();
+            // A phone too old for a tunnel gives no version: devicectl does.
+            if ready["ios"].is_null() {
+                let listed = state.tools.run(
+                    "xcrun",
+                    &words(&["devicectl", "list", "devices", "-q", "--json-output", "-"]),
+                    &[],
+                );
+                let old = listed.ok().and_then(|listed| ios_version(&listed, &self.udid));
+                if let Some(why) = old.and_then(|(name, version)| too_old(&name, &version)) {
+                    return Err(why);
+                }
+            }
             return Err(format!("the HID worker didn't start: {}", text(&ready["error"])));
         }
         let size = |key: &str| ready[key].as_u64().map(|n| n as u32).filter(|n| *n > 0);
         let (Some(width), Some(height)) = (size("width"), size("height")) else {
+            worker.stop();
             return Err(format!("the HID worker didn't give the screen's size: {ready}"));
         };
         Ok(Running { worker, upright: (width, height) })
@@ -248,6 +279,18 @@ fn hid_place((x, y): (f64, f64), (width, height): (u32, u32)) -> [u32; 2] {
     [along(x, width), along(y, height)]
 }
 
+/// Why a phone on `version` can't be touched, when it's older than
+/// [`FIRST_IOS`]; `None` for a version it can't read.
+fn too_old(name: &str, version: &str) -> Option<String> {
+    let major = version.split('.').next()?.parse::<u32>().ok()?;
+    (major < FIRST_IOS).then(|| {
+        format!(
+            "{name} runs iOS {version}; touches from the Mac reach an iPhone on iOS {FIRST_IOS} or later, \
+             through CoreDevice's HID service. Older phones need an XCUITest runner slate doesn't have yet"
+        )
+    })
+}
+
 /// The name and iOS version `devicectl list devices` gives a phone.
 fn ios_version(listed: &str, udid: &str) -> Option<(String, String)> {
     let listed: Value = serde_json::from_str(listed).ok()?;
@@ -267,131 +310,215 @@ fn text(value: &Value) -> String {
     value.as_str().map_or_else(|| value.to_string(), str::to_owned)
 }
 
-/// The worker as a process: `uv run … python -c <WORKER> <udid>`, its
-/// answers read on a thread so a request can time out. It runs in a
-/// process group of its own, with the Python uv starts, and is listed with
-/// slate's other processes while it runs, so a crash or a Ctrl-C doesn't
-/// leave it behind.
-struct Process {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    lines: Receiver<String>,
+/// A worker kept warm, reached through its socket. Dropping it leaves the
+/// worker running for the next run; [`Worker::stop`] stops it.
+struct Warm {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+    /// Its entry in slate's list of processes.
+    id: Option<String>,
     log: PathBuf,
-    listed: Option<String>,
+    marked: Instant,
 }
 
-impl Process {
+impl Warm {
+    /// The worker kept warm for `udid` when one answers, else a new one.
     fn start(udid: &str) -> Result<(Box<dyn Worker>, Value), String> {
+        let home = home()?;
+        let socket = home.join(format!("hid-{udid}.sock"));
+        if socket.as_os_str().len() > 100 {
+            return Err(format!("{} is too long for a socket: give SLATE_HOME a shorter path", socket.display()));
+        }
         let log = log_path(udid);
-        let stderr = std::fs::File::create(&log).map_err(|error| format!("making {}: {error}", log.display()))?;
-        let args = [
-            "run",
-            "--quiet",
-            "--no-project",
-            "--python",
-            "3.13",
-            "--with",
-            PYMOBILEDEVICE3,
-            "python",
-            "-c",
-            WORKER,
-            udid,
-        ];
-        let mut child = Command::new("uv")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(stderr)
+        let device = procs::Device { kind: procs::Kind::Iphone, id: udid.to_owned() };
+        for entry in procs::warm(&device, SCRIPT) {
+            match Self::reach(&socket, &entry.id, entry.pid, &log, REQUEST) {
+                Ok(found) => {
+                    procs::used(&entry.id);
+                    return Ok(found);
+                }
+                Err(_) => procs::retire(&entry.id),
+            }
+        }
+        let python = python(&home)?;
+        let script = home.join(SCRIPT);
+        if std::fs::read_to_string(&script).ok().as_deref() != Some(WORKER) {
+            std::fs::write(&script, WORKER).map_err(|error| format!("writing {}: {error}", script.display()))?;
+        }
+        let out = std::fs::File::create(&log).map_err(|error| format!("making {}: {error}", log.display()))?;
+        let err = out.try_clone().map_err(|error| error.to_string())?;
+        // Its socket is the new worker's alone: one an older worker left
+        // listening stops it being reached, and it stops when idle.
+        let _ = std::fs::remove_file(&socket);
+        let idle = procs::IDLE.as_secs().to_string();
+        let command: Vec<String> =
+            [python.as_path(), &script, Path::new(udid), &socket, Path::new(&idle)].map(path_text).to_vec();
+        let mut child = Command::new(&command[0])
+            .args(&command[1..])
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
             .process_group(0)
             .spawn()
-            .map_err(|error| {
-                format!("running uv: {error}\nuv runs slate's iPhone touches; install it with: {INSTALL_UV}")
-            })?;
-        // Listed with the worker's file name in place of its source.
-        let command = args.map(|arg| if arg == WORKER { "iphone_hid.py" } else { arg }).map(str::to_owned).to_vec();
-        let listed = procs::list(procs::New {
-            pid: Some(child.id()),
+            .map_err(|error| format!("starting the HID worker: {error}"))?;
+        let pid = child.id();
+        let id = procs::list(procs::New {
+            pid: Some(pid),
             started: procs::now(),
-            command: [vec!["uv".to_owned()], command].concat(),
-            device: Some(procs::Device { kind: procs::Kind::Iphone, id: udid.to_owned() }),
-            warm: None,
+            command,
+            device: Some(device),
+            warm: Some(procs::IDLE),
             stop: None,
             by: None,
         });
-        let stdout = child.stdout.take().expect("piped");
-        let (send, lines) = channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if send.send(line).is_err() {
-                    break;
-                }
+        let begun = Instant::now();
+        loop {
+            if UnixStream::connect(&socket).is_ok() {
+                let id = id.clone().unwrap_or_default();
+                let left = START.saturating_sub(begun.elapsed());
+                return Self::reach(&socket, &id, Some(pid), &log, left).inspect_err(|_| procs::retire(&id));
             }
-        });
-        let stdin = child.stdin.take();
-        let mut process = Process { child, stdin, lines, log, listed };
-        let ready = process.read(START).map_err(|why| format!("the HID worker didn't start: {why}"))?;
-        Ok((Box::new(process), ready))
-    }
-
-    fn read(&mut self, timeout: Duration) -> Result<Value, String> {
-        let line = match self.lines.recv_timeout(timeout) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(format!("no answer in {}s{}", timeout.as_secs(), self.tail()));
+            if !matches!(child.try_wait(), Ok(None)) || begun.elapsed() > START {
+                id.iter().for_each(|id| procs::retire(id));
+                return Err(format!("the HID worker didn't start{}", tail(&log)));
             }
-            Err(RecvTimeoutError::Disconnected) => return Err(format!("it stopped{}", self.tail())),
-        };
-        serde_json::from_str(&line).map_err(|error| format!("it said {line:?}: {error}"))
-    }
-
-    /// The end of the worker's log, for a message.
-    fn tail(&self) -> String {
-        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
-        let lines: Vec<&str> = log.lines().filter(|line| !line.trim().is_empty()).collect();
-        let tail = lines[lines.len().saturating_sub(5)..].join("\n");
-        match tail.is_empty() {
-            true => format!(" (its log: {})", self.log.display()),
-            false => format!(":\n{tail}\n(its log: {})", self.log.display()),
+            std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    /// Connects to the worker on `socket` and says hello: it's ready, or
+    /// says why not. The worker must be process `pid`, the one listed.
+    fn reach(
+        socket: &Path,
+        id: &str,
+        pid: Option<u32>,
+        log: &Path,
+        wait: Duration,
+    ) -> Result<(Box<dyn Worker>, Value), String> {
+        let stream = UnixStream::connect(socket).map_err(|error| format!("{}: {error}", socket.display()))?;
+        let reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
+        let mut warm = Warm { stream, reader, id: Some(id.to_owned()), log: log.to_owned(), marked: Instant::now() };
+        let hello = warm.ask(&json!({ "op": "hello" }), wait)?;
+        if hello["pid"].as_u64().map(|answered| answered as u32) != pid && hello["error"].is_null() {
+            warm.id = None;
+            return Err(format!("another process answers on {}", socket.display()));
+        }
+        Ok((Box::new(warm), hello))
     }
 }
 
-impl Worker for Process {
+impl Worker for Warm {
     fn ask(&mut self, request: &Value, timeout: Duration) -> Result<Value, String> {
-        let stdin = self.stdin.as_mut().ok_or("the HID worker's input is closed")?;
-        writeln!(stdin, "{request}")
-            .and_then(|()| stdin.flush())
-            .map_err(|error| format!("the HID worker: {error}{}", self.tail()))?;
-        self.read(timeout).map_err(|why| format!("the HID worker: {why}"))
+        if self.marked.elapsed() > MARK {
+            self.id.iter().for_each(|id| procs::used(id));
+            self.marked = Instant::now();
+        }
+        let wrote = writeln!(self.stream, "{request}").and_then(|()| self.stream.flush());
+        wrote.map_err(|error| format!("the HID worker: {error}{}", tail(&self.log)))?;
+        let _ = self.stream.set_read_timeout(Some(timeout.max(Duration::from_millis(1))));
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) => Err(format!("the HID worker stopped{}", tail(&self.log))),
+            Ok(_) => serde_json::from_str(&line).map_err(|error| format!("the HID worker said {line:?}: {error}")),
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                Err(format!("the HID worker: no answer in {}s{}", timeout.as_secs(), tail(&self.log)))
+            }
+            Err(error) => Err(format!("the HID worker: {error}{}", tail(&self.log))),
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(id) = self.id.take() {
+            procs::retire(&id);
+        }
     }
 }
 
-impl Drop for Process {
-    /// Closes the worker's input, so it ends the touch session and the
-    /// tunnel itself, and stops its process group when it doesn't in a few
-    /// seconds: SIGTERM, then SIGKILL.
+impl Drop for Warm {
+    /// Leaves the worker running, marked used now: it stops itself when
+    /// it's gone unused for [`procs::IDLE`].
     fn drop(&mut self) {
-        drop(self.stdin.take());
-        let ended = |child: &mut Child, wait: Duration| {
-            let deadline = Instant::now() + wait;
-            loop {
-                if !matches!(child.try_wait(), Ok(None)) {
-                    return true;
-                }
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        };
-        if !ended(&mut self.child, Duration::from_secs(3)) {
-            procs::System.signal(self.child.id(), true, false);
-            if !ended(&mut self.child, procs::GRACE) {
-                procs::System.signal(self.child.id(), true, true);
-                let _ = self.child.wait();
-            }
+        if let Some(id) = &self.id {
+            procs::used(id);
         }
-        procs::unlist(self.listed.take());
+    }
+}
+
+/// Where the worker, its environment and its socket are kept:
+/// `$SLATE_HOME/iphone`.
+fn home() -> Result<PathBuf, String> {
+    let home = crate::launch::home()?.join("iphone");
+    std::fs::create_dir_all(&home).map_err(|error| format!("making {}: {error}", home.display()))?;
+    Ok(home)
+}
+
+/// The python of the pinned pymobiledevice3's own environment, installed
+/// with uv the first time: into a folder of this `slate`'s, moved into
+/// place once it's whole, so two runs installing at once don't meet.
+fn python(home: &Path) -> Result<PathBuf, String> {
+    const INSTALLED: &str = ".installed";
+    let version = PYMOBILEDEVICE3.split("==").nth(1).unwrap_or("latest");
+    let env = home.join(format!("pymobiledevice3-{version}"));
+    let python = env.join("bin").join("python");
+    if env.join(INSTALLED).exists() {
+        return Ok(python);
+    }
+    eprintln!("slate: installing {PYMOBILEDEVICE3} for touching iPhones, once…");
+    let building = home.join(format!(".pymobiledevice3-{version}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&building);
+    let uv = |args: &[&str]| {
+        procs::run("uv", &words(args), &[], None).map_err(|why| match which("uv") {
+            true => why,
+            false => format!("{why}\nuv installs slate's iPhone touches; install it with: {INSTALL_UV}"),
+        })
+    };
+    let building_python = building.join("bin").join("python");
+    // uv's own Python, which runs as the `python` it's started as: a
+    // framework Python starts again as `Python.app`, and slate's list of
+    // processes knows a process by its program's name.
+    let result = uv(&["venv", "--quiet", "--managed-python", "--python", "3.13", &path_text(&building)])
+        .and_then(|_| {
+            uv(&[
+                "pip",
+                "install",
+                "--quiet",
+                "--compile-bytecode",
+                "--python",
+                &path_text(&building_python),
+                PYMOBILEDEVICE3,
+            ])
+        })
+        .and_then(|_| std::fs::write(building.join(INSTALLED), PYMOBILEDEVICE3).map_err(|error| error.to_string()));
+    if let Err(why) = result {
+        let _ = std::fs::remove_dir_all(&building);
+        return Err(format!("installing {PYMOBILEDEVICE3}: {why}"));
+    }
+    if std::fs::rename(&building, &env).is_err() {
+        let _ = std::fs::remove_dir_all(&building);
+    }
+    match env.join(INSTALLED).exists() {
+        true => Ok(python),
+        false => Err(format!("installing {PYMOBILEDEVICE3}: {} wasn't made", env.display())),
+    }
+}
+
+/// Whether `program` is on the PATH.
+fn which(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// The end of the worker's log, for a message.
+fn tail(log: &Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    let tail = lines[lines.len().saturating_sub(5)..].join("\n");
+    match tail.is_empty() {
+        true => format!(" (its log: {})", log.display()),
+        false => format!(":\n{tail}\n(its log: {})", log.display()),
     }
 }
 
@@ -435,11 +562,12 @@ mod tests {
     }
 
     /// Answers like the worker, turned to `orientation`, and records each
-    /// request but `orientation`.
+    /// request but `orientation`, and each time it's stopped.
     struct Fake {
         orientation: u64,
         sent: Arc<Mutex<Vec<Value>>>,
         fail: Option<&'static str>,
+        stops: Arc<Mutex<u32>>,
     }
 
     impl Worker for Fake {
@@ -453,30 +581,53 @@ mod tests {
                 None => json!({ "ok": true }),
             })
         }
+        fn stop(&mut self) {
+            *self.stops.lock().unwrap() += 1;
+        }
     }
 
     struct Phone {
         iphone: Iphone,
         sent: Arc<Mutex<Vec<Value>>>,
         starts: Arc<Mutex<u32>>,
+        stops: Arc<Mutex<u32>>,
         xcrun: Arc<Mutex<Vec<String>>>,
     }
 
-    fn phone(version: &str, orientation: u64, fail: Option<&'static str>) -> Phone {
+    /// A phone whose workers answer hello with `readies`, one a start, the
+    /// last again for every start after; devicectl says it runs `listed`.
+    fn phone_saying(readies: Vec<Value>, listed_version: &str, fail: Option<&'static str>) -> Phone {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let starts = Arc::new(Mutex::new(0));
-        let xcrun = Xcrun(Arc::default(), listed(version));
-        let (to, counted) = (sent.clone(), starts.clone());
+        let stops = Arc::new(Mutex::new(0));
+        let xcrun = Xcrun(Arc::default(), listed(listed_version));
+        let (to, counted, stopped) = (sent.clone(), starts.clone(), stops.clone());
         let start: Start = Box::new(move |udid| {
             assert_eq!(udid, UDID);
-            *counted.lock().unwrap() += 1;
-            let worker = Fake { orientation, sent: to.clone(), fail };
-            Ok((
-                Box::new(worker) as Box<dyn Worker>,
-                json!({"ready": true, "width": 402, "height": 874, "orientation": orientation}),
-            ))
+            let mut count = counted.lock().unwrap();
+            let ready = readies[(*count as usize).min(readies.len() - 1)].clone();
+            *count += 1;
+            let orientation = ready["orientation"].as_u64().unwrap_or(1);
+            let worker = Fake { orientation, sent: to.clone(), fail, stops: stopped.clone() };
+            Ok((Box::new(worker) as Box<dyn Worker>, ready))
         });
-        Phone { iphone: Iphone::with_worker(UDID.into(), Box::new(xcrun.clone()), start), sent, starts, xcrun: xcrun.0 }
+        Phone {
+            iphone: Iphone::with_worker(UDID.into(), Box::new(xcrun.clone()), start),
+            sent,
+            starts,
+            stops,
+            xcrun: xcrun.0,
+        }
+    }
+
+    /// The worker's hello on a phone on `version`.
+    fn ready(version: &str, orientation: u64) -> Value {
+        json!({"ready": true, "width": 402, "height": 874, "orientation": orientation,
+               "ios": version, "name": "Morgans iPhone", "pid": 1})
+    }
+
+    fn phone(version: &str, orientation: u64, fail: Option<&'static str>) -> Phone {
+        phone_saying(vec![ready(version, orientation)], version, fail)
     }
 
     fn sent(phone: &Phone) -> Vec<Value> {
@@ -504,14 +655,19 @@ mod tests {
             ]
         );
         assert_eq!(*phone.starts.lock().unwrap(), 1, "one worker for every touch");
+        assert!(phone.xcrun.lock().unwrap().is_empty(), "the worker checks the phone, not devicectl");
+        assert_eq!(*phone.stops.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn mounts_the_disk_image_only_when_the_worker_finds_it_missing() {
+        let missing = json!({"error": "the developer disk image isn't mounted", "mount": true, "ios": "27.3"});
+        let phone = phone_saying(vec![missing, ready("27.3", 1)], "27.3", None);
+        phone.iphone.tap(1, 2, 1).unwrap();
+        assert_eq!(*phone.starts.lock().unwrap(), 2);
+        assert_eq!(*phone.stops.lock().unwrap(), 1, "the worker that found it missing is stopped");
         let xcrun = phone.xcrun.lock().unwrap().clone();
-        assert_eq!(
-            xcrun,
-            [
-                "xcrun devicectl list devices -q --json-output -".to_owned(),
-                format!("xcrun devicectl device info ddiServices --device {UDID} --auto-mount-ddis"),
-            ]
-        );
+        assert_eq!(xcrun, [format!("xcrun devicectl device info ddiServices --device {UDID} --auto-mount-ddis")]);
     }
 
     #[test]
@@ -538,14 +694,26 @@ mod tests {
     }
 
     #[test]
-    fn an_older_iphone_is_refused_before_anything_starts() {
+    fn an_older_iphone_is_refused_before_it_is_touched() {
         let old = phone("18.7", 1, None);
         let why = old.iphone.tap(1, 2, 1).unwrap_err();
         assert!(why.contains("Morgans iPhone runs iOS 18.7") && why.contains("iOS 27 or later"), "{why}");
-        assert_eq!(*old.starts.lock().unwrap(), 0);
+        assert!(old.sent.lock().unwrap().is_empty());
+        assert_eq!(*old.stops.lock().unwrap(), 1, "its worker is stopped");
         let unread = phone("", 1, None);
         unread.iphone.tap(1, 2, 1).unwrap();
         assert_eq!(*unread.starts.lock().unwrap(), 1, "a version it can't read doesn't stop it");
+    }
+
+    #[test]
+    fn a_phone_too_old_for_a_tunnel_is_told_by_devicectl() {
+        let no_tunnel = json!({"error": "opening a tunnel to it: no RSD"});
+        let old = phone_saying(vec![no_tunnel.clone()], "16.7", None);
+        let why = old.iphone.home().unwrap_err();
+        assert!(why.contains("Morgans iPhone runs iOS 16.7"), "{why}");
+        assert_eq!(old.xcrun.lock().unwrap().clone(), ["xcrun devicectl list devices -q --json-output -"]);
+        let new = phone_saying(vec![no_tunnel], "27.3", None);
+        assert_eq!(new.iphone.home().unwrap_err(), "the HID worker didn't start: opening a tunnel to it: no RSD");
     }
 
     #[test]
@@ -553,6 +721,7 @@ mod tests {
         let phone = phone("27.3", 1, Some("ConnectionAbortedError: the tunnel closed"));
         let why = phone.iphone.tap(1, 2, 1).unwrap_err();
         assert_eq!(why, "tap: ConnectionAbortedError: the tunnel closed");
+        assert_eq!(*phone.stops.lock().unwrap(), 1, "the failed worker is stopped, kept warm or not");
         let _ = phone.iphone.tap(1, 2, 1);
         assert_eq!(*phone.starts.lock().unwrap(), 2);
     }
@@ -560,14 +729,12 @@ mod tests {
     #[test]
     fn a_worker_that_cant_start_says_why() {
         let start: Start = Box::new(|_| {
-            Ok((
-                Box::new(Fake { orientation: 1, sent: Arc::default(), fail: None }) as Box<dyn Worker>,
-                json!({"error": "opening a tunnel: no device"}),
-            ))
+            let fake = Fake { orientation: 1, sent: Arc::default(), fail: None, stops: Arc::default() };
+            Ok((Box::new(fake) as Box<dyn Worker>, json!({"error": "TimeoutError: touch session", "ios": "27.3"})))
         });
         let iphone = Iphone::with_worker(UDID.into(), Box::new(Xcrun(Arc::default(), listed("27.3"))), start);
         let why = iphone.home().unwrap_err();
-        assert_eq!(why, "the HID worker didn't start: opening a tunnel: no device");
+        assert_eq!(why, "the HID worker didn't start: TimeoutError: touch session");
         assert!(iphone.elements().unwrap_err().contains("can't read a real iPhone's screen"));
         assert!(iphone.key("F13").unwrap_err().contains("HID usage code"));
     }
@@ -577,5 +744,8 @@ mod tests {
         assert_eq!(ios_version(&listed("27.3"), &UDID.to_lowercase()), Some(("Morgans iPhone".into(), "27.3".into())));
         assert_eq!(ios_version(&listed("27.3"), "other"), None);
         assert_eq!(ios_version("not json", UDID), None);
+        assert!(too_old("x", "26.4").is_some_and(|why| why.contains("x runs iOS 26.4")));
+        assert_eq!(too_old("x", "27.0"), None);
+        assert_eq!(too_old("x", "beta"), None);
     }
 }

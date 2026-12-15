@@ -36,7 +36,6 @@ use serde::{Deserialize, Serialize};
 use crate::connect::Tools;
 
 /// How long a kept-warm process may go unused before it's stopped.
-#[allow(dead_code, reason = "for the kept-warm connections the faster touches start")]
 pub const IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// How long a process has after SIGTERM before it gets SIGKILL.
@@ -392,7 +391,6 @@ impl Registry {
     }
 
     /// Marks a kept-warm entry used now.
-    #[allow(dead_code, reason = "for the kept-warm connections the faster touches start")]
     pub fn used(&self, id: &str) -> Result<(), String> {
         let now = now();
         self.change(|entries| entries.iter_mut().filter(|entry| entry.id == id).for_each(|entry| entry.used = now))
@@ -478,6 +476,40 @@ pub fn list(new: New) -> Option<String> {
 pub fn unlist(id: Option<String>) {
     if let (Some(id), Some(registry)) = (id, registry()) {
         let _ = registry.remove(&id);
+    }
+}
+
+/// The kept-warm processes listed for `device` that run `script`, newest
+/// first, whether or not they still run.
+pub fn warm(device: &Device, script: &str) -> Vec<Entry> {
+    let Some(entries) = registry().and_then(|registry| registry.all().ok()) else { return Vec::new() };
+    let mut warm: Vec<Entry> = entries
+        .into_iter()
+        .filter(|entry| {
+            entry.warm.is_some()
+                && entry.device.as_ref() == Some(device)
+                && entry.command.iter().any(|word| word.ends_with(script))
+        })
+        .collect();
+    warm.sort_by_key(|entry| std::cmp::Reverse(entry.started));
+    warm
+}
+
+/// Marks a listed kept-warm process used now, so it isn't stopped as idle.
+pub fn used(id: &str) {
+    if let Some(registry) = registry()
+        && let Err(why) = registry.used(id)
+    {
+        eprintln!("slate: marking a kept-warm process used: {why}");
+    }
+}
+
+/// Stops a listed process, kept warm or not, and takes it off the list.
+pub fn retire(id: &str) {
+    let Some(registry) = registry() else { return };
+    match registry.take(|entry| entry.id == id) {
+        Ok(taken) => drop(stop(&taken, &mut System)),
+        Err(why) => eprintln!("slate: stopping a process it started: {why}"),
     }
 }
 
