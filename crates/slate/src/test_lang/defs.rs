@@ -290,6 +290,7 @@ pub(super) const TAKEN: &[&str] = &[
     "date",
     "file",
     "env",
+    "http",
     // Selectors' words.
     "in",
     "parent",

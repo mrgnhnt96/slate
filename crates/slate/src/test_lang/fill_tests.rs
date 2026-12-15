@@ -249,3 +249,35 @@ fn each_branch_of_an_if_fills_its_own_values() {
     assert!(said[0].starts_with("4:"), "{said:?}");
     assert!(said[0].contains("${m}"), "{said:?}");
 }
+
+#[test]
+fn a_url_takes_a_value_as_it_is_before_its_path_and_encoded_after() {
+    // The request filled in with `with`.
+    let request = |body: &str, with: &[(&str, &str)]| {
+        let read = lines(body);
+        let hole = fill(read.last().unwrap());
+        let Action::Value(eval) = values(hole, with).action(&hole.action).unwrap() else { panic!() };
+        let values::Statement::Let { value, .. } = eval.statement else { panic!() };
+        value
+    };
+    let Expr::Http { url, headers, timeout, .. } = request(
+        "  let base = \"a\"\n  let id = \"a\"\n  \
+         let r = http get \"${base}/users/${id}?q=${id}#${id}\" headers { \"X-${id}\": \"Bearer ${id}\" } timeout 5s",
+        &[("base", "http://localhost:8080/api"), ("id", "a b/c&d=é")],
+    ) else {
+        panic!()
+    };
+    let encoded = "a%20b%2Fc%26d%3D%C3%A9";
+    assert_eq!(url, format!("http://localhost:8080/api/users/{encoded}?q={encoded}#{encoded}"));
+    // A header takes it as it is; the request's own timeout isn't the line's.
+    assert_eq!(headers[0].0, "X-a b/c&d=é");
+    assert_eq!(headers[0].1, Expr::Text("Bearer a b/c&d=é".into()));
+    assert_eq!(timeout, Some(5000));
+    // A port before the path goes in as it is.
+    let Expr::Http { url, .. } =
+        request("  let port = 1\n  let r = http get \"http://localhost:${port}/x/${port}\"", &[("port", "80 80")])
+    else {
+        panic!()
+    };
+    assert_eq!(url, "http://localhost:80 80/x/80%2080");
+}

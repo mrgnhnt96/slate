@@ -7,6 +7,8 @@
 //! shot "${test.name} end"                into a name: other than letters, digits,
 //!                                        - _ . and space becomes -
 //! let out = shell text "echo ${name}"    into a command, quoted for sh
+//! let r = http get "${base}/u/${id}"     into a URL: before its path as it is,
+//!                                        in its path or query percent-encoded
 //! $$                                     a $
 //! ```
 //!
@@ -35,7 +37,7 @@ use super::{Action, Ask, Block, Call, Error, Flow, Guard, Over, Return, statemen
 
 /// What a token starts with: letters, so a selector reads it as part of an id
 /// or a word, and quoted text as text.
-const TOKEN: &str = "slatehole";
+pub(super) const TOKEN: &str = "slatehole";
 
 /// A line's action with `${…}` in it, and the values that go there.
 #[derive(Clone, Debug, PartialEq)]
@@ -503,6 +505,26 @@ impl Values {
         self.each(text, |value| format!("'{}'", value.replace('\'', r"'\''")))
     }
 
+    /// Into a URL: before its path starts (`${base}/users`,
+    /// `http://localhost:${port}/`) as it is; in its path, query or fragment
+    /// percent-encoded, so a value is one piece of data (`/users/${id}`,
+    /// `?q=${q}`).
+    pub fn url(&self, text: &str) -> String {
+        let after_scheme = text.find("://").map_or(0, |at| at + 3);
+        let path = text[after_scheme..].find(['/', '?', '#']).map_or(text.len(), |at| after_scheme + at);
+        let (head, tail) = text.split_at(path);
+        let encode = |value: &str| {
+            value
+                .bytes()
+                .map(|byte| match byte {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (byte as char).to_string(),
+                    _ => format!("%{byte:02X}"),
+                })
+                .collect::<String>()
+        };
+        self.text(head) + &self.each(tail, encode)
+    }
+
     /// Into a selector's text: in its quotes, escaped; bare, only a name or a
     /// number, which reads as part of an id or a word.
     pub fn selector(&self, text: &str) -> Result<String, String> {
@@ -646,6 +668,16 @@ impl Values {
             Expr::Date(value) => Expr::Date(boxed(value)?),
             Expr::File { format, path } => Expr::File { format: *format, path: self.text(path) },
             Expr::Env(name, default) => Expr::Env(self.text(name), default.as_deref().map(boxed).transpose()?),
+            Expr::Http { method, url, headers, body, timeout } => Expr::Http {
+                method: *method,
+                url: self.url(url),
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| Ok((self.text(name), self.expr(value)?)))
+                    .collect::<Result<_, String>>()?,
+                body: body.as_deref().map(boxed).transpose()?,
+                timeout: *timeout,
+            },
         })
     }
 
