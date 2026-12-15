@@ -64,9 +64,9 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | `{"choose": {"node": "fruit", "option": {"role": "menu item", "label": "Pear"}}}` | Opens a popup or dropdown, waits for the option to show (up to 10 s, `"timeout"`) and chooses it. Each is pressed when it takes a press, else clicked. Without `"node"` it chooses in a popup that's already open. |
 | `{"until": "results"}` | Waits until a node is in the tree, or until a [check](#checks) on it holds (`{"until": {"node": "send", "is": "enabled"}}`), drawing a frame and looking every 250 ms, up to 10 s or `"timeout"` ms (`{"until": {"node": "results", "timeout": 2000}}`). When it runs out, it fails with what it saw last. |
 | `{"expect": {"node": "send", "is": "enabled"}}` | Checks a node once, now: a [check](#checks). Fails with what it saw instead. |
-| `{"click": {"node": "allow", "os": true}}` | `"os": true` on `click`, `long_press`, `scroll` or `drag` sends it as a real touch from the phone's OS instead of through the app ([touches the OS sends](#touches-the-os-sends)): a click is a tap (`count` taps, left button, no modifiers), a long press a swipe that doesn't move, a drag a swipe (default 300 ms), a scroll a swipe by `dx` and `dy` only. Only on an Android or simulator connection, with `slate drive --to`. |
-| `"back"`, `"home"` | Presses the phone's Back or Home button. On the iOS simulator, which has no Back button, `back` swipes in from the left edge. Only on an Android or simulator connection. |
-| `{"tap_os": "Allow"}`, `{"tap_os": {"label": "Allow", "timeout": 5000}}` | Taps something the phone's OS draws, which the app's tree never has, such as a permission prompt's button, found by its label on the OS's own screen ([OS labels](#tapping-what-the-os-draws-by-its-label)). Waits up to `timeout` ms (default 10 s) for it, then 1 s more for it to settle. Only on an Android or simulator connection. |
+| `{"click": {"node": "allow", "os": true}}` | `"os": true` on `click`, `long_press`, `scroll` or `drag` sends it as a real touch from the phone's OS instead of through the app ([touches the OS sends](#touches-the-os-sends)): a click is a tap (`count` taps, left button, no modifiers), a long press a swipe that doesn't move, a drag a swipe (default 300 ms), a scroll a swipe by `dx` and `dy` only. Only on an Android, simulator or iPhone connection, with `slate drive --to`. |
+| `"back"`, `"home"` | Presses the phone's Back or Home button. On iOS, which has no Back button, `back` swipes in from the left edge. Only on an Android, simulator or iPhone connection. |
+| `{"tap_os": "Allow"}`, `{"tap_os": {"label": "Allow", "timeout": 5000}}` | Taps something the phone's OS draws, which the app's tree never has, such as a permission prompt's button, found by its label on the OS's own screen ([OS labels](#tapping-what-the-os-draws-by-its-label)). Waits up to `timeout` ms (default 10 s) for it, then 1 s more for it to settle. Only on an Android or simulator connection: slate can't read a real iPhone's screen yet. |
 
 After each step Slate waits 50 ms and draws a frame, so the next click lands on what the window shows now.
 
@@ -612,13 +612,27 @@ slate disconnect --as phone                             # drops the forward and 
 
 ### Touches the OS sends
 
-On a connection made with `slate connect --android` or `--simulator`, slate can also touch the phone the way a finger does, from the Mac and never from inside the app: with `adb shell input` on Android, with [idb](https://fbidb.io) (`idb ui`) on the iOS simulator. idb isn't part of Xcode; install it with `brew install facebook/fb/idb-companion && pipx install fb-idb`, and slate says so when it can't run it. That reaches what the app's server can't: a permission prompt, a system dialog, the keyboard, a native view, and the Back and Home buttons.
+On a connection made with `slate connect --android`, `--simulator` or `--ios`, slate can also touch the phone the way a finger does, from the Mac and never from inside the app: with `adb shell input` on Android, with [idb](https://fbidb.io) (`idb ui`) on the iOS simulator, and through CoreDevice's HID service on a real iPhone ([below](#a-real-iphone)). idb isn't part of Xcode; install it with `brew install facebook/fb/idb-companion && pipx install fb-idb`, and slate says so when it can't run it. None of them moves the Mac's cursor or takes its keyboard. That reaches what the app's server can't: a permission prompt, a system dialog, the keyboard, a native view, and the Back and Home buttons.
 
 - A step asks for it with `like a finger` (`"os": true`), or is `back` or `home`. Played any other way (a Mac app, `slate drive` without `--to`), such a step is an error before anything plays.
 - A gesture the app doesn't do at all (it isn't in `GET /info`'s `act`) goes to the OS when the connection has OS touches, and so does one the app turns down without running it: `501 unsupported`, `422 no_action` or `422 out_of_view`. A gesture the app may have run part of (`failed`, `disabled`, no answer) is never sent again. A tap, long press, drag and a scroll by `dx` or `dy` can go to the OS; a right click, modifier keys and a scroll by ticks, to an edge or until a node shows can't.
-- A node is found in the app's tree as it is when the step plays, and touched in its middle (or where `at` says): `(window.x + x) * window.scale` device pixels across and `(window.y + y) * window.scale` down on Android, `window.x + x` and `window.y + y` points on the simulator, the window being `GET /tree`'s. A place outside the window or off the screen fails, without touching anything.
+- A node is found in the app's tree as it is when the step plays, and touched in its middle (or where `at` says): `(window.x + x) * window.scale` device pixels across and `(window.y + y) * window.scale` down on Android, `window.x + x` and `window.y + y` points on iOS, the window being `GET /tree`'s. A place outside the window or off the screen fails, without touching anything.
 - A long press is a swipe that doesn't move, for its `duration`. A scroll swipes from its place (the window's middle without one) the other way by `dx` and `dy` points over 500 ms, kept on the screen, so a list can coast a little past it.
-- On the simulator, `back` is an edge swipe from the left side, at half the height, to 60% of the width over 300 ms. It pops a navigation stack, as it does under a finger, and does nothing else; wait for a page to finish sliding in before swiping it away. `home` presses the simulator's Home button. The simulator is taken to be upright.
+- On iOS, `back` is an edge swipe from the left side, at half the height, to 60% of the width over 300 ms. It pops a navigation stack, as it does under a finger, and does nothing else; wait for a page to finish sliding in before swiping it away. `home` presses the Home button. The simulator is taken to be upright; an iPhone is touched as it's turned.
+
+#### A real iPhone
+
+On an iPhone with iOS 27 or later, slate sends touches through CoreDevice's HID service, the way Xcode's own device tools reach the phone: nothing is installed on the phone for it and nothing extra is signed. A small Python worker does it, run with [uv](https://docs.astral.sh/uv/) and [pymobiledevice3](https://github.com/doronz88/pymobiledevice3) (pinned), and it starts at the first touch a connection makes. It opens a tunnel to the phone and a touch session once, so after the first touch, which takes a few seconds (longer the very first time, while uv fetches Python 3.13 and pymobiledevice3), each touch costs a round trip. Each `slate drive` starts its own.
+
+- Install uv (`brew install uv`) and iproxy (`brew install libimobiledevice`, which `slate connect --ios` needs anyway).
+- On the phone: Developer Mode on, this Mac trusted, and the phone unlocked. Turn Auto-Lock off (Settings › Display & Brightness › Auto-Lock › Never) while slate drives it: slate can't type a passcode, and a touch on a dark screen only wakes it.
+- slate mounts the developer disk image first (`xcrun devicectl device info ddiServices --auto-mount-ddis`), since it goes away when the phone restarts.
+- Places are points on the screen as it's turned now, which slate turns upright and scales to the touchscreen's 0..65535.
+- `home` presses the Home button through the HID service.
+- A phone below iOS 27 is refused before anything starts, with its version: Apple opened the HID service to the Mac in iOS 27. Older phones need an XCUITest runner that slate doesn't have yet.
+- `tap os` doesn't work on an iPhone yet: slate can't read the phone's own screen, only the app's tree.
+- A debug or profile Flutter build asks, at its first launch after it's installed, to find devices on the local network (for Flutter's tools), and until someone answers, that prompt takes every touch. slate can't see it in the app's tree, so the steps fail as if the touches went nowhere. Answer it once on the phone, or drive a release build, which `slate connect --ios` launches with a token and which never asks.
+- When the worker fails, the step says why, with the end of its log, `~/.slate/connections/logs/iphone-hid-<udid>.log`. The next touch starts a new one.
 
 #### Tapping what the OS draws, by its label
 
@@ -929,7 +943,7 @@ scripts/prove.sh            # writes target/slate-proof/{render,screencapture}.p
 cargo test -p slate-cli --test shoot -- --ignored   # opens a hidden window
 cargo test -p slate-cli --test web -- --ignored     # the web view example; one test needs Screen Recording
 scripts/prove-servers.sh    # apps' own servers: an Android device, the booted simulator, a GPUI release build
-scripts/prove-os-taps.sh    # touches the OS sends, on an Android device and the booted simulator
+scripts/prove-os-taps.sh    # touches the OS sends, on an Android device and the booted simulator (--iphone <udid> for a real iPhone)
 scripts/bench-os-taps.sh    # times those touches; results in docs/os-taps-speed.md
 crates/slate/examples/scripting/prove.sh --simulator <udid>   # the test language's scripting, on hello and slate_flutter
 ```

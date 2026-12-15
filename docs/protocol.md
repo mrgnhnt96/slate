@@ -482,7 +482,7 @@ When the steps are done or one fails, `slate` writes the [run report](../README.
 
 ### Touches the OS sends
 
-On a connection made with `slate connect --android` or `--simulator`, `slate` can touch the phone itself, from the computer: with `adb -s <serial> shell input` on Android and `idb ui … --udid <udid>` on the iOS simulator. That way a step reaches what the app's server can't: a permission prompt, a system dialog, the keyboard, a native view, and the Back and Home buttons. Nothing about it runs in the app, and the server needs no new form.
+On a connection made with `slate connect --android`, `--simulator` or `--ios`, `slate` can touch the phone itself, from the computer: with `adb -s <serial> shell input` on Android, `idb ui … --udid <udid>` on the iOS simulator and CoreDevice's HID service on a real iPhone. None of them moves the computer's cursor or takes its keyboard. That way a step reaches what the app's server can't: a permission prompt, a system dialog, the keyboard, a native view, and the Back and Home buttons. Nothing about it runs in the app, and the server needs no new form.
 
 | Step | What `slate` sends on Android |
 | --- | --- |
@@ -505,6 +505,18 @@ On the simulator `slate` finds the UDID of the connection's `--device` with `xcr
 
 idb comes from `brew install facebook/fb/idb-companion && pipx install fb-idb`; when `slate` can't run it, the step fails and says how to install it.
 
+On a real iPhone, with `--ios`, `slate` runs a worker at the first touch: `uv run --no-project --python 3.13 --with pymobiledevice3==11.41.2 python -c <worker> <udid>`, the worker being `crates/slate-cli/src/touch/iphone_hid.py`. Before it, `slate` reads the phone's `osVersionNumber` from `xcrun devicectl list devices` and refuses one below iOS 27, whose HID service doesn't take touches from the computer, and mounts the developer disk image with `xcrun devicectl device info ddiServices --device <udid> --auto-mount-ddis`. The worker opens a userspace tunnel to the phone (`UserspaceRsdTunnel`, no root) and a touch session (`touch_session`: a media stream, without which backboardd drops the touches), says the screen's upright size in points, and then takes one JSON request a line on stdin and answers one a line on stdout. Its stderr goes to `connections/logs/iphone-hid-<udid>.log`. A request gets 30 s; one that fails or times out stops the worker, and the next touch starts another.
+
+| Step | What `slate` sends on a real iPhone |
+| --- | --- |
+| `back` | a drag in from the left edge at half the height to 60% of the width over 300 ms, as on the simulator |
+| `home` | `{"op": "button", "page": 12, "code": 64, "hold": 0.05}`: the Home button, HID consumer page `0x0C`, usage `0x40` |
+| `{"click": {…, "os": true}}`, `press` | `{"op": "tap", "at": [x, y], "count": n}`: a 50 ms contact, `count` times 80 ms apart |
+| `{"long_press": {…, "os": true}}` | `{"op": "drag", "from": p, "to": p, "ms": duration}`: a contact held without moving |
+| `{"drag": {…, "os": true}}`, `scroll` | `{"op": "drag", …}`: a contact moved every 25 ms, then a release |
+
+The places in requests are the touchscreen's own, 0..65535 across and down the upright screen. `slate` reads how SpringBoard is turned (`{"op": "orientation"}`, `getInterfaceOrientation`) before each touch, turns the point upright (upside down `(w − x, h − y)`, home button on the right `(w − y, x)`, on the left `(y, h − x)`, `w` and `h` upright) and scales it: `round(x × 65535 / w)`. `tap_os` isn't there yet on a real iPhone, as `slate` can't read the phone's own screen.
+
 `{"tap_os": "Allow"}` (or `{"tap_os": {"label": "Allow", "timeout": 5000}}`) taps what the OS draws over the app, found by its label on the OS's screen rather than in `GET /tree`:
 
 | | Android | iOS simulator |
@@ -516,14 +528,14 @@ idb comes from `brew install facebook/fb/idb-companion && pipx install fb-idb`; 
 
 A label matches whole, ignoring case, with whitespace runs as one space and `’` as `'`; elements with no size are skipped, and the first match on the screen wins. `slate` reads the screen every 100 ms until the label shows or `timeout` (default 10 000 ms) passes. Once it shows, `slate` waits 1 s (`OS_SETTLE`) for the prompt to settle, reads the screen again and taps where the label is then. If it never shows, the step fails, listing up to 20 labels the OS shows instead.
 
-For each one but `home`, `slate` reads the screen's size: on Android in pixels from `dumpsys window displays` (its `cur=`), on the simulator in points from `idb describe --json` (`screen_dimensions`), taken upright. For each one but `back` and `home` it reads `GET /tree` too and finds the place in window points as it does for any step. On Android it turns that into device pixels with the tree's `window`: `((x + px) * scale, (y + py) * scale)`. On the simulator, whose touches are in points like Flutter's logical pixels, it is `(x + px, y + py)`. A place outside the window's view or off the screen fails without touching anything.
+For each one but `home`, `slate` reads the screen's size: on Android in pixels from `dumpsys window displays` (its `cur=`), on the simulator in points from `idb describe --json` (`screen_dimensions`), taken upright, and on an iPhone in points from the worker, as it's turned. For each one but `back` and `home` it reads `GET /tree` too and finds the place in window points as it does for any step. On Android it turns that into device pixels with the tree's `window`: `((x + px) * scale, (y + py) * scale)`. On iOS, whose touches are in points like Flutter's logical pixels, it is `(x + px, y + py)`. A place outside the window's view or off the screen fails without touching anything.
 
 A step without `"os"` goes to the server first. It goes to the OS instead only when the server can't have run any of it:
 
 - `GET /info`'s `act` doesn't list its form, which would get `501 unsupported`;
 - or the server answers `501 unsupported`, `422 no_action` or `422 out_of_view`.
 
-Any other answer stands, `disabled` and `failed` among them, and so does one that never came, since the app may have run the gesture. Only a gesture the OS can play falls back: a left click with no modifiers, `press`, `long_press`, a drag without modifiers and a scroll by `dx` or `dy`. Without an Android or simulator connection, `back`, `home` and a step with `"os": true` are errors before anything plays.
+Any other answer stands, `disabled` and `failed` among them, and so does one that never came, since the app may have run the gesture. Only a gesture the OS can play falls back: a left click with no modifiers, `press`, `long_press`, a drag without modifiers and a scroll by `dx` or `dy`. Without an Android, simulator or iPhone connection, `back`, `home` and a step with `"os": true` are errors before anything plays.
 
 ## Versions
 

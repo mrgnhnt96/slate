@@ -49,10 +49,11 @@ pub enum Link {
 
 impl Connection {
     /// The client for the app, with the OS's touches on an Android device
-    /// (adb) or an iOS simulator (idb).
+    /// (adb), an iOS simulator (idb) or a real iPhone (CoreDevice's HID
+    /// service).
     pub fn client(&self) -> Client {
         use crate::procs::Tracked;
-        use crate::touch::{Android, Simulator};
+        use crate::touch::{Android, Iphone, Simulator};
         use std::sync::Arc;
         let client = Client::new(self.port, &self.token);
         match &self.link {
@@ -62,7 +63,10 @@ impl Connection {
             Link::Simulator { device, .. } => {
                 client.with_touch(Arc::new(Simulator::new(device.clone(), Box::new(Tracked::default()))))
             }
-            _ => client,
+            Link::Ios { udid, .. } => {
+                client.with_touch(Arc::new(Iphone::new(udid.clone(), Box::new(Tracked::default()))))
+            }
+            Link::Mac { .. } => client,
         }
     }
 }
