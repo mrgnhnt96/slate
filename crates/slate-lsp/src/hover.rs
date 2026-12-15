@@ -66,6 +66,15 @@ fn value_word(text: &str, byte: usize) -> Option<(String, (usize, usize))> {
     if word == "shell" && ["json", "csv", "text", "result"].iter().any(|format| after.starts_with(format)) {
         return Some((stages::SHELL.to_owned(), (start, end)));
     }
+    if word == "file" && ["json", "csv", "text"].iter().any(|format| after.starts_with(format)) {
+        return Some((stages::FILE.to_owned(), (start, end)));
+    }
+    if word == "env" && after.starts_with('(') {
+        return Some((stages::ENV.to_owned(), (start, end)));
+    }
+    if matches!(word, "log" | "save") && text[..start].trim().is_empty() {
+        return Some(((if word == "log" { stages::LOG } else { stages::SAVE }).to_owned(), (start, end)));
+    }
     // A stage is the word right after a `|`.
     let before = text[..start].trim_end();
     (before.ends_with('|') && !before.ends_with("||"))
@@ -220,6 +229,19 @@ mod tests {
         assert_eq!(&source.lines().nth(1).unwrap()[range.0..range.1], "join");
         assert!(hover(source, 1, at("??"), &mut app()).unwrap().0.contains("missing field"));
         assert!(hover(source, 1, at("null"), &mut app()).unwrap().0.contains("no value"));
+    }
+
+    #[test]
+    fn files_env_log_and_save_say_what_they_do() {
+        let source = "test \"t\" {\n  let u = file json \"u.json\"\n  let h = env(\"HOME\", \"x\")\n  log u\n  save u to \"u.json\"\n}\n";
+        let said = |line: usize, word: &str| {
+            let at = source.lines().nth(line).unwrap().find(word).unwrap();
+            hover(source, line, at, &mut app()).unwrap().0
+        };
+        assert!(said(1, "file").starts_with("**file json"), "file");
+        assert!(said(2, "env").contains("run's environment"), "env");
+        assert!(said(3, "log").starts_with("**log value**"), "log");
+        assert!(said(4, "save").starts_with("**save value"), "save");
     }
 
     #[test]

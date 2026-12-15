@@ -30,6 +30,7 @@ fn played_all(fake: &Fake, tests: &[Test]) -> Vec<TestReport> {
         debug: None,
         walk: None,
         seed: 0,
+        secrets: Vec::new(),
     };
     let reporter = |output| Reporter::new(Format::Json, output);
     play_all(&workers, tests, out.path(), &options, &reporter, || Output::Held(Vec::new()))

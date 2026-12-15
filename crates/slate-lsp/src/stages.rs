@@ -37,6 +37,16 @@ pub const SHELL: &str = "**shell json|csv|text|result \"command\"**: runs `sh -c
 `timeout 2m` (30 s by default, 10 m at most). `result` gives `{ code, stdout, stderr }` and doesn't fail on a non-zero exit; \
 the others stop the test then.";
 
+pub const FILE: &str = "**file json|csv|text \"path\"**: reads a file, from the test file's folder (`${…}` fills the path; \
+1 MiB at most). `json` gives its data, `csv` records from its header, `text` its text.";
+pub const ENV: &str = "**env(\"NAME\")**: a variable of the run's environment; **env(\"NAME\", default)** gives the \
+default when it isn't set. Without a default, a missing one stops the test.";
+pub const LOG: &str = "**log value**: puts the value in the report, and in `--format verbose` and `ndjson`. Secrets are \
+masked.";
+pub const SAVE: &str = "**save value to \"name.json\"**: writes the value to a file in the run folder, listed in the \
+report. `.json` for any value, `.csv` for a list of records, `.txt` for text or a list of text. A name's `${…}` is made \
+file-safe, as a shot's. Secrets are masked.";
+
 pub const NULL: &str = "**null**: no value, as JSON has it. It equals only `null`, is empty, joins into text as nothing \
                         and is written back to JSON as `null`.";
 pub const COALESCE: &str = "**a ?? b**: `b` when `a` is a missing field or `null`; without `??` a missing field stops \

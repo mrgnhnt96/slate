@@ -115,6 +115,20 @@ test('colours shell options', async () => {
   }
 });
 
+test('colours file, env, log and save', async () => {
+  const said = tokens(
+    await grammar(),
+    ['let u = file json "u.json"', 'let h = env("HOME", "x")', 'log u', 'save u to "out.json"'].join('\n'),
+  );
+  const has = (pattern: RegExp) => assert.ok(said.some((line) => pattern.test(line)), said.join('\n'));
+  has(/^file: .*keyword/);
+  has(/^json: .*keyword/);
+  has(/^env: .*support\.function/);
+  has(/^log: .*keyword\.other\.step/);
+  has(/^save: .*keyword\.other\.step/);
+  has(/^to: .*keyword/);
+});
+
 test('colours values in text, selectors and commands', async () => {
   const said = tokens(
     await grammar(),

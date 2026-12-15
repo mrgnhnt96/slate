@@ -346,6 +346,7 @@ mod tests {
             debug: None,
             walk: None,
             seed: 0,
+            secrets: Vec::new(),
         };
         let warnings = fallback_warnings(&test, &options);
         assert!(warnings[0].contains("the app didn't serve"), "{warnings:?}");
@@ -433,6 +434,7 @@ mod tests {
             debug: None,
             walk: None,
             seed: 0,
+            secrets: Vec::new(),
         };
         let mut reporter = Reporter::new(crate::report::Format::Text, Vec::new());
         let report = play(&args("/nonexistent/app"), &test, dir.path(), dir.path(), &options, &mut reporter);

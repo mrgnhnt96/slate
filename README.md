@@ -311,6 +311,8 @@ test "marking one read" {
 | `shell … env { NAME: value }` | Variables the command sees (numbers and booleans as text, records and lists as JSON). |
 | `shell … input <value>` | Its stdin: text as it is, records and lists as JSON. |
 | `shell … timeout 2m` | Its own time limit instead of 30 s, at most `10m`. On a `shell` line this is the command's option, not a line-level `timeout`. Options come after the command, in any order, once each. |
+| `file json "<path>"` (`csv`, `text`) | A file read as data, like `shell json` but with no command: the path is from the test file's folder, `${…}` is filled in, and it may be 1 MiB (`json`, `csv` as records by the header row, `text` as text). A missing or unreadable file, or one that isn't what it's read as, stops the line. |
+| `env("NAME")`, `env("NAME", "default")` | A variable of the environment `slate` runs in. With no default, a variable that isn't set stops the line; the default is any value, and only worked out when it's needed. |
 | `random <list>`, `random between 1 and 6` | A pick from the run's seed (below). |
 | `now`, `now + 3d`, `now - 2h`, `3d`, `date "2026-01-05"` | A date-time, to the second, in UTC. `now` is when the test began: the same all through it, and the first line that reads it says it in the report (`now is 2026-12-15T10:20:30Z`). A span is a number with a unit: `ms`, `s`, `m`, `h`, `d`, `w` (`1.5h`). A date-time plus or minus a span is a date-time, two date-times subtract to a span, spans add and subtract, and a span times or divided by a number is a span; `now + 3` with no unit is an error. `date "…"` reads `2026-01-05`, `2026-01-05T09:30`, `2026-01-05 09:30:15` or `2026-01-05T09:30:15.250Z`. Date-times compare with `==`, `<`, `between … and …` (text that reads as a date works on one side), and write as `2026-12-15T10:20:30Z` in text. |
 | `uuid` | A random version 4 id, from the run's seed. |
@@ -338,6 +340,15 @@ A `|` after a value passes it through stages, which work on each item of a list 
 | `round`, `round 2` | A number (or each in a list) rounded to a whole number, or to that many places (0 to 15). |
 | `length` | How many characters a text has, or items a list has. |
 | `format "yyyy-MM-dd"` | A date-time as text (each one of a list). Fields: `yyyy` `yy` `MM` `dd` `HH` `mm` `ss` `SSS`; `'text'` in single quotes is kept as it is, other punctuation too; any other letter is an error. `now + 3d \| format "yyyy-MM-dd"` is `2026-12-18` today. |
+
+`log <value>` puts a value in the report: the line reads `log x → <value>` (up to 4000 characters) in `report.json` and `report.html`, and in `--format verbose` and `ndjson` output. `save <value> to "name.json"` writes it into the run folder and lists the file with the test's other saved files in `report.json` (kind `data`) and `report.html`. The name ends in `.json` (any value, pretty-printed), `.csv` (a list of records, header from every key in the order first seen) or `.txt` (text, or a list as one line each), and `${…}` in it is made file-safe the way a shot's name is. A secret's value is masked in both `log` and `save`.
+
+```text
+  let users = file csv "fixtures/users.csv"
+  let token = env("API_TOKEN", "none")
+  log users | count
+  save users | filter .age > 30 to "adults-${token}.json"
+```
 
 `null` is no value, as JSON has it: a `null` in a command's JSON stays `null` (it used to read as empty text), and a report shows it as `null`. It equals only `null`, `is empty` holds for it, `+` joins it into text as nothing, and a value written back out as JSON writes it as `null`. `a ?? b` is `b` when `a` is a missing field, a key a record lacks or `null`, else `a`: `let nick = user.nick ?? user.name`. Without it a missing field still stops the line. `??` binds looser than `+` and tighter than `|`, and `a ?? b ?? c` tries each in turn. Any other problem in `a`, like an index past a list's end, still stops the line.
 

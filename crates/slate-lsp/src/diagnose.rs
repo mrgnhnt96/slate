@@ -175,6 +175,15 @@ mod tests {
     }
 
     #[test]
+    fn files_env_log_and_save_read_and_a_wrong_one_is_pointed_at() {
+        let ok = "test \"t\" {\n  let u = file json \"u.json\"\n  let h = env(\"HOME\", \"x\")\n  log u\n  \
+                  save u to \"out ${h}.json\"\n}\n";
+        assert!(diagnose(ok).is_empty(), "{:?}", diagnose(ok));
+        let found = diagnose("test \"t\" {\n  let u = file xml \"u.xml\"\n  save u to \"u.png\"\n  log nope\n}\n");
+        assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[test]
     fn shell_options_read_and_a_wrong_one_is_pointed_at() {
         let ok = "test \"t\" {\n  let u = {a: 1}\n  let r = shell result \"cat\" env { A: u.a } input u timeout 2m\n  \
                   let c = r.code\n}\n";

@@ -121,6 +121,7 @@ fn a_secret_stays_hidden_once_filled() {
         debug: None,
         walk: None,
         seed: 0,
+        secrets: Vec::new(),
     };
     let mut report = play(
         &Client::new(fake.port, "t"),

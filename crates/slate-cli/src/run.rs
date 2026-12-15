@@ -559,6 +559,8 @@ pub struct Options {
     pub walk: Option<Arc<Walk>>,
     /// What random picks start from: `--seed`, or one made for the run.
     pub seed: u64,
+    /// The run's secrets, masked in files a test saves.
+    pub secrets: Vec<Vars>,
 }
 
 /// How much of the app's tests a test starts or ends: which `all` hooks
@@ -660,7 +662,7 @@ pub fn play<W: Write>(
                 options,
                 baselines: &baselines,
                 recorder: &mut recorder,
-                scope: Scope::new(options.seed, &test.name, &test.path),
+                scope: Scope::new(options.seed, &test.name, &test.path).hiding(&options.secrets),
                 returned: None,
                 report: &mut report,
                 reporter,
@@ -1455,6 +1457,13 @@ impl<W: Write> Player<'_, '_, W> {
                         described = format!("{described} → {shown}");
                         remote::play_step(client, info, &step, dir)
                     }
+                    Ok(Done::Save { name, contents, shown }) => {
+                        described = format!("{described} → {shown}");
+                        let path = dir.join(&name);
+                        std::fs::write(&path, contents)
+                            .map(|()| vec![(SavedKind::Data, path.clone())])
+                            .map_err(|error| Problem::error(format!("saving {}: {error}", path.display())))
+                    }
                     Err(problem) => Err(problem),
                 }
             }
@@ -1748,7 +1757,8 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<Walk>>) -> Result<Code, Exi
         .map_err(|error| Exit::config(format!("making {}: {error}", args.out.display())))?;
     let seed = args.seed.unwrap_or_else(values::new_seed);
     let update_baselines = args.update_baselines;
-    let options = Options { shots, record, encoding, ffmpeg, update_baselines, debug, walk, seed };
+    let options =
+        Options { shots, record, encoding, ffmpeg, update_baselines, debug, walk, seed, secrets: secrets.clone() };
     let redact = |text: &str| secrets.iter().fold(text.to_owned(), |text, vars| vars.redact(&text));
     let reporter = |out| {
         let reporter = Reporter::new(format, out);
@@ -2037,6 +2047,7 @@ mod tests {
             debug: None,
             walk: None,
             seed: 0,
+            secrets: Vec::new(),
         }
     }
 
