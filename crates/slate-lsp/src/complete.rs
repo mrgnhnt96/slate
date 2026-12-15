@@ -48,6 +48,7 @@ const STEPS: &[(&str, &str, &str)] = &[
     ("tap like a finger", "tap ${1:selector} like a finger", "a real tap the phone's OS sends"),
     ("back", "back", "the phone's Back button"),
     ("home", "home", "the phone's Home button"),
+    ("tap os", "tap os \"${1:Allow}\"", "what the phone's OS draws, by its label: a permission prompt's button"),
     ("focus", "focus ${1:selector}", "focus a node"),
     ("type", "type \"${1:text}\" into ${2:selector}", "type text, into a node"),
     ("press", "press ${1:cmd-k}", "keys, as the app's keymap reads them"),

@@ -200,6 +200,10 @@ fn like_a_finger_goes_to_the_os() {
     assert_eq!(step("tap #allow"), Step::Press(id("allow")));
     assert_eq!(step("back"), Step::Back);
     assert_eq!(step("home"), Step::Home);
+    parsed(r#"tap os "Allow""#, r#"{"tap_os": "Allow"}"#);
+    parsed(r#"tap os "Don't Allow" within 3s"#, r#"{"tap_os": {"label": "Don't Allow", "timeout": 3000}}"#);
+    assert!(error("  tap os #allow").message.contains("the label the OS shows"));
+    assert!(error("  tap os \"\"").message.contains("the label the OS gives it"));
     assert!(error("  tap at 1, 2").message.contains("tap … like a finger"));
     assert!(error("  right click #pad like a finger").message.contains("a tap: the left button"));
     assert!(error("  scroll #rows down 2 like a finger").message.contains("by dx or dy"));

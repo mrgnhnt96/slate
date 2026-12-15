@@ -27,6 +27,7 @@ const WORDS: &[&str] = &[
     "tap",
     "like",
     "finger",
+    "os",
     "focus",
     "type",
     "into",
@@ -306,6 +307,7 @@ mod tests {
         for word in ["like", "a", "finger"] {
             assert_eq!(found("  tap #allow like a finger", word), None, "{word}");
         }
+        assert_eq!(found("  tap os \"Allow\"", "os"), None);
     }
 
     #[test]

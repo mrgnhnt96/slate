@@ -115,9 +115,9 @@ test('colours shell options', async () => {
   }
 });
 
-test('colours like a finger, back and home', async () => {
-  const said = tokens(await grammar(), 'test "t" {\n  tap #allow like a finger\n  back\n  home\n}');
-  for (const word of ['like', 'finger']) {
+test('colours like a finger, back, home and tap os', async () => {
+  const said = tokens(await grammar(), 'test "t" {\n  tap #allow like a finger\n  back\n  home\n  tap os "Allow"\n}');
+  for (const word of ['like', 'finger', 'os']) {
     assert.ok(said.some((line) => new RegExp(`^${word}: .*keyword`).test(line)), said.join('\n'));
   }
   for (const word of ['back', 'home']) {

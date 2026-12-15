@@ -474,7 +474,7 @@ Steps files stay as they are. `slate drive` launches the app with a token, a por
 | `wait` | Nothing: `slate` sleeps |
 | `shot` | `GET /shot`; `slate` saves it as `<out>/<name>.png`, scaled to points |
 | `tree` | `GET /tree`; `slate` saves its `nodes` as `<out>/<name>.json`, without `rev` and `window` |
-| `back`, `home`, and a step with `"os": true` | Never the server: [touches the OS sends](#touches-the-os-sends) |
+| `back`, `home`, `tap_os`, and a step with `"os": true` | Never the server: [touches the OS sends](#touches-the-os-sends) |
 
 When the steps are done or one fails, `slate` writes the [run report](../README.md#run-reports) and stops the app.
 
@@ -504,6 +504,17 @@ On the simulator `slate` finds the UDID of the connection's `--device` with `xcr
 | `{"scroll": {…, "dy": 200, "os": true}}` | `idb ui swipe` from the place, or the window's middle, by `-dx`, `-dy` points over 500 ms, kept on the screen. Only `dx` and `dy` |
 
 idb comes from `brew install facebook/fb/idb-companion && pipx install fb-idb`; when `slate` can't run it, the step fails and says how to install it.
+
+`{"tap_os": "Allow"}` (or `{"tap_os": {"label": "Allow", "timeout": 5000}}`) taps what the OS draws over the app, found by its label on the OS's screen rather than in `GET /tree`:
+
+| | Android | iOS simulator |
+| --- | --- | --- |
+| Reads the screen with | `uiautomator dump /data/local/tmp/slate-ui.xml`, then `cat` it | `idb ui describe-all --udid <udid> --json` |
+| Labels | each node's `text` and `content-desc`, XML entities undone | each element's `AXLabel` |
+| Place | `bounds="[x1,y1][x2,y2]"`, device pixels | `frame` `x`, `y`, `width`, `height`, points |
+| Taps with | `input tap` at the middle | `idb ui tap` at the middle |
+
+A label matches whole, ignoring case, with whitespace runs as one space and `’` as `'`; elements with no size are skipped, and the first match on the screen wins. `slate` reads the screen every 100 ms until the label shows or `timeout` (default 10 000 ms) passes. Once it shows, `slate` waits 1 s (`OS_SETTLE`) for the prompt to settle, reads the screen again and taps where the label is then. If it never shows, the step fails, listing up to 20 labels the OS shows instead.
 
 For each one but `home`, `slate` reads the screen's size: on Android in pixels from `dumpsys window displays` (its `cur=`), on the simulator in points from `idb describe --json` (`screen_dimensions`), taken upright. For each one but `back` and `home` it reads `GET /tree` too and finds the place in window points as it does for any step. On Android it turns that into device pixels with the tree's `window`: `((x + px) * scale, (y + py) * scale)`. On the simulator, whose touches are in points like Flutter's logical pixels, it is `(x + px, y + py)`. A place outside the window's view or off the screen fails without touching anything.
 
