@@ -12,10 +12,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use slate::check;
-use slate::test_lang::values::{Compare, Cond, Expr, Format, Op, Read, Stage, Statement, Test};
+use slate::test_lang::values::{Compare, Cond, Expr, Fake, Format, Op, Read, Stage, Statement, Test};
 use slate::tree::{Node, Target, Tree};
 
 use crate::report::{Kind, Problem};
+
+mod clock;
+mod invent;
 
 /// How long a `shell` command may run.
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -41,6 +44,10 @@ pub enum Value {
     Node(Box<Node>),
     /// No value: JSON's `null`, or what `null` writes.
     Null,
+    /// A date-time: milliseconds since 1970-01-01 UTC.
+    Time(i64),
+    /// A span of time, in milliseconds.
+    Span(i64),
 }
 
 impl Value {
@@ -53,6 +60,8 @@ impl Value {
             Value::Record(_) => "a record",
             Value::Node(_) => "a node",
             Value::Null => "null",
+            Value::Time(_) => "a date-time",
+            Value::Span(_) => "a span of time",
         }
     }
 
@@ -77,6 +86,8 @@ impl Value {
             ),
             Value::Node(node) => node.describe(),
             Value::Null => "null".to_owned(),
+            Value::Time(ms) => clock::iso(*ms),
+            Value::Span(ms) => clock::span(*ms),
         }
     }
 
@@ -98,6 +109,7 @@ impl Value {
             }
             Value::Node(node) => Json::String(check::text(node).to_owned()),
             Value::Null => Json::Null,
+            Value::Time(_) | Value::Span(_) => Json::String(self.shown()),
         }
     }
 
@@ -109,6 +121,8 @@ impl Value {
             Value::Bool(value) => Ok(value.to_string()),
             Value::Node(node) => Ok(check::text(node).to_owned()),
             Value::Null => Ok(String::new()),
+            Value::Time(ms) => Ok(clock::iso(*ms)),
+            Value::Span(ms) => Ok(clock::span(*ms)),
             other => Err(wrong(format!("{} isn't text: {}", other.kind(), other.show()))),
         }
     }
@@ -193,6 +207,11 @@ pub struct Scope {
     random: Random,
     /// The test file's folder, where `shell` commands run.
     folder: PathBuf,
+    /// When the test began, in ms: what `now` is all through it.
+    now: i64,
+    /// Whether `now` was read, and whether the report has said it yet.
+    now_read: bool,
+    now_said: bool,
 }
 
 /// What a value line did, for the report.
@@ -206,7 +225,17 @@ pub enum Done {
 impl Scope {
     pub fn new(seed: u64, test: &str, test_file: &Path) -> Self {
         let folder = test_file.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        Self { vars: HashMap::new(), random: Random::for_test(seed, test), folder: folder.to_owned() }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64 * 1000);
+        Self {
+            vars: HashMap::new(),
+            random: Random::for_test(seed, test),
+            folder: folder.to_owned(),
+            now,
+            now_read: false,
+            now_said: false,
+        }
     }
 
     /// Works out a value. `tree` reads the app's tree now.
@@ -225,8 +254,29 @@ impl Scope {
         std::mem::replace(&mut self.vars, vars)
     }
 
-    /// Works out a value line. `tree` reads the app's tree now.
+    /// Works out a value line. `tree` reads the app's tree now. The first
+    /// line that reads `now` says what it was, for the report.
     pub fn run(
+        &mut self,
+        statement: &Statement,
+        code: &str,
+        tree: &mut dyn FnMut() -> Result<Tree, Problem>,
+    ) -> Result<Done, Problem> {
+        let done = self.run_line(statement, code, tree)?;
+        if !self.now_read || self.now_said {
+            return Ok(done);
+        }
+        self.now_said = true;
+        let said = format!("now is {}", clock::iso(self.now));
+        let add =
+            |shown: String| if shown.contains(&clock::iso(self.now)) { shown } else { format!("{shown} ({said})") };
+        Ok(match done {
+            Done::Shown(shown) => Done::Shown(Some(shown.map_or(said.clone(), add))),
+            Done::Play(step, shown) => Done::Play(step, add(shown)),
+        })
+    }
+
+    fn run_line(
         &mut self,
         statement: &Statement,
         code: &str,
@@ -408,6 +458,35 @@ impl<'s, 't> Env<'s, 't> {
                 Some(found) if found != Value::Null => found,
                 _ => self.value(fallback)?,
             },
+            Expr::Now => {
+                self.scope.now_read = true;
+                Value::Time(self.scope.now)
+            }
+            Expr::Uuid => {
+                let (high, low) = (self.scope.random.next(), self.scope.random.next());
+                Value::Text(invent::uuid(high, low))
+            }
+            Expr::Date(text) => {
+                let value = self.value(text)?;
+                match value {
+                    Value::Time(_) => value,
+                    other => {
+                        let text = other.text().map_err(|_| wrong(format!("date takes text, not {}", other.show())))?;
+                        Value::Time(clock::parse(&text).map_err(wrong)?)
+                    }
+                }
+            }
+            Expr::Duration(ms) => Value::Span(*ms),
+            Expr::Fake(fake) => {
+                let random = &mut self.scope.random;
+                let below = &mut |count| random.below(count);
+                Value::Text(match fake {
+                    Fake::Email => invent::email(below),
+                    Fake::Name => invent::name(below),
+                    Fake::Text(length) => invent::text(*length, below),
+                    Fake::Digits(length) => invent::digits(*length, below),
+                })
+            }
         })
     }
 
@@ -640,6 +719,16 @@ impl<'s, 't> Env<'s, 't> {
                     }
                 }
                 Value::List(flat)
+            }
+            Stage::Format(pattern) => {
+                let pattern = self.value(pattern)?.text()?;
+                each(&value, &mut |item| match item {
+                    Value::Time(ms) => clock::format(*ms, &pattern).map(Value::Text).map_err(wrong),
+                    other => Err(wrong(format!(
+                        "format takes a date-time, like now or date \"2026-01-05\", not {}",
+                        other.show()
+                    ))),
+                })?
             }
         })
     }
@@ -883,6 +972,11 @@ fn equal(a: &Value, b: &Value) -> bool {
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Null, Value::Null) => true,
         (Value::Node(a), Value::Node(b)) => a == b,
+        (Value::Time(a), Value::Time(b)) | (Value::Span(a), Value::Span(b)) => a == b,
+        // A date-time and text that reads as one.
+        (Value::Time(time), Value::Text(text)) | (Value::Text(text), Value::Time(time)) => {
+            clock::parse(text).is_ok_and(|read| read == *time)
+        }
         (Value::Number(_), _) | (_, Value::Number(_)) => match (a.number(), b.number()) {
             (Some(a), Some(b)) => (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.),
             _ => false,
@@ -902,6 +996,9 @@ fn order(a: &Value, b: &Value) -> Result<std::cmp::Ordering, String> {
         return Ok(a.total_cmp(&b));
     }
     match (a, b) {
+        (Value::Time(a), Value::Time(b)) | (Value::Span(a), Value::Span(b)) => Ok(a.cmp(b)),
+        (Value::Time(time), Value::Text(text)) => Ok(time.cmp(&clock::parse(text)?)),
+        (Value::Text(text), Value::Time(time)) => Ok(clock::parse(text)?.cmp(time)),
         (Value::Text(_) | Value::Node(_), Value::Text(_) | Value::Node(_)) => {
             Ok(a.text().map_err(|problem| problem.message)?.cmp(&b.text().map_err(|problem| problem.message)?))
         }
@@ -912,6 +1009,29 @@ fn order(a: &Value, b: &Value) -> Result<std::cmp::Ordering, String> {
 fn math(left: &Value, op: Op, right: &Value) -> Result<Value, Problem> {
     let numbers = left.number().zip(right.number());
     match (op, left, right) {
+        (Op::Add, Value::Time(at), Value::Span(span)) | (Op::Add, Value::Span(span), Value::Time(at)) => {
+            return Ok(Value::Time(at + span));
+        }
+        (Op::Subtract, Value::Time(at), Value::Span(span)) => return Ok(Value::Time(at - span)),
+        (Op::Subtract, Value::Time(a), Value::Time(b)) => return Ok(Value::Span(a - b)),
+        (Op::Add, Value::Span(a), Value::Span(b)) => return Ok(Value::Span(a + b)),
+        (Op::Subtract, Value::Span(a), Value::Span(b)) => return Ok(Value::Span(a - b)),
+        (Op::Multiply, Value::Span(span), other) | (Op::Multiply, other, Value::Span(span))
+            if other.number().is_some() =>
+        {
+            return Ok(Value::Span((*span as f64 * other.number().expect("checked")).round() as i64));
+        }
+        (Op::Divide, Value::Span(span), other) if other.number().is_some_and(|number| number != 0.) => {
+            return Ok(Value::Span((*span as f64 / other.number().expect("checked")).round() as i64));
+        }
+        (Op::Add | Op::Subtract, Value::Time(_), Value::Number(_)) => {
+            return Err(wrong(format!(
+                "{} {} {}: add a unit to the number, like 3d, 2h, 30m, 10s, 500ms or 1w",
+                left.show(),
+                op.mark(),
+                right.show()
+            )));
+        }
         (Op::Add, Value::List(a), Value::List(b)) => return Ok(Value::List(a.iter().chain(b).cloned().collect())),
         // Text joins, unless both sides read as numbers.
         (Op::Add, Value::Text(_), _) | (Op::Add, _, Value::Text(_))
@@ -1476,5 +1596,87 @@ let g = user.age ?? 1 + 1"#,
         assert_eq!(Value::Number(-0.25).show(), "-0.25");
         let long = Value::Text("x".repeat(500)).show();
         assert!(long.ends_with('…') && long.chars().count() == SHOWN + 1);
+    }
+
+    /// A test's lines played with `now` fixed at 2026-12-15T10:20:30Z.
+    fn play_at(lines: &str) -> Result<Vec<Option<String>>, Problem> {
+        let file = test_lang::parse(&format!("test \"t\" {{\n{lines}\n}}\n")).unwrap();
+        let mut scope = Scope::new(7, "t", Path::new("src/main.rs"));
+        scope.now = clock::parse("2026-12-15T10:20:30Z").unwrap();
+        let tree = inbox();
+        let mut fetch = || Ok(tree.clone());
+        let mut said = Vec::new();
+        for line in &file.tests[0].lines {
+            if let test_lang::Action::Value(eval) = &line.action {
+                said.push(match scope.run(&eval.statement, &eval.code, &mut fetch)? {
+                    Done::Shown(shown) => shown,
+                    Done::Play(step, shown) => Some(format!("{} {shown}", step.describe())),
+                });
+            }
+        }
+        Ok(said)
+    }
+
+    #[test]
+    fn now_is_fixed_and_said_once() {
+        let said = play_at("  let a = now\n  let b = now\n  expect a == b\n  expect b + 0s == a").unwrap();
+        assert_eq!(said[0].as_deref(), Some("2026-12-15T10:20:30Z"));
+        assert_eq!(said[1].as_deref(), Some("2026-12-15T10:20:30Z"));
+        let said = play_at("  let n = 1\n  let a = now - 2h\n  expect a < now").unwrap();
+        assert_eq!(said[0].as_deref(), Some("1"));
+        assert_eq!(said[1].as_deref(), Some("2026-12-15T08:20:30Z (now is 2026-12-15T10:20:30Z)"));
+        assert_eq!(said[2], None, "said once, not on every line");
+    }
+
+    #[test]
+    fn dates_add_subtract_format_and_compare() {
+        let said = play_at(
+            "  let soon = now + 3d\n  let day = soon | format \"yyyy-MM-dd\"\n  let gap = soon - now\n  \
+             let since = now - date \"2026-12-14\"\n  let both = [now, soon] | format \"HH:mm\"\n  \
+             expect date \"2026-01-05\" < now\n  expect date \"2026-12-15T10:20:30Z\" == now\n  \
+             expect now between date \"2026-12-01\" and date \"2026-12-31\"\n  let twice = 90m * 2",
+        )
+        .unwrap();
+        assert_eq!(said[1].as_deref(), Some(r#""2026-12-18""#));
+        assert_eq!(said[2].as_deref(), Some("3d"));
+        assert_eq!(said[3].as_deref(), Some("1d 10h 20m 30s"));
+        assert_eq!(said[4].as_deref(), Some(r#"["10:20", "10:20"]"#));
+        assert_eq!(said[8].as_deref(), Some("3h"));
+    }
+
+    #[test]
+    fn dates_say_what_is_wrong() {
+        let failed = |lines: &str| play_at(lines).unwrap_err().message;
+        assert!(failed("  let x = date \"2026-02-30\"").contains("isn't a real date"));
+        assert!(failed("  let x = now + 3").contains("add a unit"));
+        assert!(failed("  let x = 5 | format \"yyyy\"").contains("format takes a date-time"));
+        assert!(failed("  let x = now | format \"yyyy-MMM\"").contains("isn't a field"));
+        assert!(failed("  let x = date [1]").contains("date takes text"));
+    }
+
+    #[test]
+    fn dates_go_into_text() {
+        let said = play_at("  let x = \"due \" + (now + 1d | format \"dd/MM\")\n  type now into #subject").unwrap();
+        assert_eq!(said[0].as_deref(), Some(r#""due 16/12" (now is 2026-12-15T10:20:30Z)"#));
+        assert_eq!(said[1].as_deref(), Some(r#"type "2026-12-15T10:20:30Z" 2026-12-15T10:20:30Z"#));
+    }
+
+    #[test]
+    fn made_up_values_replay_from_their_seed() {
+        let lines = "  let id = uuid\n  let mail = random email\n  let who = random name\n  let lorem = random text 12\n  \
+                     let pin = random digits 6";
+        let once = play_seeded(lines, &inbox(), 42).unwrap();
+        assert_eq!(once, play_seeded(lines, &inbox(), 42).unwrap());
+        assert_ne!(once, play_seeded(lines, &inbox(), 43).unwrap());
+        let text = |at: usize| once[at].clone().unwrap().trim_matches('"').to_owned();
+        let id = text(0);
+        assert!(id.len() == 36 && id.as_bytes()[14] == b'4', "{id}");
+        assert!(text(1).ends_with("@example.com"));
+        assert_eq!(text(2).split(' ').count(), 2);
+        assert_eq!(text(3).chars().count(), 12);
+        assert!(text(4).len() == 6 && text(4).bytes().all(|b| b.is_ascii_digit()));
+        // Two in a row differ.
+        let two = play_seeded("  let a = uuid\n  let b = uuid\n  expect a != b", &inbox(), 1).unwrap();
+        assert_ne!(two[0], two[1]);
     }
 }

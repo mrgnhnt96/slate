@@ -336,6 +336,16 @@ impl<'a> Cursor<'a> {
         text.parse().map_err(|_| self.error_at(at, format!("{text} isn't a number")))
     }
 
+    /// Takes a unit straight after a number (`d` in `3d`) when it is one of
+    /// `units`, a whole word, giving its scale.
+    pub fn unit_after(&mut self, units: &[(&str, i64)]) -> Option<i64> {
+        let rest = self.rest();
+        let end = rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len());
+        let (_, scale) = units.iter().find(|(unit, _)| *unit == &rest[..end])?;
+        self.pos += end;
+        Some(*scale)
+    }
+
     /// A time straight followed by its unit: `300ms`, `2s`, `1.5s`, as
     /// milliseconds.
     pub fn duration(&mut self, what: &str) -> Result<u64, Error> {
