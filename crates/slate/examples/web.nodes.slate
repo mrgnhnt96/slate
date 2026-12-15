@@ -1,0 +1,22 @@
+// Drives the web example's page by its nodes: what's inside the web view
+// comes into the tree from the page itself, shadow roots and all.
+//
+//   cargo build -p slate --example web --features render
+//   slate drive --steps crates/slate/examples/web.nodes.slate --out /tmp/web-nodes -- target/debug/examples/web
+
+test "drive the page by node" @nodes {
+  wait for #reply within 3s
+  tree "start"
+
+  tap disclosuretriangle "Older messages"
+  wait for #older-text within 2s
+  tap #reply
+  wait for text(#state) == "Replying" within 2s
+  type "hi" into #note
+  expect text(#note) == "hi"
+  click #more
+  wait for text(#state) == "More" within 2s
+
+  tree "after"
+  shot "after-nodes"
+}

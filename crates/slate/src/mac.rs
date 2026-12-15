@@ -1,7 +1,7 @@
 //! The AppKit calls that hide a window, read and choose its menus, and send
-//! events to the native views an app lays over GPUI's. This and the web view
-//! pictures in `snapshot.rs` are the only unsafe code in Slate, so apps that
-//! forbid `unsafe_code` can still run hidden.
+//! events to the native views an app lays over GPUI's. This, the web views'
+//! pages in `page.rs` and their pictures in `snapshot.rs` are the only unsafe
+//! code in Slate, so apps that forbid `unsafe_code` can still run hidden.
 
 #![allow(unsafe_code)]
 
@@ -15,6 +15,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::keys::AppKitKey;
 use crate::menus::{self, MenuItem};
+use crate::page::{Act, PageElement};
 use crate::steps::NodeValue;
 use crate::tree::{Frame, Node, Tree};
 
@@ -232,7 +233,6 @@ impl View {
     }
 
     /// GPUI's NSView.
-    #[cfg(feature = "render")]
     pub(crate) fn id(self) -> Id {
         self.0
     }
@@ -631,6 +631,9 @@ pub fn wake_accessibility(window: &impl HasWindowHandle) -> Result<bool, String>
 pub struct Accessibility {
     pub tree: Tree,
     elements: Vec<Id>,
+    /// The page elements of the web views' nodes, whose handles come after
+    /// the elements' (`page.rs`).
+    pages: Vec<PageElement>,
 }
 
 /// How deep the walk goes before it stops, against a tree that loops.
@@ -647,14 +650,27 @@ pub fn accessibility(window: &impl HasWindowHandle) -> Result<Accessibility, Str
         msg_send![ns_window, contentRectForFrameRect: frame]
     };
     let mut elements = Vec::new();
-    let mut tree = Tree { nodes: read_children(root, content, 0, &mut elements) };
-    tree.mark_clipped();
-    Ok(Accessibility { tree, elements })
+    let tree = Tree { nodes: read_children(root, content, 0, &mut elements) };
+    Ok(Accessibility { tree, elements, pages: Vec::new() })
 }
 
 impl Accessibility {
+    /// Keeps a page element for a node, and answers the node's handle.
+    pub(crate) fn add_page_element(&mut self, element: PageElement) -> usize {
+        self.pages.push(element);
+        self.elements.len() + self.pages.len() - 1
+    }
+
+    /// The page element a node of a web view stands for.
+    fn page_element(&self, node: &Node) -> Option<PageElement> {
+        node.handle.checked_sub(self.elements.len()).map(|index| self.pages[index])
+    }
+
     /// Presses the node, as VoiceOver does. False when it can't be pressed.
     pub fn press(&self, node: &Node) -> bool {
+        if let Some(element) = self.page_element(node) {
+            return element.act(Act::Press);
+        }
         let element = self.elements[node.handle];
         // SAFETY: `element` was read in this turn of the run loop.
         let pressed: BOOL = unsafe { msg_send![element, accessibilityPerformPress] };
@@ -663,6 +679,10 @@ impl Accessibility {
 
     /// Asks for the keyboard focus to move to the node.
     pub fn focus(&self, node: &Node) {
+        if let Some(element) = self.page_element(node) {
+            element.act(Act::Focus);
+            return;
+        }
         let element = self.elements[node.handle];
         // SAFETY: `element` was read in this turn of the run loop.
         let _: () = unsafe { msg_send![element, setAccessibilityFocused: YES] };
@@ -672,6 +692,10 @@ impl Accessibility {
     /// `SetValue` action with the text or the number. Whether the app took it
     /// shows in the node's value once it has drawn.
     pub fn set_value(&self, node: &Node, value: &NodeValue) {
+        if let Some(element) = self.page_element(node) {
+            element.act(Act::SetValue(value));
+            return;
+        }
         let element = self.elements[node.handle];
         // SAFETY: `element` was read in this turn of the run loop; the value
         // is an autoreleased NSString or NSNumber, kept by the element if it

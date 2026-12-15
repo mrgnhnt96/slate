@@ -197,7 +197,8 @@ pub(crate) async fn with_accessibility<T>(
     answer: impl FnOnce(&crate::mac::Accessibility) -> Result<T, String>,
 ) -> Result<T, String> {
     wake(handle, cx).await?;
-    cx.update_window(handle, |_, window, _| answer(&accessibility(window)?))
+    let pages = crate::page::read(handle, cx).await?;
+    cx.update_window(handle, |_, window, _| answer(&accessibility(window, &pages)?))
         .map_err(|error| format!("the window is gone: {error}"))?
 }
 
@@ -213,13 +214,16 @@ pub(crate) async fn read_tree<T>(
 #[cfg(not(target_os = "macos"))]
 pub(crate) const NO_TREE: &str = "Slate reads the accessibility tree on macOS only";
 
-/// The tree as macOS reads it, with GPUI's record of it added.
+/// The tree as macOS reads it, with GPUI's record of it added, then the web
+/// views' pages, which GPUI's record doesn't pair with.
 #[cfg(target_os = "macos")]
-fn accessibility(window: &Window) -> Result<crate::mac::Accessibility, String> {
+fn accessibility(window: &Window, pages: &[crate::page::Page]) -> Result<crate::mac::Accessibility, String> {
     let mut accessibility = crate::mac::accessibility(window)?;
     if let Some(record) = window.debug_a11y_tree_json() {
         accessibility.tree.add_gpui_record(&record);
     }
+    accessibility.add_pages(crate::mac::View::of(window)?, pages);
+    accessibility.tree.mark_clipped();
     accessibility.tree.add_read_refs();
     Ok(accessibility)
 }

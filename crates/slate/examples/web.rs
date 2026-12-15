@@ -15,6 +15,14 @@
 //! bottom half. Clicking the block turns it teal. `render_to_image` alone
 //! draws only GPUI's scene, so without the web view's picture the whole box
 //! would be yellow.
+//!
+//! The block also holds what a drive reaches by node through the page
+//! (`web.nodes.slate`): a link, a details and its summary, and, in a
+//! declarative shadow root as kaepora puts each mail body, a button and a
+//! field. The link and the button say what they did in the block's first
+//! line. CSS draws the button and the field, square (`appearance: none`):
+//! WebKit's picture of AppKit's own controls, and of rounded corners, is a
+//! shade off what the screen shows.
 
 use gpui_kit::*;
 use wry::dpi::{LogicalPosition, LogicalSize};
@@ -23,12 +31,23 @@ use wry::{Rect, WebViewBuilder};
 /// Where the web view sits, in points from the window's top left.
 const WEB: (f32, f32, f32, f32) = (400., 60., 320., 320.);
 
-const PAGE: &str = r#"<!doctype html>
-<html><body style="margin:0; background:transparent">
-<div id="block" style="height:160px; background:#6a1b9a; color:#fff; font:20px -apple-system; padding:12px;
-  box-sizing:border-box" onclick="this.style.background = '#00838f'; this.textContent = 'Clicked'">
-  Drawn by WebKit</div>
-</body></html>"#;
+const PAGE: &str = r##"<!doctype html>
+<html><head><title>Slate page</title></head><body style="margin:0; background:transparent">
+<div id="block" style="height:160px; background:#6a1b9a; color:#fff; font:14px -apple-system; padding:12px;
+  box-sizing:border-box; overflow:hidden" onclick="this.style.background = '#00838f'">
+  <div id="state" style="font-size:20px">Drawn by WebKit</div>
+  <a id="more" href="#more" style="color:#fff"
+    onclick="document.getElementById('state').textContent = 'More'; return false">More</a>
+  <details id="older"><summary>Older messages</summary><p id="older-text" style="margin:2px 0">An older
+    message</p></details>
+  <div id="mail"><template shadowrootmode="open">
+    <style>button, input { appearance: none; font: 14px -apple-system; border: none; border-radius: 0;
+      padding: 2px 6px } button { background: #8e24aa; color: #fff } input { background: #fff; width: 90px }</style>
+    <button id="reply" onclick="document.getElementById('state').textContent = 'Replying'">Reply</button>
+    <input id="note" placeholder="Note">
+  </template></div>
+</div>
+</body></html>"##;
 
 struct Web {
     _view: wry::WebView,
