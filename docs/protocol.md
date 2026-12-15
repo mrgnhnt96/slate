@@ -482,15 +482,19 @@ When the steps are done or one fails, `slate` writes the [run report](../README.
 
 ### Touches the OS sends
 
-On a connection made with `slate connect --android`, `--simulator` or `--ios`, `slate` can touch the phone itself, from the computer: with `adb -s <serial> shell input` on Android, `idb ui … --udid <udid>` on the iOS simulator and CoreDevice's HID service on a real iPhone. None of them moves the computer's cursor or takes its keyboard. That way a step reaches what the app's server can't: a permission prompt, a system dialog, the keyboard, a native view, and the Back and Home buttons. Nothing about it runs in the app, and the server needs no new form.
+On a connection made with `slate connect --android`, `--simulator` or `--ios`, `slate` can touch the phone itself, from the computer: through slate's injector on Android, `idb ui … --udid <udid>` on the iOS simulator and CoreDevice's HID service on a real iPhone. None of them moves the computer's cursor or takes its keyboard. That way a step reaches what the app's server can't: a permission prompt, a system dialog, the keyboard, a native view, and the Back and Home buttons. Nothing about it runs in the app, and the server needs no new form.
 
-| Step | What `slate` sends on Android |
-| --- | --- |
-| `back`, `home` | `input keyevent KEYCODE_BACK`, `KEYCODE_HOME` |
-| `{"click": {…, "os": true}}`, `press` | `input tap` at the place, `count` times. Only the left button with no modifiers |
-| `{"long_press": {…, "os": true}}` | `input swipe` from the place to itself for `duration` ms (default 800) |
-| `{"drag": {…, "os": true}}` | `input swipe` from `from` to `to` or `from` + `by` for `duration` ms (default 300). No modifiers |
-| `{"scroll": {…, "dy": 200, "os": true}}` | `input swipe` from the place, or the window's middle, by `-dx`, `-dy` points over 500 ms, kept on the screen. Only `dx` and `dy` |
+On Android, the first touch of a connection starts slate's injector on the device, and every touch after it goes to that one process. The injector is a small dex that `slate` carries inside itself. `slate` pushes it to `/data/local/tmp/slate-injector-<hash>.dex` once, and starts it with `adb shell app_process`. It injects each touch and key through Android's `InputManager`, the way `input` does, and `slate` talks to it over `adb forward` on a local socket. It stops when `slate` lets go of it, or 30 s after it starts if `slate` never reaches it. `slate procs` lists it. When the `slate` that started it is killed, the next `slate` command stops it on the device and removes the forward.
+
+When the injector can't start, `slate` says why on stderr and sends each touch with `adb -s <serial> shell input`, as the table's second column shows. When the injector goes away during a run, the touches after it use `input` too. A touch the injector may have played before it went away is never sent again: that step fails.
+
+| Step | What the injector plays on Android | What `slate` sends without it |
+| --- | --- | --- |
+| `back`, `home` | `KEYCODE_BACK`, `KEYCODE_HOME`, a key press | `input keyevent KEYCODE_BACK`, `KEYCODE_HOME` |
+| `{"click": {…, "os": true}}`, `press` | a tap at the place, `count` times, 80 ms apart. Only the left button with no modifiers | `input tap` at the place, `count` times |
+| `{"long_press": {…, "os": true}}` | a touch held still at the place for `duration` ms (default 800) | `input swipe` from the place to itself for `duration` ms |
+| `{"drag": {…, "os": true}}` | a touch moved from `from` to `to` or `from` + `by` for `duration` ms (default 300), a move every 5 ms. No modifiers | `input swipe` over the same path and time |
+| `{"scroll": {…, "dy": 200, "os": true}}` | a touch moved from the place, or the window's middle, by `-dx`, `-dy` points over 500 ms, kept on the screen. Only `dx` and `dy` | `input swipe` over the same path and time |
 
 On the simulator `slate` finds the UDID of the connection's `--device` with `xcrun simctl list devices`, the booted one when it is `booted`, and sends:
 
@@ -524,11 +528,11 @@ The places in requests are the touchscreen's own, 0..65535 across and down the u
 | Reads the screen with | `uiautomator dump /data/local/tmp/slate-ui.xml`, then `cat` it | `idb ui describe-all --udid <udid> --json` |
 | Labels | each node's `text` and `content-desc`, XML entities undone | each element's `AXLabel` |
 | Place | `bounds="[x1,y1][x2,y2]"`, device pixels | `frame` `x`, `y`, `width`, `height`, points |
-| Taps with | `input tap` at the middle | `idb ui tap` at the middle |
+| Taps with | the injector (or `input tap`) at the middle | `idb ui tap` at the middle |
 
 A label matches whole, ignoring case, with whitespace runs as one space and `’` as `'`; elements with no size are skipped, and the first match on the screen wins. `slate` reads the screen every 100 ms until the label shows or `timeout` (default 10 000 ms) passes. Once it shows, `slate` waits 1 s (`OS_SETTLE`) for the prompt to settle, reads the screen again and taps where the label is then. If it never shows, the step fails, listing up to 20 labels the OS shows instead.
 
-For each one but `home`, `slate` reads the screen's size: on Android in pixels from `dumpsys window displays` (its `cur=`), on the simulator in points from `idb describe --json` (`screen_dimensions`), taken upright, and on an iPhone in points from the worker, as it's turned. For each one but `back` and `home` it reads `GET /tree` too and finds the place in window points as it does for any step. On Android it turns that into device pixels with the tree's `window`: `((x + px) * scale, (y + py) * scale)`. On iOS, whose touches are in points like Flutter's logical pixels, it is `(x + px, y + py)`. A place outside the window's view or off the screen fails without touching anything.
+For each one but `home`, `slate` reads the screen's size: on Android in pixels from the injector, or from `dumpsys window displays` (its `cur=`) without it, on the simulator in points from `idb describe --json` (`screen_dimensions`), taken upright, and on an iPhone in points from the worker, as it's turned. For each one but `back` and `home` it reads `GET /tree` too and finds the place in window points as it does for any step. On Android it turns that into device pixels with the tree's `window`: `((x + px) * scale, (y + py) * scale)`. On iOS, whose touches are in points like Flutter's logical pixels, it is `(x + px, y + py)`. A place outside the window's view or off the screen fails without touching anything.
 
 A step without `"os"` goes to the server first. It goes to the OS instead only when the server can't have run any of it:
 

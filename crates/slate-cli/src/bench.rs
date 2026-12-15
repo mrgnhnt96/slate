@@ -88,7 +88,7 @@ impl Kind {
     /// The route slate takes to the device today.
     fn route(self) -> &'static str {
         match self {
-            Kind::Android => "adb shell input, an adb process a touch",
+            Kind::Android => "slate's injector, one app_process for the run",
             Kind::Simulator => "idb ui, an idb process a touch",
         }
     }
@@ -469,7 +469,7 @@ mod tests {
         };
         assert_eq!(
             results.row(),
-            "| 2026-12-15 | abc1234 | adb shell input, an adb process a touch | 412 (90) | 95 | 60 / 70 \
+            "| 2026-12-15 | abc1234 | slate's injector, one app_process for the run | 412 (90) | 95 | 60 / 70 \
              | 9.3 / 160 | – | – | – | – |"
         );
         assert_eq!(ROW_HEADER.lines().next().unwrap().matches('|').count(), results.row().matches('|').count());

@@ -45,7 +45,7 @@ The bench times each call on the Mac with a monotonic clock, around the same cal
 
 | Measure | What's timed | The gesture's own length |
 | --- | --- | --- |
-| Connect | A new connection until its first answer from the device: the screen's size, which every gesture needs before slate can send it. On a simulator this includes finding its udid with `xcrun simctl list devices`. | none |
+| Connect | A new connection until its first answer from the device: the screen's size, which every gesture needs before slate can send it. On a simulator this includes finding its udid with `xcrun simctl list devices`, and on Android, since slate's injector, starting the injector. | none |
 | First tap | The first tap on the connection timed first. | none: a tap presses and lifts at once |
 | Tap | A tap, on a connection already in use. | none |
 | Swipe | A swipe sideways. | 100 ms, `--swipe-ms` |
@@ -64,8 +64,18 @@ The Connect column gives the first connection's time, then the p50 of all of the
 |---|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
 | 2026-12-15 | d5dff52 | adb shell input, an adb process a touch | 21 (29) | 190 | 95 / 129 | 213 / 263 | 1132 / 1218 | 39 / 63 | 91 / 145 | 100 / 141 |
 | 2026-12-15 | d5dff52 | adb shell input, an adb process a touch | 19 (20) | 90 | 94 / 101 | 211 / 256 | 1145 / 1177 | 20 / 21 | 96 / 138 | 106 / 137 |
+| 2026-12-15 | f6cf5b6 | slate's injector, one app_process for the run | 128 (113) | 25 | 5.2 / 15 | 124 / 132 | 1160 / 1212 | 1.2 / 4.5 | 5.7 / 13 | 1.5 / 4.9 |
+| 2026-12-15 | f6cf5b6 | slate's injector, one app_process for the run | 115 (131) | 16 | 4.1 / 9.8 | 126 / 131 | 1132 / 1198 | 2.0 / 4.9 | 4.8 / 8.8 | 3.7 / 9.6 |
 
-Both rows are the baseline: the first right after the example was installed afresh, the second with it already installed. The p50s of tap, swipe, screen read, Back and Home agree within 7%; the first row's tap p95 was 129 against 101. The first tap and the screen size read were slower in the first row, which ran straight after the install.
+The first two rows are the baseline: the first right after the example was installed afresh, the second with it already installed. The p50s of tap, swipe, screen read, Back and Home agree within 7%; the first row's tap p95 was 129 against 101. The first tap and the screen size read were slower in the first row, which ran straight after the install.
+
+The last two rows are after slate's injector, the same way: the first after a fresh install, the second with `--keep-app`. A connection now starts one process on the device (`app_process` running a small dex slate carries) and sends every touch, key and screen size read to it over `adb forward`, so a touch is one round trip on a socket that's already open:
+
+- A tap went from about 95 ms to 4 or 5 ms, and Back and Home from about 100 ms to under 6.
+- A swipe went from about 212 ms to 125, of which 100 ms is the swipe itself.
+- Reading the screen's size went from 20 to 40 ms to 1 or 2.
+- Connecting went from about 20 ms to 115 to 130: the first answer now waits for the injector to start, which is checking that its dex is on the device (pushing it the first time), starting `app_process` and the forward. A run pays that once; at the baseline's tap time it pays for itself by the second touch.
+- The screen read didn't change: it is still `uiautomator dump`, not the injector.
 
 ## iOS simulator
 
@@ -91,9 +101,9 @@ These were timed by hand at the baseline, 15 runs each, p50, on the same devices
 | `idb ui tap --udid … 100 17` | 221 ms |
 | `xcrun simctl list devices -j` | 141 ms |
 
-- **Android:** adb itself costs about 17 ms a call. The rest of a 90 ms tap is `input`, which starts a Java process on the device for each command: a second tap in the same shell adds about 65 ms. A process on the device that stays running and injects every touch would remove most of it.
+- **Android:** adb itself costs about 17 ms a call. The rest of a 90 ms tap is `input`, which starts a Java process on the device for each command: a second tap in the same shell adds about 65 ms. slate's injector, which stays running on the device and injects every touch, removed both: a tap is now about 5 ms, the rest of the round trip through `adb forward`.
 - **Simulator:** starting idb's Python command line costs about 127 ms before it does anything, and reaching the companion and tapping costs the other 95 ms. A connection to the companion kept for the whole run would remove the start-up on every touch. Each new connection also asks `simctl` for the udid, which takes 141 ms.
-- **Every tap, swipe, drag and scroll in a step** reads the screen's size first: about 20 to 40 ms on Android and 130 ms on the simulator, on top of the tap itself.
+- **Every tap, swipe, drag and scroll in a step** reads the screen's size first: about 130 ms on the simulator, on top of the tap itself. On Android it was 20 to 40 ms with `dumpsys`; the injector answers in 1 or 2 ms.
 
 ## Compared with quill
 
