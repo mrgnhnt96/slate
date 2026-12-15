@@ -287,3 +287,33 @@ fn secret_names_and_url_secrets() {
     assert!(found.contains(&"p@ss".to_owned()) && found.contains(&"a+b".to_owned()), "{found:?}");
     assert!(!found.iter().any(|secret| secret == "2"), "{found:?}");
 }
+
+#[test]
+fn a_secret_is_masked_before_what_a_line_shows_is_cut_short() {
+    let base = http_server();
+    // The token starts 4 characters before the cut, so cutting first would
+    // leave "tok-" for the mask to miss.
+    let pad = "x".repeat(SHOWN - 22);
+    let file = test_lang::parse(&format!(
+        "test \"t\" {{\n  let login = http post \"{base}/login\" body {{ user: \"ann\" }}\n  \
+         let padded = {{ pad: \"{pad}\", token: login.body.token }}\n  log padded\n  expect padded == 1\n}}\n"
+    ))
+    .unwrap_or_else(|errors| panic!("{}", errors[0].pointed()));
+    let mut scope = Scope::new(7, "t", Path::new("src/main.rs"));
+    let mut fetch = || Ok(Tree::default());
+    let mut said = Vec::new();
+    for line in &file.tests[0].lines {
+        let Action::Value(eval) = &line.action else { continue };
+        // As the runner reports a line: what it shows, or the problem.
+        let shown = match scope.run(&eval.statement, &eval.code, &mut fetch) {
+            Ok(Done::Shown(shown)) => shown.unwrap_or_default(),
+            Ok(_) => unreachable!("only lets, a log and an expect"),
+            Err(problem) => format!("{} / {}", problem.message, problem.actual.unwrap_or_default()),
+        };
+        said.push(scope.masked(&shown));
+    }
+    for shown in &said[1..] {
+        assert!(!shown.contains("tok-"), "{shown}");
+        assert!(shown.contains(r#"token: "***""#), "{shown}");
+    }
+}
