@@ -630,10 +630,11 @@ slate talks to the simulator's `idb_companion` itself, over gRPC on the companio
 
 #### A real iPhone
 
-On an iPhone with iOS 27 or later, slate sends touches through CoreDevice's HID service, the way Xcode's own device tools reach the phone: nothing is installed on the phone for it and nothing extra is signed. A small Python worker does it, run with [uv](https://docs.astral.sh/uv/) and [pymobiledevice3](https://github.com/doronz88/pymobiledevice3) (pinned), and it starts at the first touch a connection makes. It opens a tunnel to the phone and a touch session once, so after the first touch, which takes a few seconds (longer the very first time, while uv fetches Python 3.13 and pymobiledevice3), each touch costs a round trip. Each `slate drive` starts its own.
+On an iPhone with iOS 27 or later, slate sends touches through CoreDevice's HID service, the way Xcode's own device tools reach the phone: nothing is installed on the phone for it and nothing extra is signed. A small Python worker does it, run with [uv](https://docs.astral.sh/uv/) and [pymobiledevice3](https://github.com/doronz88/pymobiledevice3) (pinned), and it starts at the first touch a connection makes. It opens a tunnel to the phone and a touch session once, so after the first touch, which takes a few seconds (longer the very first time, while uv fetches Python 3.13 and pymobiledevice3), each touch costs a round trip. The worker is kept warm between runs, so the next `slate drive` finds it ready; it stops after 10 minutes unused.
 
 - Install uv (`brew install uv`) and iproxy (`brew install libimobiledevice`, which `slate connect --ios` needs anyway).
 - On the phone: Developer Mode on, this Mac trusted, and the phone unlocked. Turn Auto-Lock off (Settings › Display & Brightness › Auto-Lock › Never) while slate drives it: slate can't type a passcode, and a touch on a dark screen only wakes it.
+- A touch on a locked phone, or one whose screen is off, fails and says so, from iOS 27.2: iOS would drop it or give it to the lock screen, and the app, suspended, would stop answering. Buttons still go, so `home` works on a locked phone.
 - slate mounts the developer disk image first (`xcrun devicectl device info ddiServices --auto-mount-ddis`), since it goes away when the phone restarts.
 - Places are points on the screen as it's turned now, which slate turns upright and scales to the touchscreen's 0..65535.
 - `home` presses the Home button through the HID service.

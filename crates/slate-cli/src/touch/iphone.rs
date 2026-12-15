@@ -64,6 +64,10 @@ const HOME: (u32, u32) = (0x0C, 0x40);
 /// The largest place on the HID touchscreen, across or down.
 const HID_MAX: f64 = 65535.;
 
+/// How big the worker's log grows, kept from one worker to the next,
+/// before a new worker starts it afresh.
+const LOG_MAX: u64 = 1 << 20;
+
 /// A worker that plays requests, one at a time.
 pub trait Worker: Send {
     /// Sends a request and gives its answer, or why there's none.
@@ -107,6 +111,8 @@ impl Iphone {
     /// Sends a request to the worker, starting it first when it isn't
     /// running. A worker that fails a request is stopped, kept warm or
     /// not, so the next one starts afresh: a lost tunnel doesn't come back.
+    /// One that refuses a touch because the phone is locked is kept: its
+    /// tunnel is fine, and the touch goes once the phone is unlocked.
     fn ask(&self, request: Value) -> Result<(Value, (u32, u32)), String> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.running.is_none() {
@@ -116,6 +122,9 @@ impl Iphone {
         let upright = running.upright;
         match running.worker.ask(&request, REQUEST) {
             Ok(answer) if answer["error"].is_null() => Ok((answer, upright)),
+            Ok(answer) if answer["locked"] == true => {
+                Err(format!("{}: {}", request["op"].as_str().unwrap_or("request"), text(&answer["error"])))
+            }
             Ok(answer) => {
                 running.worker.stop();
                 state.running = None;
@@ -345,7 +354,7 @@ impl Warm {
         if std::fs::read_to_string(&script).ok().as_deref() != Some(WORKER) {
             std::fs::write(&script, WORKER).map_err(|error| format!("writing {}: {error}", script.display()))?;
         }
-        let out = std::fs::File::create(&log).map_err(|error| format!("making {}: {error}", log.display()))?;
+        let out = open_log(&log)?;
         let err = out.try_clone().map_err(|error| error.to_string())?;
         // Its socket is the new worker's alone: one an older worker left
         // listening stops it being reached, and it stops when idle.
@@ -520,6 +529,19 @@ fn tail(log: &Path) -> String {
         true => format!(" (its log: {})", log.display()),
         false => format!(":\n{tail}\n(its log: {})", log.display()),
     }
+}
+
+/// Opens the worker's log to add to it, so why the last worker stopped is
+/// still there when the next one starts; started afresh past [`LOG_MAX`].
+fn open_log(log: &Path) -> Result<std::fs::File, String> {
+    let small = std::fs::metadata(log).is_ok_and(|meta| meta.len() < LOG_MAX);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(small)
+        .truncate(!small)
+        .open(log)
+        .map_err(|error| format!("making {}: {error}", log.display()))
 }
 
 /// Where the worker's log goes: next to the connections' logs.
@@ -724,6 +746,48 @@ mod tests {
         assert_eq!(*phone.stops.lock().unwrap(), 1, "the failed worker is stopped, kept warm or not");
         let _ = phone.iphone.tap(1, 2, 1);
         assert_eq!(*phone.starts.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_locked_phone_is_said_and_its_worker_kept() {
+        /// Refuses every touch: the phone is locked.
+        struct Locked(Arc<Mutex<u32>>);
+        impl Worker for Locked {
+            fn ask(&mut self, request: &Value, _: Duration) -> Result<Value, String> {
+                Ok(match request["op"].as_str() {
+                    Some("orientation") => json!({ "orientation": 1 }),
+                    _ => json!({"error": "Morgans iPhone is locked", "locked": true}),
+                })
+            }
+            fn stop(&mut self) {
+                *self.0.lock().unwrap() += 1;
+            }
+        }
+        let (starts, stops) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+        let (counted, stopped) = (starts.clone(), stops.clone());
+        let start: Start = Box::new(move |_| {
+            *counted.lock().unwrap() += 1;
+            Ok((Box::new(Locked(stopped.clone())) as Box<dyn Worker>, ready("27.3", 1)))
+        });
+        let iphone = Iphone::with_worker(UDID.into(), Box::new(Xcrun(Arc::default(), listed("27.3"))), start);
+        assert_eq!(iphone.tap(1, 2, 1).unwrap_err(), "tap: Morgans iPhone is locked");
+        assert_eq!(iphone.swipe((1, 2), (3, 4), 300).unwrap_err(), "drag: Morgans iPhone is locked");
+        assert_eq!(*stops.lock().unwrap(), 0, "nothing's wrong with the worker: it's kept");
+        assert_eq!(*starts.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn keeps_the_workers_log_until_it_grows_too_big() {
+        let dir = std::env::temp_dir().join(format!("slate-hid-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("iphone-hid.log");
+        std::fs::write(&log, "12:00:00 SIGTERM: stopping\n").unwrap();
+        writeln!(open_log(&log).unwrap(), "12:01:00 listening").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "12:00:00 SIGTERM: stopping\n12:01:00 listening\n");
+        std::fs::write(&log, vec![b'x'; LOG_MAX as usize]).unwrap();
+        writeln!(open_log(&log).unwrap(), "12:02:00 listening").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "12:02:00 listening\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
