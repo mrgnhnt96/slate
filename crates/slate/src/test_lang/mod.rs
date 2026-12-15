@@ -374,12 +374,15 @@ pub struct App {
     pub env: Vec<(String, String)>,
 }
 
-/// A `test "name" @tag {` block.
+/// A `test "name" @tag needs a, b {` block.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Test {
     /// As written: a data-driven test's `${…}` left in, to fill from each row.
     pub name: String,
     pub tags: Vec<String>,
+    /// `needs a, b`: what the run's environment must provide for the test
+    /// to play (`docs/environments.md`).
+    pub needs: Vec<String>,
     /// The line `test` is on.
     pub line: usize,
     pub lines: Vec<Line>,
@@ -1061,10 +1064,10 @@ impl<'a> Reader<'a> {
                     false
                 }
             },
-            Some(_) => self.open(&mut cursor, "a test's name and tags"),
+            Some(_) => self.open(&mut cursor, "a test's name, tags and needs"),
             None => false,
         };
-        let (name, tags) = match header {
+        let (name, tags, needs) = match header {
             Some(header) if opened => header,
             _ => {
                 self.skip_block();
@@ -1083,7 +1086,7 @@ impl<'a> Reader<'a> {
         if let Err((line, message)) = statement::check_names(&lines) {
             self.errors.push(self.line_error(line, message));
         }
-        Some(Test { name, tags, line, lines, rows })
+        Some(Test { name, tags, needs, line, lines, rows })
     }
 
     /// `for row in <value> {` after a test's name and tags: the item's name
@@ -1897,7 +1900,8 @@ impl<'a> Reader<'a> {
         lines
     }
 
-    fn test_header(&mut self, cursor: &mut Cursor) -> Option<(String, Vec<String>)> {
+    /// The test's name, its tags and its needs.
+    fn test_header(&mut self, cursor: &mut Cursor) -> Option<(String, Vec<String>, Vec<String>)> {
         let at = cursor.here();
         let name = match cursor.string("the test's name in quotes, like test \"sends a reply\" {") {
             Ok(name) => name,
@@ -1920,7 +1924,33 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        Some((name, tags))
+        let mut needs: Vec<String> = Vec::new();
+        if cursor.eat("needs") {
+            loop {
+                cursor.skip_space();
+                match cursor.tag() {
+                    Some(need) if !needs.iter().any(|had| had == need) => needs.push(need.to_owned()),
+                    Some(need) => {
+                        self.errors.push(cursor.error(format!("the test needs {need} twice")));
+                        return None;
+                    }
+                    None => {
+                        self.errors.push(cursor.error(
+                            "a need is letters, digits, - and _, the needs split by commas, like needs fresh-install, camera-unasked",
+                        ));
+                        return None;
+                    }
+                }
+                if !cursor.eat_mark(",") {
+                    break;
+                }
+            }
+            if cursor.peek_mark("@") {
+                self.errors.push(cursor.error("a test's tags go before its needs"));
+                return None;
+            }
+        }
+        Some((name, tags, needs))
     }
 
     fn app(&mut self, mut cursor: Cursor<'a>) -> Option<App> {
