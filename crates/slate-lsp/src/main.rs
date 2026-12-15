@@ -1,7 +1,7 @@
 //! slate-lsp: a language server for `.slate` test files, over stdin and
 //! stdout. Problems as `slate check` finds them, completion, hover that
-//! counts what a selector finds in the running app, go to definition and an
-//! outline. Two requests of its own feed an editor's tree view:
+//! counts what a selector finds in the running app or says where a `${…}`'s
+//! value comes from, go to definition and an outline. Two requests of its own feed an editor's tree view:
 //!
 //! - `slate/tree` `{}` → `{connection, generation, tree}` or
 //!   `{connection, problem}`: the running app's tree, read now.
@@ -21,6 +21,7 @@ mod rank;
 mod scan;
 mod stages;
 mod text;
+mod vars;
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -128,7 +129,9 @@ impl Server {
                 let place = params.text_document_position_params;
                 let found = self.file(&place.text_document.uri).and_then(|source| {
                     let (line, byte) = at(&source, place.position);
-                    let (said, (start, end)) = hover::hover(&source, line, byte, &mut self.app)?;
+                    let run = vars::of(diagnose::uri_path(place.text_document.uri.as_str()).as_deref());
+                    let (said, (start, end)) = hover::hole(&source, line, byte, &run)
+                        .or_else(|| hover::hover(&source, line, byte, &mut self.app))?;
                     let lines: Vec<&str> = source.lines().collect();
                     Some(Hover {
                         contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value: said }),
@@ -142,8 +145,10 @@ impl Server {
                 let place = params.text_document_position;
                 let items = self.file(&place.text_document.uri).map(|source| {
                     let (line, byte) = at(&source, place.position);
+                    let run = vars::of(diagnose::uri_path(place.text_document.uri.as_str()).as_deref());
                     // Ids come from a tree already read: completing never waits on the app.
-                    complete::complete(&source, line, byte, self.app.last())
+                    complete::hole(&source, line, byte, &run)
+                        .unwrap_or_else(|| complete::complete(&source, line, byte, self.app.last()))
                 });
                 serde_json::to_value(items.map(CompletionResponse::Array))
             }

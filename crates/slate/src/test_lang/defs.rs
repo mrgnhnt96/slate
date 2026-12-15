@@ -249,6 +249,8 @@ pub(super) struct Defs {
     claimed: HashMap<String, Claim>,
     /// The file being read, when it's one that's imported.
     pub file: Option<Rc<str>>,
+    /// The run variables it may name, filled in before it's read.
+    pub run: super::RunVars,
 }
 
 /// What claimed a name, and where.
@@ -384,7 +386,10 @@ impl Defs {
 
     /// What claims `name` and where, for a variable that can't take it.
     pub fn claimant(&self, name: &str) -> Option<(&'static str, String)> {
-        self.claimed.get(name).map(|claim| (claim.what, claim.place()))
+        if let Some(claim) = self.claimed.get(name) {
+            return Some((claim.what, claim.place()));
+        }
+        self.run.has(name).then(|| ("a run variable", "from slate.toml, --var or slate's own".to_owned()))
     }
 
     /// Takes in what an imported file defines, and what it imports. A name

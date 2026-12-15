@@ -595,6 +595,37 @@ impl Vars {
         })
     }
 
+    /// Like `expand_json`, for a `.slate` file: a `${…}` naming no variable
+    /// is left for the file's lines to fill from the test's values, as is
+    /// `$$`, and a value's `$` is doubled for the file to read as one.
+    pub fn expand_slate(&self, text: &str) -> Result<String, String> {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find('$') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            if let Some(after) = rest.strip_prefix("$$") {
+                out.push_str("$$");
+                rest = after;
+                continue;
+            }
+            let name = rest.strip_prefix("${").and_then(|inner| Some(&inner[..inner.find('}')?]));
+            match name {
+                Some(name) if self.0.contains_key(name) || BUILT_INS.contains(&name) => {
+                    let quoted = serde_json::Value::String(self.value_of(name, &[])?).to_string();
+                    out.push_str(&quoted[1..quoted.len() - 1].replace('$', "$$"));
+                    rest = &rest[name.len() + 3..];
+                }
+                _ => {
+                    out.push('$');
+                    rest = &rest[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        Ok(out)
+    }
+
     fn expand_with(&self, text: &str, extra: Extra, escape: impl Fn(&str) -> String) -> Result<String, String> {
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
@@ -1038,6 +1069,21 @@ mod tests {
         let mut empty = vars.clone();
         empty.0.get_mut("user").unwrap().value = None;
         assert!(empty.expand("${user}", &[]).unwrap_err().contains("SLATE_VAR_USER"));
+    }
+
+    #[test]
+    fn a_slate_file_keeps_what_its_lines_fill() {
+        let mut vars = vars();
+        vars.0.get_mut("user").unwrap().value.as_mut().unwrap().value = "a$b".into();
+        assert_eq!(
+            vars.expand_slate("as ${user}: ${password} ${row.id} $$5 $x ${open").unwrap(),
+            "as a$$b: hunter2\\\"x ${row.id} $$5 $x ${open",
+            "a value's $ doubled and its quote escaped, for the parser to read once"
+        );
+        assert!(vars.expand_slate("${data}").unwrap_err().contains("only filled in"));
+        let mut empty = vars.clone();
+        empty.0.get_mut("user").unwrap().value = None;
+        assert!(empty.expand_slate("${user}").unwrap_err().contains("SLATE_VAR_USER"));
     }
 
     #[test]

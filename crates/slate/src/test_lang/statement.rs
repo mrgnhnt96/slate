@@ -406,7 +406,7 @@ fn compare(cursor: &mut Cursor) -> Result<Compare, Error> {
 
 /// Checks a step the way a steps file's is checked: written as JSON and read
 /// back.
-fn check_step(step: &Step) -> Result<(), String> {
+pub(super) fn check_step(step: &Step) -> Result<(), String> {
     let text = Value::Array(vec![serde_json::to_value(step).map_err(|error| error.to_string())?]).to_string();
     steps::parse(&text).map(drop).map_err(|problem| match problem.strip_prefix("step 1 (") {
         // It names the step `step 1`, in a list of one.
@@ -453,7 +453,13 @@ pub(super) fn check_names(lines: &[Line]) -> Result<(), (usize, String)> {
                 };
                 recording.remove(at);
             }
-            Action::Step(_) | Action::Value(_) | Action::Call(_) | Action::Block(_) | Action::Return(_) => {}
+            // A name with a value in it is known as the line plays.
+            Action::Step(_)
+            | Action::Value(_)
+            | Action::Call(_)
+            | Action::Block(_)
+            | Action::Return(_)
+            | Action::Fill(_) => {}
         }
     }
     Ok(())
@@ -465,6 +471,10 @@ fn leaves(lines: &[Line]) -> Vec<&Line> {
         .iter()
         .flat_map(|line| match &line.action {
             Action::Block(block) => leaves(&block.lines),
+            Action::Fill(fill) => match &*fill.action {
+                Action::Block(block) => leaves(&block.lines),
+                _ => vec![line],
+            },
             _ => vec![line],
         })
         .collect()

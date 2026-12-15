@@ -343,6 +343,40 @@ A `|` after a value passes it through stages, which work on each item of a list 
 
 `expect` and `wait for` take a condition on values as well as a [check](#checks): `==`, `!=`, `>`, `<`, `>=`, `<=`, `between … and …`, `contains`, `starts with`, `matches /re/`, `is empty`, each test also after `not`. Two numbers, or a number and text that reads as one, compare as numbers; lists and records compare item by item. `type` and `set` take a value too. In the report each `let`, `type` and `set` line shows what it worked out (`let unread = number(#unread-badge) → 3`), cut short past 200 characters.
 
+#### Values in text, selectors and commands
+
+`${…}` puts a value into a string, a selector or a shell command, filled in as its line plays. Any line of a test, function or hook takes one: a step, a `let`, a call, a `return`, and the first line of a `for`, `if` or `else if`. Inside goes a name and its fields or indexes, `${who}`, `${who.name}`, `${users[0].id}`, `${row["first name"]}`, and nothing else: work anything more out with `let` first. The name is a `let`'s, a `for` loop's or a function's parameter from the lines before, or `test` in a `before each` or `after each` hook (`${test.name}`). `$$` is a `$`.
+
+```text
+test "each row opens" {
+  let users = shell json "cat fixtures/users.json"
+  for i in 1..3 {
+    tap #row-${i}
+    expect text(#title) == "Row ${i}"
+  }
+  for row in find row in #inbox {
+    tap text "${row.label}"
+    shot "opened ${row.label}"
+  }
+  type "${users[0].name}" into [id="name-${users[0].id}"]
+  let gone = shell text "rm -f out/${users[0].name}.json && echo done"
+}
+```
+
+How a value goes in depends on where it goes:
+
+| Where | How it goes in |
+| --- | --- |
+| A string: `type`, `expect`, `menu`, a value | As it is. A list or a record isn't text: the line fails and says so. |
+| A shot's, tree's, menus' or recording's name, a `compare` | Made safe for a file name: anything but letters, digits, `-`, `_`, `.` and spaces becomes `-` (`shot "${test.name}"` in a test called "tap, type and switch" saves `tap- type and switch.png`). |
+| A selector, in its quotes: `text "${name}"`, `[id="${id}"]` | With `"` and `\` escaped, so it is still one string. |
+| A selector, bare: `#row-${n}` | Letters, digits, `-` and `_` only: anything else fails the line and says to quote it. |
+| A `shell` command | Quoted for `sh`, so it's one word of data: `$(…)`, quotes, `;` and newlines in a value never run. |
+| A `shell` command's `env` and `input` | As it is: they never go through `sh`. |
+| A regex | Not at all: `${…}` in a regex is a problem in the file. Match a value with `==`, `contains` or `starts with`. |
+
+A [run variable](#a-project-file-app-instances-and-parallel-runs) is filled in first, before the file is read, as text: `${password}`, `${port}`. A secret's value stays `***` in the report wherever it's filled in. A `${…}` naming neither a run variable nor a value, or a `let`, loop variable or parameter named like a run variable, is a problem in the file, found before anything runs. `slate check` and the editor find both, the editor completes the names inside `${`, and hovering on one says where its value comes from.
+
 A line with values in it reads the tree as it plays, so it needs the app's server: a test with one doesn't play in an app that doesn't serve. A plain check, or `type` and `set` with written-out text or a number, still does.
 
 Every run says its seed first (`seed 440762228 (replay with --seed 440762228)`), and keeps it in `report.json`; `--seed 440762228` makes every `random` pick (and every `uuid`) the same as in that run; `now` is the clock, so it isn't replayed. Each test's picks come from the seed and the test's name, so they don't change when tests around it do.
@@ -682,7 +716,7 @@ password = "hunter2"
 
 Each setting comes from the first of: the command's flag, a `.slate` file's [`app` block](#write-tests-in-slate-files), the project file (`--config`, or the nearest `slate.toml` in the current folder or above), and a `slate.toml` in a test file's own folder. A variable's value comes from the first of `--var name=value`, `slate.local.toml`, its environment variable (`SLATE_VAR_<NAME>`, or the one its `env` names), then a file's `default`. `slate config [tests…]` prints every setting and where it came from, secrets as `***`.
 
-Steps files, `.slate` files and the app's arguments and environment take `${name}`, a variable (`$$` is a `$`). The app's own also take `${data}` (the instance's data folder, also in `$SLATE_DATA`), `${port}` and `${slot}`. A secret's value is swapped for `***` in everything slate prints and saves in the reports, wherever it shows up.
+Steps files, `.slate` files and the app's arguments and environment take `${name}`, a variable (`$$` is a `$`). The app's own also take `${data}` (the instance's data folder, also in `$SLATE_DATA`), `${port}` and `${slot}`. In a `.slate` file's tests, functions and hooks, a `${…}` that names no variable is a [value of the test's](#values-in-text-selectors-and-commands), filled in as its line plays. A secret's value is swapped for `***` in everything slate prints and saves in the reports, wherever it shows up.
 
 `slate drive` without `--to` or an app after `--` runs slate.toml's app as instances and drives each through its server (`SLATE_TOKEN` and `SLATE_PORT`, as `slate connect --mac` does). An app after `--` is launched for each test with a token and port too, and driven through its server when it serves; a build that doesn't serve plays the steps itself, as before.
 

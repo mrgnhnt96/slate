@@ -8,11 +8,11 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use slate::test_lang::{self, Action, Loader, Source, Video};
+use slate::test_lang::{self, Action, Loader, RunVars, Source, Video};
 
 use crate::config::{self, AppFile, File, Layer};
 use crate::record::Encoding;
-use crate::run::{Expand, Function, Hook, Item, Line, Test, unexpanded};
+use crate::run::{Expand, Expander, Function, Hook, Item, Line, Test, unexpanded};
 
 /// The extension of a test file.
 pub const EXTENSION: &str = "slate";
@@ -41,7 +41,7 @@ fn parse(path: &Path, text: &str, expand: Expand) -> Result<test_lang::File, Str
 /// Reads imported files from disk, each from the folder of the file that
 /// imports it.
 struct Disk<'e> {
-    expand: &'e mut dyn FnMut(&Path, &str) -> Result<String, String>,
+    expand: &'e mut dyn Expander,
 }
 
 impl Loader for Disk<'_> {
@@ -49,21 +49,22 @@ impl Loader for Disk<'_> {
         let folder = Path::new(from).parent().unwrap_or(Path::new(""));
         read(&named(&folder.join(path)), &mut *self.expand)
     }
+
+    fn run_vars(&mut self, name: &str) -> RunVars {
+        self.expand.run_vars(Path::new(name))
+    }
 }
 
 /// The file at `path` (as [`named`] names it), its `${…}` filled in.
-fn read(path: &Path, expand: &mut dyn FnMut(&Path, &str) -> Result<String, String>) -> Result<Source, String> {
+fn read(path: &Path, expand: &mut dyn Expander) -> Result<Source, String> {
     let text = std::fs::read_to_string(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
-    let text = expand(path, &text).map_err(|problem| format!("{}: {problem}", path.display()))?;
+    let text = expand.expand(path, &text).map_err(|problem| format!("{}: {problem}", path.display()))?;
     Ok(Source { name: path.display().to_string(), text })
 }
 
 /// The global file of the project the file at `path` is in: `global.slate`
 /// beside the nearest slate.toml, when there is one and it isn't `path`.
-fn global(
-    path: &Path,
-    expand: &mut dyn FnMut(&Path, &str) -> Result<String, String>,
-) -> Result<Option<Source>, String> {
+fn global(path: &Path, expand: &mut dyn Expander) -> Result<Option<Source>, String> {
     let Some(project) = std::path::absolute(path).ok().and_then(|path| config::find_project(path.parent()?)) else {
         return Ok(None);
     };
@@ -184,6 +185,7 @@ fn item(action: Action) -> Item {
         Action::Call(call) => Item::Call { name: call.name, args: call.args, code: call.code, bind: call.bind },
         Action::Block(block) => Item::Block { flow: block.flow, code: block.code, lines: lines(block.lines) },
         Action::Return(done) => Item::Return { value: done.value, code: done.code },
+        Action::Fill(fill) => Item::Fill { holes: fill.holes, item: Box::new(item(*fill.action)) },
     }
 }
 

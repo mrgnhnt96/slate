@@ -11,6 +11,7 @@ use crate::find;
 use crate::scan::{Kind, Outline, Symbol};
 use crate::stages;
 use crate::text;
+use crate::vars::{self, RunVar};
 
 /// How old a tree hovering may count in.
 const AGE: Duration = Duration::from_millis(1500);
@@ -69,6 +70,30 @@ fn value_word(text: &str, byte: usize) -> Option<(String, (usize, usize))> {
     let before = text[..start].trim_end();
     (before.ends_with('|') && !before.ends_with("||"))
         .then(|| stages::stage_about(word).map(|said| (said, (start, end))))?
+}
+
+/// Markdown for hovering on a `${…}` at `byte` of line `line` (from 0): the
+/// run variable it names, or the test's value it's filled with, and the
+/// bytes of the `${…}`.
+pub fn hole(source: &str, line: usize, byte: usize, run: &[RunVar]) -> Option<(String, (usize, usize))> {
+    let text = source.lines().nth(line)?;
+    let hole = vars::hole_at(text, byte).filter(|hole| byte < hole.end)?;
+    let written = &text[hole.start..hole.end];
+    let root = hole.root();
+    let values = find::variables(source, &Outline::read(source));
+    let said = match run.iter().find(|var| var.name == root) {
+        // A variable of the same name is a problem the file is told about.
+        Some(var) if !values.contains(root) => format!(
+            "**run variable** `{root}`: {}\n\nFilled in from `--var`, slate.toml or the environment before the file is read.",
+            var.about
+        ),
+        _ => format!(
+            "**value** `{written}`\n\nFilled in as the line plays, from `{root}`: in text as it is, in a selector's \
+             quotes escaped, in a shell command quoted for sh, and in a shot's, tree's or recording's name with \
+             anything but letters, digits, `-`, `_`, `.` and spaces made `-`."
+        ),
+    };
+    Some((said, (hole.start, hole.end)))
 }
 
 /// What a name stands for.
@@ -195,5 +220,27 @@ mod tests {
         assert_eq!(&source.lines().nth(1).unwrap()[range.0..range.1], "join");
         assert!(hover(source, 1, at("??"), &mut app()).unwrap().0.contains("missing field"));
         assert!(hover(source, 1, at("null"), &mut app()).unwrap().0.contains("no value"));
+    }
+
+    #[test]
+    fn a_hole_says_where_its_value_comes_from() {
+        let file = "test \"t\" {\n  let u = { name: \"ann\" }\n  type \"${user} as ${u.name}\" into #row-${port}\n}\n";
+        let run = [
+            RunVar { name: "user".into(), about: "Who signs in".into() },
+            RunVar { name: "port".into(), about: "slate's own: the port".into() },
+        ];
+        let line = file.lines().nth(2).unwrap();
+        let hovered = |at: &str| {
+            hole(file, 2, line.find(at).unwrap(), &run).map(|(said, (start, end))| (said, line[start..end].to_owned()))
+        };
+        let (said, over) = hovered("user").unwrap();
+        assert_eq!(over, "${user}");
+        assert!(said.starts_with("**run variable** `user`: Who signs in"), "{said}");
+        let (said, over) = hovered("name").unwrap();
+        assert_eq!(over, "${u.name}");
+        assert!(said.starts_with("**value** `${u.name}`") && said.contains("quoted for sh"), "{said}");
+        assert!(hovered("port").unwrap().0.contains("slate's own"));
+        assert_eq!(hovered(" as"), None, "past its }}");
+        assert_eq!(hovered("type"), None);
     }
 }
