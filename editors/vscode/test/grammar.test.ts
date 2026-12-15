@@ -114,3 +114,20 @@ test('colours shell options', async () => {
     assert.ok(said.some((line) => new RegExp(`^${word}: .*keyword`).test(line)), said.join('\n'));
   }
 });
+
+test('colours values in text, selectors and commands', async () => {
+  const said = tokens(
+    await grammar(),
+    ['  type "$${x} ${u.name}" into #row-${users[0].id}', '  let out = shell("echo ${who[\\"first name\\"]}")'].join('\n'),
+  );
+  const has = (pattern: RegExp) => assert.ok(said.some((line) => pattern.test(line)), said.join('\n'));
+  has(/^\$\$: .*escape/);
+  has(/^u: .*interpolation.*variable/);
+  has(/^name: .*interpolation.*variable/);
+  has(/^#row-: .*attribute-name\.id/);
+  has(/^\$\{: .*attribute-name\.id.*interpolation/);
+  has(/^0: .*interpolation.*numeric/);
+  has(/^who: .*string.*interpolation.*variable/);
+  has(/^\\"first name\\": .*interpolation.*string/);
+  assert.ok(!said.some((line) => /^x: .*interpolation/.test(line)), 'a $$ is no ${…}');
+});

@@ -219,12 +219,21 @@
           "include": "#string"
         },
         {
+          "include": "#interpolation"
+        },
+        {
           "match": "#\"(?:[^\"\\\\]|\\\\.)*\"",
           "name": "entity.other.attribute-name.id.slate"
         },
         {
-          "match": "#[^\\s\\[\\]():,>+\"#=]+",
-          "name": "entity.other.attribute-name.id.slate"
+          "begin": "#(?=[^\\s\\[\\]():,>+\"#=])[^\\s\\[\\]():,>+\"#=$]*",
+          "end": "(?=[\\s\\[\\]():,>+\"#=]|$)",
+          "name": "entity.other.attribute-name.id.slate",
+          "patterns": [
+            {
+              "include": "#interpolation"
+            }
+          ]
         },
         {
           "match": "(:)(has|not|is|parent-is)(?=\\()",
@@ -330,6 +339,17 @@
           "name": "constant.character.escape.slate"
         },
         {
+          "include": "#interpolation"
+        }
+      ]
+    },
+    "interpolation": {
+      "patterns": [
+        {
+          "match": "\\$\\$",
+          "name": "constant.character.escape.dollar.slate"
+        },
+        {
           "begin": "\\$\\{",
           "end": "\\}",
           "name": "meta.interpolation.slate",
@@ -343,7 +363,31 @@
               "name": "punctuation.section.interpolation.end.slate"
             }
           },
-          "contentName": "variable.other.slate"
+          "patterns": [
+            {
+              "match": "\\\\\"(?:[^\\\\]|\\\\[^\"])*?\\\\\"",
+              "name": "string.quoted.double.slate"
+            },
+            {
+              "match": "\"(?:[^\"\\\\]|\\\\.)*\"",
+              "name": "string.quoted.double.slate"
+            },
+            {
+              "match": "\\.\\.",
+              "name": "keyword.operator.range.slate"
+            },
+            {
+              "include": "#number"
+            },
+            {
+              "match": "[A-Za-z_]\\w*",
+              "name": "variable.other.slate"
+            },
+            {
+              "match": "[.\\[\\]]",
+              "name": "punctuation.accessor.slate"
+            }
+          ]
         }
       ]
     }
