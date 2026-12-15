@@ -601,6 +601,9 @@ class Server:
             if not self.clients and now - self.used > self.idle:
                 log(f"unused for {self.idle:.0f}s: stopping")
                 self.stop.set()
+            if self.phone.ax is not None and self.phone.ax.conn._closed and not getattr(self, "_seen_closed", False):  # DEBUG-TEMP
+                self._seen_closed = True; log("DEBUG ax connection found closed")  # DEBUG-TEMP
+            if False: pass
             elif self.phone.ax is not None and now - self.phone.ax_used > AX_IDLE_SECONDS and not self.turn.locked():
                 async with self.turn:
                     await self.phone.close_ax()
@@ -653,4 +656,7 @@ async def serve(udid, path, idle):
 
 
 if __name__ == "__main__":
+    import logging  # DEBUG-TEMP
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s %(levelname)s %(message)s", datefmt="%H:%M:%S")  # DEBUG-TEMP
+    logging.getLogger("pymobiledevice3.dtx").setLevel(logging.INFO)  # DEBUG-TEMP
     asyncio.run(serve(sys.argv[1], sys.argv[2], float(sys.argv[3])))
