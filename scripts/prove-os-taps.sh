@@ -2,8 +2,9 @@
 # Proves slate touches a phone through its OS, from the computer and never
 # inside the app: real taps, long presses and swipes, and the Back and Home
 # buttons. The slate_flutter example is the app, on an Android phone or
-# emulator over adb (`adb shell input`) and on an iOS simulator over idb
-# (`idb ui`).
+# emulator over adb (`adb shell input`), on an iOS simulator over idb
+# (`idb ui`) and on a real iPhone on iOS 27 or later over CoreDevice's HID
+# service (a pymobiledevice3 worker run with uv).
 #
 # On each device it checks that
 #   - a test file of taps, a double tap, a long press and swipes like a
@@ -11,40 +12,46 @@
 #     example/os-taps.slate), and so do a click and a drag the app's server
 #     doesn't do, which go to the OS instead;
 #   - Back works: on Android a tap like a finger on the name field shows the
-#     keyboard and `back` hides it; on the simulator, which has no Back
-#     button, a tap like a finger opens the details page and `back` (a swipe
-#     in from the left edge) closes it;
+#     keyboard and `back` hides it; on iOS, which has no Back button, a tap
+#     like a finger opens the details page and `back` (a swipe in from the
+#     left edge) closes it;
 #   - `home` leaves the app: for the launcher on Android, for the home
-#     screen on the simulator;
+#     screen on the simulator; on an iPhone the app stops answering, as iOS
+#     suspends an app that isn't in front, while it still runs;
 #   - a permission prompt the OS draws over the app, which the app's tree
 #     never has, is found by its label and its Allow tapped (`tap os
 #     "Allow"`, packages/slate_flutter/example/os-dialog.slate), and the OS
-#     then holds the permission as granted.
+#     then holds the permission as granted. Not on a real iPhone: slate
+#     can't read its screen yet.
 #
 # The example is installed afresh on each device, so the OS asks again.
 #
-#   scripts/prove-os-taps.sh [--android SERIAL] [--simulator UDID] [--out DIR]
+#   scripts/prove-os-taps.sh [--android SERIAL] [--simulator UDID] [--iphone UDID] [--out DIR]
 #
-# With neither --android nor --simulator it does both, on the only adb
-# device and the booted simulator. It builds the example with `flutter` (or
-# $FLUTTER) and slate with cargo; adb comes from PATH or $ANDROID_HOME, idb
-# from PATH (brew install facebook/fb/idb-companion && pipx install fb-idb).
-# Connections are kept in DIR/slate-home, not ~/.slate.
+# With none of --android, --simulator and --iphone it does Android and the
+# simulator, on the only adb device and the booted simulator. It builds the
+# example with `flutter` (or $FLUTTER) and slate with cargo; adb comes from
+# PATH or $ANDROID_HOME, idb from PATH (brew install facebook/fb/idb-companion
+# && pipx install fb-idb). The iPhone needs uv (brew install uv) and iproxy
+# (brew install libimobiledevice), Developer Mode on, this Mac trusted, the
+# phone unlocked with Auto-Lock off, and Xcode signed in to the example's
+# team to sign its release build. Connections are kept in DIR/slate-home, not ~/.slate.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/target/slate-proof/os-taps"
-serial="" device="" android=0 simulator=0
+serial="" device="" iphone_udid="" android=0 simulator=0 iphone=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --android) android=1 serial="${2:-}"; shift ;;
     --simulator) simulator=1 device="${2:-}"; shift ;;
+    --iphone) iphone=1 iphone_udid="${2:-}"; shift ;;
     --out) out="$2"; shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
   shift
 done
-if [ $((android + simulator)) = 0 ]; then
+if [ $((android + simulator + iphone)) = 0 ]; then
   android=1 simulator=1
 fi
 mkdir -p "$out"
@@ -204,6 +211,65 @@ print(booted[0] if len(booted) == 1 else "")')"
   [ "$app" != "Slate Flutter" ] || fail "home left the app in front"
   echo "  home: the home screen is in front"
   "$slate" disconnect --as simulator > /dev/null
+fi
+
+if [ "$iphone" = 1 ]; then
+  [ -n "$iphone_udid" ] || fail "--iphone needs the phone's udid (xcrun devicectl list devices)"
+  command -v uv > /dev/null || fail "uv isn't installed; brew install uv"
+  command -v iproxy > /dev/null || fail "iproxy isn't installed; brew install libimobiledevice"
+  dir="$out/iphone"
+  rm -rf "$dir" && mkdir -p "$dir"
+
+  # What the saved connection says, by its key: the port or the app's pid.
+  connection() {
+    python3 -c 'import json, sys; c = json.load(open(sys.argv[1])); print(c["link"].get(sys.argv[2]) or c.get(sys.argv[2]) or "")' \
+      "$SLATE_HOME/connections/iphone.json" "$1"
+  }
+
+  # Whether the app's server answers at all, in a few seconds: iOS suspends
+  # an app that isn't in front, and then it doesn't.
+  answers() {
+    [ "$(curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://127.0.0.1:$(connection port)/info" || true)" != 000 ]
+  }
+
+  xcrun devicectl list devices -q --json-output "$dir/devices.json" > /dev/null
+  echo "iPhone ($iphone_udid, $(python3 -c '
+import json, sys
+d = next(d for d in json.load(open(sys.argv[1]))["result"]["devices"] if d["hardwareProperties"]["udid"] == sys.argv[2])
+print(d["deviceProperties"]["name"] + ", iOS " + d["deviceProperties"]["osVersionNumber"])' "$dir/devices.json" "$iphone_udid")):"
+  # A release build: a debug or profile one asks to find devices on the
+  # local network at its first launch, for Flutter's tools, and that prompt
+  # takes the touches meant for the app. A release build serves too, since
+  # slate connect launches it with a token.
+  (cd "$example" && "$flutter" build ios --release > "$dir/build.log" 2>&1) || fail "flutter build ios --release: $dir/build.log"
+  xcrun devicectl device uninstall app --device "$iphone_udid" "$bundle" > /dev/null 2>&1 || true
+  xcrun devicectl device install app --device "$iphone_udid" "$example/build/ios/iphoneos/Runner.app" > "$dir/install.log" 2>&1 \
+    || fail "installing the example: $dir/install.log"
+
+  # Taps, long presses and swipes, on a fresh launch.
+  "$slate" connect --ios "$bundle" --udid "$iphone_udid" --as iphone > /dev/null
+  os_taps iphone
+
+  # Back: a tap like a finger opens the details page, and Back, a swipe in
+  # from the left edge, goes back from it.
+  steps iphone details '[{"click": {"node": "details", "os": true}}, {"until": {"select": "#details-page"}}, {"wait": 1000}]'
+  has_node iphone details-page || fail "a tap like a finger on #details didn't open the details page"
+  echo "  a tap like a finger on #details: the details page shows"
+  steps iphone back '["back", {"wait": 1000}]'
+  ! has_node iphone details-page || fail "back left the details page up"
+  has_node iphone add || fail "back didn't come back to the example screen"
+  echo "  back: the details page is gone"
+
+  # Home: the home screen takes the app's place, and iOS suspends the app,
+  # which still runs but no longer answers.
+  answers || fail "the app doesn't answer before home"
+  steps iphone home '["home", {"wait": 3000}]'
+  ! answers || fail "the app still answers after home, so it's still in front"
+  pid="$(connection app_pid)"
+  grep -q "^$pid " <<< "$(xcrun devicectl device info processes --device "$iphone_udid" 2> /dev/null)" \
+    || fail "the app isn't running after home: it went, rather than to the background"
+  echo "  home: the app went to the background (process $pid runs, suspended)"
+  "$slate" disconnect --as iphone > /dev/null
 fi
 
 echo "ok: $out"

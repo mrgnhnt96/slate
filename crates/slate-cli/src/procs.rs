@@ -280,7 +280,7 @@ fn elapsed(text: &str) -> Option<u64> {
     Some(days * 86_400 + seconds)
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs())
 }
 
@@ -474,7 +474,8 @@ pub fn list(new: New) -> Option<String> {
     }
 }
 
-fn unlist(id: Option<String>) {
+/// Takes a process this `slate` listed off the list, once it has stopped.
+pub fn unlist(id: Option<String>) {
     if let (Some(id), Some(registry)) = (id, registry()) {
         let _ = registry.remove(&id);
     }

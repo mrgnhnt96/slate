@@ -5,8 +5,9 @@
 //! gesture down without running it (see [`falls_back`]).
 //!
 //! The backend for a connection comes with its [`Client`]: an Android phone
-//! or emulator over `adb shell input` ([`Android`]), and an iOS simulator
-//! over `idb ui` ([`Simulator`]).
+//! or emulator over `adb shell input` ([`Android`]), an iOS simulator over
+//! `idb ui` ([`Simulator`]), and a real iPhone on iOS 27 or later over
+//! CoreDevice's HID service ([`Iphone`]).
 //!
 //! The OS's own screen can be read too, for what the app's tree never has:
 //! `tap os "Allow"` finds a permission prompt's button by its label
@@ -22,6 +23,9 @@ use slate::wire::{TreeAnswer, Window};
 use crate::client::{Client, Failure};
 use crate::connect::Tools;
 use crate::report::Problem;
+
+mod iphone;
+pub use iphone::Iphone;
 
 /// A drag `like a finger` with no duration takes this long, in milliseconds.
 pub const DRAG_MS: u64 = 300;
@@ -331,9 +335,7 @@ impl Touch for Simulator {
     }
 
     fn back(&self) -> Result<(), String> {
-        let (width, height) = self.screen()?;
-        let middle = (height / 2) as i32;
-        self.swipe((0, middle), ((width as f32 * 0.6).round() as i32, middle), BACK_MS)
+        edge_swipe_back(self)
     }
 
     fn home(&self) -> Result<(), String> {
@@ -344,6 +346,15 @@ impl Touch for Simulator {
         let described = self.idb(&["ui", "describe-all"], &["--json".into()])?;
         simulator_elements(&described)
     }
+}
+
+/// iOS's Back, which has no button: a swipe in from the left edge, at half
+/// the height, to 60% of the width, the way a person goes back in a
+/// navigation stack.
+fn edge_swipe_back(touch: &dyn Touch) -> Result<(), String> {
+    let (width, height) = touch.screen()?;
+    let middle = (height / 2) as i32;
+    touch.swipe((0, middle), ((width as f32 * 0.6).round() as i32, middle), BACK_MS)
 }
 
 /// The labelled elements of `idb ui describe-all --json`: each one's
