@@ -178,6 +178,9 @@ pub fn complete(source: &str, line: usize, byte: usize, tree: Option<&Tree>) -> 
     }
     let typed = &before[word_start..];
     if let Some((screen, _)) = typed.rsplit_once('.') {
+        if let Some(fields) = node_fields(source, &before[..word_start], screen) {
+            return fields;
+        }
         // A screen's fields.
         let prefix = format!("{screen}.");
         return outline
@@ -305,6 +308,66 @@ fn words(words: &[&str], kind: CompletionItemKind, about: &str) -> Vec<Completio
             ..Default::default()
         })
         .collect()
+}
+
+/// A node's fields after `path.`, when `path` reads a node: a `let` of
+/// `node(…)`, or `node(…)` itself just before (`lead` ends with it), with
+/// `.frame` or `.center` after it for theirs.
+fn node_fields(source: &str, lead: &str, path: &str) -> Option<Vec<CompletionItem>> {
+    let mut parts = path.split('.');
+    let root = parts.next()?;
+    let node = if root.is_empty() { ends_in_node_call(lead) } else { node_let(source, root) };
+    if !node {
+        return None;
+    }
+    let inner = |names: &[&str], of: &str| words(names, CompletionItemKind::FIELD, &format!("a number of its {of}"));
+    match (parts.next(), parts.next()) {
+        (None, _) => Some(
+            stages::NODE_FIELDS
+                .iter()
+                .map(|(name, about)| CompletionItem {
+                    label: (*name).to_owned(),
+                    kind: Some(CompletionItemKind::FIELD),
+                    detail: Some((*about).to_owned()),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        (Some("frame"), None) => Some(inner(stages::FRAME_FIELDS, "frame")),
+        (Some("center"), None) => Some(inner(stages::CENTER_FIELDS, "center")),
+        _ => None,
+    }
+}
+
+/// Whether a line of `source` sets `name` to `node(…)`.
+fn node_let(source: &str, name: &str) -> bool {
+    source.lines().any(|line| {
+        let (_, code) = text::code(line);
+        code.trim_start()
+            .strip_prefix("let ")
+            .and_then(|rest| rest.trim_start().strip_prefix(name))
+            .and_then(|rest| rest.trim_start().strip_prefix('='))
+            .is_some_and(|value| value.trim_start().starts_with("node("))
+    })
+}
+
+/// Whether `lead` ends with a whole `node(…)` call.
+fn ends_in_node_call(lead: &str) -> bool {
+    let Some(inside) = lead.strip_suffix(')') else { return false };
+    let mut depth = 0usize;
+    for (at, c) in inside.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' if depth > 0 => depth -= 1,
+            '(' => {
+                let name = &inside[..at];
+                let start = name.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |at| at + 1);
+                return &name[start..] == "node";
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Calls to the file's functions, their parameters to fill in.
@@ -499,6 +562,30 @@ mod tests {
         .unwrap();
         assert_eq!(labels(14, Some(&tree)), ["send"]);
         assert!(labels(14, None).is_empty());
+    }
+
+    #[test]
+    fn a_node_value_offers_its_fields() {
+        let source =
+            "screen panel = #panel {\n  close = button\n}\ntest \"t\" {\n  let slider = node(#volume)\n  \n}\n";
+        let labels = |typed: &str| {
+            let lines: Vec<&str> = source.lines().collect();
+            let mut changed = lines.clone();
+            changed[5] = typed;
+            complete(&changed.join("\n"), 5, typed.len(), None).into_iter().map(|item| item.label).collect::<Vec<_>>()
+        };
+        let fields = labels("  expect slider.");
+        for field in ["frame", "center", "x", "y", "width", "height", "label", "enabled", "text"] {
+            assert!(fields.contains(&field.to_owned()), "{field} in {fields:?}");
+        }
+        assert_eq!(labels("  expect slider.wi"), fields, "a field begun");
+        assert_eq!(labels("  expect node(#a [label=\"x\"]).").len(), fields.len());
+        assert_eq!(labels("  let w = slider.frame."), ["x", "y", "width", "height"]);
+        assert_eq!(labels("  let c = node(#a).center."), ["x", "y"]);
+        assert!(labels("  let z = slider.width.").is_empty());
+        assert!(labels("  expect other.").is_empty(), "not a node");
+        assert!(labels("  expect count(#a).").is_empty(), "not a node");
+        assert_eq!(labels("  tap panel."), ["close"], "a screen's fields still");
     }
 
     #[test]
