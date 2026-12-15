@@ -89,7 +89,10 @@ impl Kind {
     fn route(self) -> &'static str {
         match self {
             Kind::Android => "slate's injector, one app_process for the run",
-            Kind::Simulator => "idb ui, an idb process a touch",
+            Kind::Simulator if std::env::var(crate::touch::IDB_ROUTE).is_ok_and(|route| route == "cli") => {
+                "idb ui, an idb process a touch"
+            }
+            Kind::Simulator => "idb_companion over gRPC, one connection a run",
         }
     }
 

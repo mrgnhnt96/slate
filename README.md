@@ -612,13 +612,21 @@ slate disconnect --as phone                             # drops the forward and 
 
 ### Touches the OS sends
 
-On a connection made with `slate connect --android`, `--simulator` or `--ios`, slate can also touch the phone the way a finger does, from the Mac and never from inside the app: on Android through one small injector slate starts on the device for the run (with `adb shell input` when it can't start), with [idb](https://fbidb.io) (`idb ui`) on the iOS simulator, and through CoreDevice's HID service on a real iPhone ([below](#a-real-iphone)). idb isn't part of Xcode; install it with `brew install facebook/fb/idb-companion && pipx install fb-idb`, and slate says so when it can't run it. None of them moves the Mac's cursor or takes its keyboard. That reaches what the app's server can't: a permission prompt, a system dialog, the keyboard, a native view, and the Back and Home buttons.
+On a connection made with `slate connect --android`, `--simulator` or `--ios`, slate can also touch the phone the way a finger does, from the Mac and never from inside the app: on Android through one small injector slate starts on the device for the run (with `adb shell input` when it can't start), with [idb](https://fbidb.io)'s `idb_companion` on the iOS simulator ([below](#the-simulators-companion)), and through CoreDevice's HID service on a real iPhone ([below](#a-real-iphone)). idb isn't part of Xcode; install it with `brew install facebook/fb/idb-companion && pipx install fb-idb`, and slate says so when it can't run it. None of them moves the Mac's cursor or takes its keyboard. That reaches what the app's server can't: a permission prompt, a system dialog, the keyboard, a native view, and the Back and Home buttons.
 
 - A step asks for it with `like a finger` (`"os": true`), or is `back` or `home`. Played any other way (a Mac app, `slate drive` without `--to`), such a step is an error before anything plays.
 - A gesture the app doesn't do at all (it isn't in `GET /info`'s `act`) goes to the OS when the connection has OS touches, and so does one the app turns down without running it: `501 unsupported`, `422 no_action` or `422 out_of_view`. A gesture the app may have run part of (`failed`, `disabled`, no answer) is never sent again. A tap, long press, drag and a scroll by `dx` or `dy` can go to the OS; a right click, modifier keys and a scroll by ticks, to an edge or until a node shows can't.
 - A node is found in the app's tree as it is when the step plays, and touched in its middle (or where `at` says): `(window.x + x) * window.scale` device pixels across and `(window.y + y) * window.scale` down on Android, `window.x + x` and `window.y + y` points on iOS, the window being `GET /tree`'s. A place outside the window or off the screen fails, without touching anything.
 - A long press is a swipe that doesn't move, for its `duration`. A scroll swipes from its place (the window's middle without one) the other way by `dx` and `dy` points over 500 ms, kept on the screen, so a list can coast a little past it.
 - On iOS, `back` is an edge swipe from the left side, at half the height, to 60% of the width over 300 ms. It pops a navigation stack, as it does under a finger, and does nothing else; wait for a page to finish sliding in before swiping it away. `home` presses the Home button. The simulator is taken to be upright; an iPhone is touched as it's turned.
+
+#### The simulator's companion
+
+slate talks to the simulator's `idb_companion` itself, over gRPC on the companion's socket, and keeps one connection for the whole run: every tap, swipe, key, Home, screen size and read of the OS's screen goes over it. A tap costs about 90 ms, most of it the companion's own, where `idb ui tap` costs about 225 ms ([docs/os-taps-speed.md](docs/os-taps-speed.md)).
+
+- When idb already runs a companion for the simulator (idb's own list, `/tmp/idb/state`, names its socket) and it answers, slate uses it and leaves it running. Otherwise slate starts one at the run's first touch, on a socket in `/tmp/slate-idb`, lists it in [`slate procs`](#what-slate-leaves-running-slate-procs) and stops it when the run ends. Starting one takes about 150 ms.
+- When the connection drops, because the companion stopped or crashed, slate connects again once, starting a new companion when the old one is gone, and says so on stderr: `slate: the connection to idb_companion dropped (…); connected again`. A read is asked again. A gesture is sent again only when it never reached the companion; one that broke while it was being sent may have run, so its step fails instead of tapping twice.
+- When no companion can be started or reached, slate says so on stderr and touches the simulator through the `idb ui` command for the rest of the run, a process a touch. `SLATE_IDB=cli` asks for that from the start.
 
 #### A real iPhone
 
@@ -646,7 +654,7 @@ test "allows notifications" @phone {
 }
 ```
 
-- Slate reads what the OS shows: `uiautomator dump` on Android (each node's `text` and `content-desc`, bounds in pixels), `idb ui describe-all --json` on the simulator (each element's `AXLabel`, frame in points).
+- Slate reads what the OS shows: `uiautomator dump` on Android (each node's `text` and `content-desc`, bounds in pixels), the companion's accessibility read on the simulator, what `idb ui describe-all --json` prints (each element's `AXLabel`, frame in points).
 - The label matches whole, in any case, with runs of spaces as one and `’` as `'`: `"allow"` finds `ALLOW`, and `"Allow"` never finds `Don't Allow`.
 - It looks again every 100 ms until the label shows, for up to `within` (10 s by default). Once it shows, slate waits 1 s for the prompt to finish sliding in and reads the screen again before it taps, since a tap on a prompt still moving can miss it.
 - When the label doesn't show in time, the test fails and says what the OS shows instead: `the OS showed nothing labelled "Allow" within 10s; it shows "Deny", "ALLOW"…`.
@@ -656,7 +664,7 @@ test "allows notifications" @phone {
 
 #### What slate leaves running: `slate procs`
 
-Slate keeps a list of every process it starts for these touches: each `adb` and `idb` it runs, and the `idb_companion` idb starts for a simulator, which slate finds by its `--udid` and lists too. On Android it also lists the injector it starts on the device, which has no pid on the Mac: stopping it removes its `adb forward` and ends it on the device with `adb shell pkill`. The list is `procs.json` in `$SLATE_HOME` (`~/.slate` by default). Each entry has the pid, when the process started, its command, its device, the slate that started it and whether it's kept warm. Two slates running at once share the list through a lock.
+Slate keeps a list of every process it starts for these touches: each `adb` and `idb` it runs, the `idb_companion` it starts for a simulator, and the one idb starts for a simulator when slate runs `idb`, which slate finds by its `--udid` and lists too. On Android it also lists the injector it starts on the device, which has no pid on the Mac: stopping it removes its `adb forward` and ends it on the device with `adb shell pkill`. The list is `procs.json` in `$SLATE_HOME` (`~/.slate` by default). Each entry has the pid, when the process started, its command, its device, the slate that started it and whether it's kept warm. Two slates running at once share the list through a lock.
 
 - Each process slate starts gets its own process group, and its output goes to a file rather than to slate's. So `slate drive … | tail` ends when slate does, even while a companion is still running.
 - When a run ends, when it's stopped with Ctrl-C, SIGTERM or SIGHUP, or when slate panics, slate stops what that run started. It sends TERM to the process's group, then KILL to anything still running after 2 s. A companion is also dropped from idb's own list (`idb disconnect <udid>`), so the next idb call starts a fresh one.
