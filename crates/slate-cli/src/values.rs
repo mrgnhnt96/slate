@@ -994,7 +994,19 @@ let tags = users | map .tags[0]
 let i = 1
 let by = users[i].name"#,
         );
-        assert_eq!(said, ["[{name: \"Ann\", tags: [\"a\", \"b\", \"c\"]}, {name: \"Bo\", tags: [\"d\"]}]", "\"Ann\"", "\"d\"", "\"Ann\"", "[\"b\", \"c\"]", "[\"a\", \"d\"]", "1", "\"Bo\""]);
+        assert_eq!(
+            said,
+            [
+                "[{name: \"Ann\", tags: [\"a\", \"b\", \"c\"]}, {name: \"Bo\", tags: [\"d\"]}]",
+                "\"Ann\"",
+                "\"d\"",
+                "\"Ann\"",
+                "[\"b\", \"c\"]",
+                "[\"a\", \"d\"]",
+                "1",
+                "\"Bo\""
+            ]
+        );
     }
 
     #[test]
