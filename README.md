@@ -303,7 +303,7 @@ test "marking one read" {
 
 | Value | What it is |
 | --- | --- |
-| `"text"`, `42`, `-1.5`, `true`, `[1, 2, 3]`, `{name: "Ann", age: 3}` | Inline data. |
+| `"text"`, `42`, `-1.5`, `true`, `null`, `[1, 2, 3]`, `{name: "Ann", age: 3}` | Inline data. |
 | `text(#sel)`, `number(#sel)`, `count(#sel)`, `node(#sel)` | Read from the app's tree as the line plays: a node's text (its value, else its label), that text as a number, how many nodes match, the node itself. |
 | `find <selector>` | The list of nodes that match. With `{ name: <value>, … }` after it, a record for each: a selector in a field is looked for inside that match, and `.label`, `.id` (any of role, id, label, value, text, hint, checked, selected, expanded, enabled, focused, hidden) read the match itself. |
 | `shell json "<command>"` (`csv`, `text`) | A command's output, run by `sh` in the test file's folder: JSON as values, CSV as a list of records by its header row, text as text. It has 30 s and 1 MiB of output; past either it is stopped with every process it started. A command that fails stops the test (exit 3). |
@@ -323,6 +323,15 @@ A `|` after a value passes it through stages, which work on each item of a list 
 | `as number`, `as text` | The text as a number, or the value as text. |
 | `trim`, `upper`, `lower`, `replace /re/ with "x"`, `replace "a" with "b"` | The text changed. |
 | `lines`, `first`, `last`, `count` | The text's non-empty lines; a list's first or last item; how many items. |
+| `keys`, `values` | A record's field names, or its values, as a list, in the order the record has them (a JSON object's order is the file's). |
+| `has "key"` | `true` when a record has that key, or a list has that item: `expect user | has "email"`. |
+| `join ", "`, `split ","` | A list's items as one text with the separator between; a text cut at each separator into a list. |
+| `unique`, `flatten` | A list without repeats (the first of each stays); a list of lists as one list, one level down. |
+| `sum`, `min`, `max` | The total, least or most of a list of numbers (text that reads as a number counts). `sum` of nothing is 0; `min` or `max` of nothing fails the line. |
+| `round`, `round 2` | A number (or each in a list) rounded to a whole number, or to that many places (0 to 15). |
+| `length` | How many characters a text has, or items a list has. |
+
+`null` is no value, as JSON has it: a `null` in a command's JSON stays `null` (it used to read as empty text), and a report shows it as `null`. It equals only `null`, `is empty` holds for it, `+` joins it into text as nothing, and a value written back out as JSON writes it as `null`. `a ?? b` is `b` when `a` is a missing field, a key a record lacks or `null`, else `a`: `let nick = user.nick ?? user.name`. Without it a missing field still stops the line. `??` binds looser than `+` and tighter than `|`, and `a ?? b ?? c` tries each in turn. Any other problem in `a`, like an index past a list's end, still stops the line.
 
 `expect` and `wait for` take a condition on values as well as a [check](#checks): `==`, `!=`, `>`, `<`, `>=`, `<=`, `between … and …`, `contains`, `starts with`, `matches /re/`, `is empty`, each test also after `not`. Two numbers, or a number and text that reads as one, compare as numbers; lists and records compare item by item. `type` and `set` take a value too. In the report each `let`, `type` and `set` line shows what it worked out (`let unread = number(#unread-badge) → 3`), cut short past 200 characters.
 

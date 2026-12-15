@@ -9,6 +9,7 @@ use slate::tree::Tree;
 use crate::app::App;
 use crate::find;
 use crate::scan::{Kind, Outline, Symbol};
+use crate::stages;
 use crate::text;
 
 /// How old a tree hovering may count in.
@@ -37,11 +38,33 @@ pub fn hover(source: &str, line: usize, byte: usize, app: &mut App) -> Option<(S
     {
         return Some((about(symbol, app), (start, end)));
     }
+    if byte < text::code_end(text)
+        && let Some(said) = value_word(text, byte)
+    {
+        return Some(said);
+    }
     let vars = find::variables(source, &outline);
     let found = find::selector_at(text, byte, &outline.selectors(), &vars)?;
     let mut said = format!("```slate\n{}\n```\n\n", found.selector);
     said.push_str(&count(&found.selector, app));
     Some((said, (found.start, found.end)))
+}
+
+/// What hovering a pipeline's stage, `null` or `??` shows, and its bytes.
+fn value_word(text: &str, byte: usize) -> Option<(String, (usize, usize))> {
+    let code = &text[..text::code_end(text)];
+    if let Some(at) = code.find("??").filter(|at| (*at..*at + 2).contains(&byte)) {
+        return Some((stages::COALESCE.to_owned(), (at, at + 2)));
+    }
+    let (start, end) = text::name_at(text, byte)?;
+    let word = &text[start..end];
+    if word == "null" {
+        return Some((stages::NULL.to_owned(), (start, end)));
+    }
+    // A stage is the word right after a `|`.
+    let before = text[..start].trim_end();
+    (before.ends_with('|') && !before.ends_with("||"))
+        .then(|| stages::stage_about(word).map(|said| (said, (start, end))))?
 }
 
 /// What a name stands for.
@@ -157,5 +180,16 @@ mod tests {
         let mut app = App::new(Source::Slate { slate: "/nonexistent/slate".into(), connection: "phone".into() });
         let (said, _) = hover(FILE, 9, FILE.lines().nth(9).unwrap().find("gone").unwrap(), &mut app).unwrap();
         assert!(said.contains("Couldn't read the app `phone`") && said.contains("slate connect"), "{said}");
+    }
+
+    #[test]
+    fn stages_null_and_coalesce_say_what_they_do() {
+        let source = "test \"t\" {\n  let n = users | join \", \" ?? null\n}\n";
+        let at = |word: &str| source.lines().nth(1).unwrap().find(word).unwrap();
+        let (said, range) = hover(source, 1, at("join"), &mut app()).unwrap();
+        assert!(said.starts_with("**| join**"), "{said}");
+        assert_eq!(&source.lines().nth(1).unwrap()[range.0..range.1], "join");
+        assert!(hover(source, 1, at("??"), &mut app()).unwrap().0.contains("missing field"));
+        assert!(hover(source, 1, at("null"), &mut app()).unwrap().0.contains("no value"));
     }
 }

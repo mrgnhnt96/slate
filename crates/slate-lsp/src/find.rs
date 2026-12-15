@@ -123,6 +123,19 @@ const WORDS: &[&str] = &[
     "it",
     "first",
     "last",
+    "null",
+    "keys",
+    "values",
+    "has",
+    "join",
+    "split",
+    "unique",
+    "sum",
+    "min",
+    "max",
+    "round",
+    "length",
+    "flatten",
 ];
 
 /// A selector on a line.

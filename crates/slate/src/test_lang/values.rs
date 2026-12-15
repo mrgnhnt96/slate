@@ -22,8 +22,11 @@
 //! A pipeline's stages are `filter <condition>`, `sort` (`by <value>`,
 //! `desc`), `map <value>`, `capture /re/` (its first group, or the match),
 //! `as number`, `as text`, `trim`, `upper`, `lower`, `replace /re/ with
-//! "x"`, `lines`, `first`, `last` and `count`. In a stage, `it` is the item
-//! and `.name` its field; the text stages go over each item of a list.
+//! "x"`, `lines`, `first`, `last` and `count`; and for data `keys`, `values`,
+//! `has "key"`, `join ", "`, `split ","`, `unique`, `sum`, `min`, `max`,
+//! `round` (`round 2` for places), `length` and `flatten`. `null` is no
+//! value, as JSON has it; `a ?? b` is `b` when `a` is a missing field or
+//! null. In a stage, `it` is the item and `.name` its field; the text stages go over each item of a list.
 //! Arithmetic is `+`, `-`, `*` and `/` (with spaces: `/x/` is a regex); `+`
 //! joins text. A variable is known from its `let` on: a name nothing `let`
 //! is an error with its column.
@@ -74,6 +77,11 @@ pub enum Expr {
     Index(Box<Expr>, Box<Expr>),
     /// `value[from..to]`, both ends in.
     Slice(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `null`: no value.
+    Null,
+    /// `value ?? fallback`: the fallback when the value is a missing field
+    /// or null.
+    Coalesce(Box<Expr>, Box<Expr>),
 }
 
 /// What a read gives.
@@ -154,6 +162,26 @@ pub enum Stage {
     First,
     Last,
     Count,
+    /// A record's field names.
+    Keys,
+    /// A record's values.
+    Values,
+    /// `has "key"`: whether a record has the key, or a list the item.
+    Has(Expr),
+    /// `join ", "`: a list's items as one text.
+    Join(Expr),
+    /// `split ","`: the text's pieces.
+    Split(Expr),
+    Unique,
+    Sum,
+    Min,
+    Max,
+    /// `round`, or `round 2`: the places to keep.
+    Round(u32),
+    /// A text's characters or a list's items.
+    Length,
+    /// A list's lists as one list.
+    Flatten,
 }
 
 /// What should hold for a value: a test, or with none, that it's true.
@@ -218,7 +246,8 @@ pub enum Statement {
 }
 
 /// Names that read as something else.
-const RESERVED: &[&str] = &["it", "true", "false", "text", "number", "count", "node", "find", "shell", "random"];
+const RESERVED: &[&str] =
+    &["it", "true", "false", "text", "number", "count", "node", "find", "shell", "random", "null"];
 
 /// Whether a name is the language's own, so no variable can have it.
 pub(super) fn reserved(name: &str) -> bool {
@@ -283,7 +312,7 @@ pub(super) fn starts_value(cursor: &mut Cursor, names: &Names) -> bool {
     let next = cursor.peek_word();
     let value = match next {
         Some(word) if names.has(word) => true,
-        Some("true" | "false" | "find" | "shell" | "random") => true,
+        Some("true" | "false" | "null" | "find" | "shell" | "random") => true,
         Some("node") => {
             cursor.eat("node");
             let call = cursor.eat_mark("(");
@@ -310,7 +339,17 @@ fn expr(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
     Ok(Expr::Pipe(Box::new(value), stages))
 }
 
+/// Arithmetic, then `??` (the loosest of them: `a + 1 ?? 0` is `(a + 1) ?? 0`).
 fn sum(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
+    let mut value = additive(cursor, place)?;
+    if cursor.eat_mark("??") {
+        // `a ?? b ?? c` is `a ?? (b ?? c)`: each can be missing.
+        value = Expr::Coalesce(Box::new(value), Box::new(sum(cursor, place)?));
+    }
+    Ok(value)
+}
+
+fn additive(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
     let mut value = product(cursor, place)?;
     loop {
         let op = if cursor.eat_mark("+") {
@@ -406,6 +445,7 @@ fn primary(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
     match word {
         "true" => return Ok(Expr::Bool(true)),
         "false" => return Ok(Expr::Bool(false)),
+        "null" => return Ok(Expr::Null),
         "it" if place.item => return Ok(Expr::Item),
         "it" => return Err(cursor.error_at(at, "it is the item, in a pipeline's stage or a find's fields")),
         "text" | "number" | "count" | "node" if cursor.eat_mark("(") => {
@@ -494,8 +534,8 @@ fn list_of<T>(
     }
 }
 
-const STAGES: &str = "filter, sort, map, capture, as number, as text, trim, upper, lower, replace, lines, first, last \
-                      or count";
+const STAGES: &str = "filter, sort, map, capture, as number, as text, trim, upper, lower, replace, lines, first, last, \
+                      count, keys, values, has, join, split, unique, sum, min, max, round, length or flatten";
 
 fn stage(cursor: &mut Cursor, place: Place) -> Result<Stage, Error> {
     let at = cursor.here();
@@ -532,6 +572,29 @@ fn stage(cursor: &mut Cursor, place: Place) -> Result<Stage, Error> {
         "first" => Stage::First,
         "last" => Stage::Last,
         "count" => Stage::Count,
+        "keys" => Stage::Keys,
+        "values" => Stage::Values,
+        "has" => Stage::Has(sum(cursor, inner)?),
+        "join" => Stage::Join(sum(cursor, inner)?),
+        "split" => Stage::Split(sum(cursor, inner)?),
+        "unique" => Stage::Unique,
+        "sum" => Stage::Sum,
+        "min" => Stage::Min,
+        "max" => Stage::Max,
+        "round" => {
+            let places_at = cursor.here();
+            if cursor.peek_number() {
+                let places = cursor.number("the places to keep, like round 2")?;
+                if places.fract() != 0. || !(0. ..=15.).contains(&places) {
+                    return Err(cursor.error_at(places_at, "round keeps 0 to 15 whole places, like round 2"));
+                }
+                Stage::Round(places as u32)
+            } else {
+                Stage::Round(0)
+            }
+        }
+        "length" => Stage::Length,
+        "flatten" => Stage::Flatten,
         other => return Err(cursor.error_at(at, format!("`{other}` isn't a stage: {STAGES}"))),
     })
 }
@@ -598,14 +661,22 @@ impl Expr {
     /// Whether working it out reads the app's tree.
     pub fn reads_tree(&self) -> bool {
         match self {
-            Expr::Text(_) | Expr::Number(_) | Expr::Bool(_) | Expr::Var(_) | Expr::Item | Expr::Shell { .. } => false,
+            Expr::Text(_)
+            | Expr::Number(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::Var(_)
+            | Expr::Item
+            | Expr::Shell { .. } => false,
             Expr::Read(..) | Expr::Find { .. } => true,
             Expr::List(items) => items.iter().any(Expr::reads_tree),
             Expr::Record(fields) => fields.iter().any(|(_, value)| value.reads_tree()),
             Expr::Field(value, _) | Expr::Random(value) | Expr::Negate(value) => value.reads_tree(),
             Expr::Index(value, at) => value.reads_tree() || at.reads_tree(),
             Expr::Slice(value, from, to) => value.reads_tree() || from.reads_tree() || to.reads_tree(),
-            Expr::RandomBetween(low, high) | Expr::Math(low, _, high) => low.reads_tree() || high.reads_tree(),
+            Expr::RandomBetween(low, high) | Expr::Math(low, _, high) | Expr::Coalesce(low, high) => {
+                low.reads_tree() || high.reads_tree()
+            }
             Expr::Pipe(value, stages) => value.reads_tree() || stages.iter().any(Stage::reads_tree),
         }
     }
@@ -616,6 +687,7 @@ impl Stage {
         match self {
             Stage::Filter(cond) => cond.reads_tree(),
             Stage::Sort { by: Some(value), .. } | Stage::Map(value) | Stage::Replace(_, value) => value.reads_tree(),
+            Stage::Has(value) | Stage::Join(value) | Stage::Split(value) => value.reads_tree(),
             _ => false,
         }
     }
@@ -759,6 +831,35 @@ mod tests {
             Stage::Sort { by: Some(Expr::Field(Box::new(Expr::Item), "subject".into())), descending: true }
         );
         assert_eq!(stages[4], Stage::AsNumber);
+    }
+
+    #[test]
+    fn reads_the_data_stages_null_and_coalesce() {
+        let Expr::Pipe(_, stages) = read(
+            r#"user | keys | values | has "a" | join ", " | split "," | unique | sum | min | max | round | round 2 | length | flatten"#,
+            &["user"],
+        )
+        .unwrap() else {
+            panic!("a pipeline")
+        };
+        assert_eq!(stages.len(), 13);
+        assert_eq!(stages[2], Stage::Has(Expr::Text("a".into())));
+        assert_eq!(stages[3], Stage::Join(Expr::Text(", ".into())));
+        assert_eq!(stages[9], Stage::Round(0));
+        assert_eq!(stages[10], Stage::Round(2));
+        assert_eq!(read("null", &[]).unwrap(), Expr::Null);
+        assert_eq!(
+            read("user.nick ?? \"none\"", &["user"]).unwrap(),
+            Expr::Coalesce(Box::new(Expr::Field(var("user"), "nick".into())), Box::new(Expr::Text("none".into())))
+        );
+        // `??` is looser than arithmetic and tighter than a pipe.
+        let Expr::Pipe(from, _) = read("a ?? b + 1 | count", &["a", "b"]).unwrap() else { panic!("a pipeline") };
+        assert!(matches!(*from, Expr::Coalesce(_, right) if matches!(*right, Expr::Math(..))));
+        assert!(read("a ??", &["a"]).is_err());
+        assert!(read("a | round 1.5", &["a"]).is_err());
+        assert!(read("a | round 20", &["a"]).is_err());
+        let error = let_line(&mut Cursor::new(1, "null = 3"), &mut Names::default()).unwrap_err();
+        assert!(error.message.contains("the language's own"), "{}", error.message);
     }
 
     #[test]
