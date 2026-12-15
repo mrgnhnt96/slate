@@ -43,7 +43,11 @@
 # `elements` reads the screen through the accessibility daemon's
 # remoteAXService (axauditd), as Xcode's Device Hub does: it walks the
 # frontmost app's accessibility tree and gives every element with a label,
-# its frame in points of the screen as it's turned. The session stays open
+# its frame in points of the screen as it's turned. Items inside a
+# home-screen widget are drawn by the widget renderer, which gives their
+# frames inside the widget; they're moved by where the widget sits, worked
+# out from SpringBoard's grid of icons (widget_origins, layout), and left
+# out when it can't be. The session stays open
 # for the next read and closes after AX_IDLE_SECONDS without one. Closing
 # says goodbye (clientNeedsAccessibility: NO): a session left open keeps
 # axauditd rebuilding the tree about every second and SpringBoard busy,
@@ -163,6 +167,7 @@ AX_ELEMENTS = 2000
 # Requests sent before their answers are waited for.
 AX_IN_FLIGHT = 64
 # AXPTranslatorRequest's request types.
+REQUEST_APP = 1
 REQUEST_FRONTMOST_APP = 4
 REQUEST_ATTRIBUTES = 5
 REQUEST_TREE_DUMP = 11
@@ -172,6 +177,19 @@ ATTR_NAVIGATION_ORDER = 9
 ATTR_FRAME = 21
 ATTR_LABEL = 33
 WALKED = [ATTR_CHILDREN, ATTR_NAVIGATION_ORDER, ATTR_FRAME, ATTR_LABEL]
+ATTR_BUNDLE = 6
+# The groups an app or a screen is laid out in: SpringBoard's page of
+# icons and its dock, or each widget the widget renderer draws.
+ATTR_GROUPS = 79
+# An icon's picture, without its name under it.
+ATTR_PICTURE = 114
+# The process that draws the home screen's widgets, whose elements' frames
+# are inside their widget rather than on the screen.
+WIDGET_RENDERER = "com.apple.chrono.WidgetRenderer"
+# How far an icon's picture can be from the grid and still be on it.
+GRID_SLACK = 2
+# How much longer a widget can be than the icons' pictures it stands for.
+WIDGET_MARGIN = 20
 
 
 class AXObject:
@@ -231,7 +249,7 @@ def unarchive(data):
     return resolve(top["$top"]["root"])
 
 
-def archive_request(kind, element=None, attributes=None):
+def archive_request(kind, element=None, attributes=None, pid=None):
     """An AXPTranslatorRequest, archived as NSKeyedArchiver does."""
     objects = ["$null"]
     classes = {}
@@ -260,9 +278,14 @@ def archive_request(kind, element=None, attributes=None):
             "rawElementData": plistlib.UID(0),
         })
     root["parameters"] = plistlib.UID(0)
+    parameters = {}
     if attributes is not None:
-        listed = add({"$class": named("NSArray"), "NS.objects": [add(each) for each in attributes]})
-        root["parameters"] = add({"$class": named("NSDictionary"), "NS.keys": [add("attributes")], "NS.objects": [listed]})
+        parameters["attributes"] = add({"$class": named("NSArray"), "NS.objects": [add(each) for each in attributes]})
+    if pid is not None:
+        parameters["pid"] = add(pid)
+    if parameters:
+        keys = [add(key) for key in parameters]
+        root["parameters"] = add({"$class": named("NSDictionary"), "NS.keys": keys, "NS.objects": list(parameters.values())})
     root["$class"] = named("AXPTranslatorRequest")
     archive = {"$archiver": "NSKeyedArchiver", "$version": 100000, "$top": {"root": uid}, "$objects": objects}
     return plistlib.dumps(archive, fmt=plistlib.FMT_BINARY)
@@ -290,6 +313,8 @@ class AXSession:
     def __init__(self, conn):
         self.conn = conn
         self.line = collections.deque()
+        # The last widgets placed, with what the read found then.
+        self.placed = (None, {})
 
     @classmethod
     async def open(cls, rsd):
@@ -339,18 +364,24 @@ class AXSession:
     async def ask(self, kind, elements, attributes=None):
         """Sends one request per element without waiting between them,
         then their answers, in the same order."""
+        return await self.send([(kind, element, attributes, None) for element in elements])
+
+    async def send(self, requests):
+        """Sends the requests, each (kind, element, attributes, pid),
+        without waiting between them, then their answers, in the same
+        order."""
         loop = asyncio.get_running_loop()
-        answers = [loop.create_future() for _ in elements]
+        answers = [loop.create_future() for _ in requests]
         self.line.extend(answers)
         try:
-            for element in elements:
-                request = archive_request(kind, element, attributes)
-                await self.conn._ctrl_channel.invoke("processDataFromHost:", request, expects_reply=False)
+            for request in requests:
+                archived = archive_request(*request)
+                await self.conn._ctrl_channel.invoke("processDataFromHost:", archived, expects_reply=False)
             answers = await asyncio.wait_for(asyncio.gather(*answers), AX_REQUEST_SECONDS)
         finally:
             # A request left unanswered would shift every later answer.
             self.line.clear()
-        for answer in answers:
+        for (kind, *_), answer in zip(requests, answers):
             if answer.request != kind:
                 raise RuntimeError(f"the translator answered request {answer.request}, not {kind}")
             if answer.error:
@@ -378,6 +409,7 @@ class AXSession:
                 for (key, _), attributes in zip(batch, answers):
                     read[key] = attributes if isinstance(attributes, dict) else {}
                     level += children(read[key])
+        origins = await self.widget_origins(app, read)
         found, seen, todo = [], set(), [app]
         while todo:
             element = todo.pop()
@@ -386,10 +418,90 @@ class AXSession:
                 continue
             seen.add(key)
             label, frame = read[key].get(ATTR_LABEL), read[key].get(ATTR_FRAME)
-            if isinstance(label, str) and label.strip() and isinstance(frame, list) and len(frame) == 4:
+            if is_frame(frame) and key in origins:
+                origin = origins[key]
+                frame = origin and [frame[0] + origin[0], frame[1] + origin[1], frame[2], frame[3]]
+            if isinstance(label, str) and label.strip() and is_frame(frame):
                 found.append({"label": label, "frame": frame})
             todo += reversed(children(read[key]))
         return found
+
+    async def widget_origins(self, app, read):
+        """Where on the screen the widgets are whose items were read: each
+        item's key, with its widget's top-left corner, or None for one that
+        can't be placed, which is left out rather than tapped in the wrong
+        place. The widget renderer gives its items' frames inside their
+        widget and axauditd gives no widget's place, so the widgets are
+        placed on SpringBoard's grid of icons (see layout). They're placed
+        again only once the screen has changed, which takes about 0.1 s."""
+        pids = sorted({pid for pid, _ in read if pid != app.pid})
+        if not pids or len(pids) > AX_IN_FLIGHT:
+            return {}
+        found = signature(read)
+        if self.placed[0] == found:
+            return self.placed[1]
+        try:
+            # The apps of the processes the items are from, and SpringBoard's
+            # groups; then what those apps are and the groups they draw,
+            # and what's in SpringBoard's groups.
+            *apps, about = await self.send(
+                [(REQUEST_APP, None, None, pid) for pid in pids] + [(REQUEST_ATTRIBUTES, app, [ATTR_GROUPS], None)]
+            )
+            apps = [each for each in apps if isinstance(each, AXObject)]
+            groups = objects(attributes_of(about).get(ATTR_GROUPS))[: AX_IN_FLIGHT - len(apps)]
+            answers = await self.send(
+                [(REQUEST_ATTRIBUTES, each, [ATTR_BUNDLE, ATTR_GROUPS], None) for each in apps]
+                + [(REQUEST_ATTRIBUTES, group, [ATTR_CHILDREN, ATTR_NAVIGATION_ORDER], None) for group in groups]
+            )
+            widgets = {}
+            for about in map(attributes_of, answers[: len(apps)]):
+                if str(about.get(ATTR_BUNDLE)).startswith(WIDGET_RENDERER):
+                    for group in objects(about.get(ATTR_GROUPS)):
+                        widgets[(group.pid, group.id)] = group
+            # SpringBoard's page of icons, in reading order: the group the
+            # items from other processes are in.
+            listed = (children(attributes_of(each)) for each in answers[len(apps) :])
+            page = next((items for items in listed if any(item.pid in pids for item in items)), [])
+            icons = [item for item in page if item.pid == app.pid]
+            if not widgets or len(widgets) + len(icons) > AX_IN_FLIGHT:
+                return {}
+            # Each widget's size and items, and each icon's picture.
+            answers = await self.send(
+                [(REQUEST_ATTRIBUTES, group, [ATTR_CHILDREN, ATTR_FRAME], None) for group in widgets.values()]
+                + [(REQUEST_ATTRIBUTES, icon, [ATTR_PICTURE], None) for icon in icons]
+            )
+            group_of, sizes = {}, {}
+            for group, attributes in zip(widgets, map(attributes_of, answers)):
+                frame = attributes.get(ATTR_FRAME)
+                if not is_frame(frame):
+                    continue
+                sizes[group] = frame[2:]
+                todo = objects(attributes.get(ATTR_CHILDREN))
+                while todo:
+                    item = todo.pop()
+                    key = (item.pid, item.id)
+                    if key in read and key not in group_of:
+                        group_of[key] = group
+                        todo += children(read[key])
+            picture_of = {}
+            for icon, attributes in zip(icons, map(attributes_of, answers[len(widgets) :])):
+                if is_frame(attributes.get(ATTR_PICTURE)):
+                    picture_of[(icon.pid, icon.id)] = attributes[ATTR_PICTURE]
+            placed, seen = [], set()
+            for item in page:
+                key = (item.pid, item.id)
+                if key in picture_of:
+                    placed.append(("icon", picture_of[key]))
+                elif key in group_of and group_of[key] not in seen:
+                    seen.add(group_of[key])
+                    placed.append(("widget", group_of[key], sizes[group_of[key]]))
+            width = attributes_of(read.get((app.pid, app.id))).get(ATTR_FRAME)
+            origins = layout(placed, width[2]) if is_frame(width) else {}
+        except Exception as error:
+            log(f"couldn't place the widgets: {type(error).__name__}: {error}")
+            return {}
+        self.placed = (found, {key: origins.get(group) for key, group in group_of.items()})
+        return self.placed[1]
 
     async def goodbye(self):
         """Tells axauditd the session is over: whether it heard."""
@@ -402,6 +514,151 @@ class AXSession:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(self.conn.aclose(), AX_GOODBYE_SECONDS)
         return heard
+
+
+def is_frame(frame):
+    return isinstance(frame, list) and len(frame) == 4 and all(isinstance(n, (int, float)) for n in frame)
+
+
+def signature(read):
+    """What a read found, comparable with another read's."""
+
+    def plain(value):
+        if isinstance(value, AXObject):
+            return (value.pid, value.id)
+        if isinstance(value, list):
+            return tuple(map(plain, value))
+        return value
+
+    return sorted((key, sorted((name, plain(value)) for name, value in attributes.items())) for key, attributes in read.items())
+
+
+def attributes_of(answer):
+    return answer if isinstance(answer, dict) else {}
+
+
+def objects(listed):
+    return [each for each in listed or [] if isinstance(each, AXObject)] if isinstance(listed, list) else []
+
+
+def layout(page, width):
+    """Where each widget on a page of the home screen sits, by its group:
+    its top-left corner in points. `page` lists the page's icons and
+    widgets in reading order, ("icon", its picture's frame) or ("widget",
+    its group, [width, height]), on a screen `width` points across.
+
+    The page is a grid of cells, an icon in each, centred across the
+    screen. A widget covers a block of cells and is centred on the pictures
+    of the icons it stands for, as long as they are or a little longer
+    (see step). Reading order goes along each row, a widget's top-left cell
+    standing for it, so each widget takes the first free block after the
+    item read before it. A page with no two columns of icons, icons off
+    the grid, or a widget that doesn't fit gives nothing for it."""
+    pictures = [entry[1] for entry in page if entry[0] == "icon"]
+    widgets = [entry for entry in page if entry[0] == "widget"]
+    if not pictures or not widgets:
+        return {}
+    side = sorted(picture[2] for picture in pictures)[len(pictures) // 2]
+    xs, ys = distinct(p[0] for p in pictures), distinct(p[1] for p in pictures)
+    if len(xs) < 2:
+        return {}
+    across = step(xs, [size[0] for _, _, size in widgets], side)
+    down = step(ys, [size[1] for _, _, size in widgets], side)
+    if not across or not down:
+        return {}
+    columns = int((width - side) / across + 1e-6) + 1
+    left = (width - (columns - 1) * across - side) / 2
+    cells = []
+    for picture in pictures:
+        column, row = on_grid(picture[0], left, across), on_grid(picture[1], ys[0], down)
+        if column is None or row is None or column >= columns:
+            return {}
+        cells.append((row, column))
+    taken, blocks, shift, cursor, icons = set(), {}, None, (0, -1), iter(cells)
+
+    def block(row, column, rows, cols):
+        cells = {(row + i, column + j) for i in range(rows) for j in range(cols)}
+        return cells if column + cols <= columns and not cells & taken else None
+
+    for entry in page:
+        if entry[0] == "icon":
+            row, column = next(icons)
+            if shift is None:
+                # The rows are counted from the first icon's; the widgets
+                # read before it are above it, or before it in its row.
+                first = cursor[0] if column > cursor[1] else cursor[0] + 1
+                while (first, column) in taken:
+                    first += 1
+                shift = first - row
+                for cell in ((r + shift, c) for r, c in cells):
+                    if cell in taken:
+                        return {}
+                    taken.add(cell)
+            cell = (row + shift, column)
+            if cell <= cursor:
+                return {}
+            cursor = cell
+            continue
+        _, group, size = entry
+        rows, cols = round((size[1] - side) / down) + 1, round((size[0] - side) / across) + 1
+        spot = next(
+            (
+                (row, column)
+                for row in range(cursor[0], cursor[0] + 64)
+                for column in range(columns)
+                if (row, column) > cursor and block(row, column, rows, cols)
+            ),
+            None,
+        )
+        if spot is None:
+            continue
+        taken |= block(*spot, rows, cols)
+        blocks[group] = (*spot, rows, cols, size)
+        cursor = spot
+    return {
+        group: (
+            left + column * across + ((cols - 1) * across + side) / 2 - size[0] / 2,
+            ys[0] + (row - shift) * down + ((rows - 1) * down + side) / 2 - size[1] / 2,
+        )
+        for group, (row, column, rows, cols, size) in blocks.items()
+    }
+
+
+def step(values, lengths, side):
+    """The grid's step one way, from where the icons' pictures start
+    (`values`, distinct) and the widgets' lengths that way: the longest
+    that every distance between two pictures is a whole number of, more
+    than a picture and at most two, and that makes every widget as long as
+    the pictures of the icons it covers, or up to WIDGET_MARGIN longer.
+    With the pictures all in one line, it comes from the widgets alone."""
+    if len(values) > 1:
+        gap = min(b - a for a, b in zip(values, values[1:]))
+        tried = [gap / n for n in range(1, 9)]
+    else:
+        tried = sorted({(length - side) / n for length in lengths for n in range(1, 9)}, reverse=True)
+    for each in tried:
+        if not side < each <= 2 * side or any(on_grid(value, values[0], each) is None for value in values):
+            continue
+        spans = [round((length - side) / each) * each + side for length in lengths]
+        if all(-GRID_SLACK <= length - span <= WIDGET_MARGIN for length, span in zip(lengths, spans)):
+            return each
+    return None
+
+
+def on_grid(value, start, step):
+    """Which line of a grid `value` is on, or None when it's off the grid."""
+    n = round((value - start) / step)
+    return n if n >= 0 and abs(start + n * step - value) <= GRID_SLACK else None
+
+
+def distinct(values):
+    """The values, sorted, with those within GRID_SLACK of the one before
+    taken as the same."""
+    kept = []
+    for value in sorted(values):
+        if not kept or value - kept[-1] > GRID_SLACK:
+            kept.append(value)
+    return kept
 
 
 def children(attributes):
