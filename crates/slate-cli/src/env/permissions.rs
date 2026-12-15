@@ -353,11 +353,14 @@ fn forward(wanted: State) -> Then {
     }
 }
 
-/// Why a permission only a reinstall reaches isn't applied.
-pub fn reinstall_reason(why: &str, reinstall: Reinstall) -> String {
-    match reinstall {
-        Reinstall::Never => format!("{why}, and reinstall is never"),
-        Reinstall::IfNeeded => format!("{why}, and slate doesn't reinstall yet"),
+/// Why a permission only a reinstall reaches isn't applied. With
+/// `if-needed` and a device that can reinstall, setup has reinstalled
+/// before it gets here.
+pub fn reinstall_reason(why: &str, env: &Environment) -> String {
+    match (env.reinstall.value, super::reinstall::cannot(env)) {
+        (Reinstall::Never, _) => format!("{why}, and reinstall is never"),
+        (Reinstall::IfNeeded, Some(cannot)) => format!("{why}, and {cannot}"),
+        (Reinstall::IfNeeded, None) => format!("{why}, even after a reinstall"),
     }
 }
 
@@ -569,7 +572,7 @@ impl Setup<'_> {
             };
             let (was, is) = (before.is(permission), after.is(permission));
             match route {
-                Route::Reinstall(why) => missed(was.name(), reinstall_reason(&why, self.env.reinstall.value)),
+                Route::Reinstall(why) => missed(was.name(), reinstall_reason(&why, self.env)),
                 Route::NotApplied(why) => missed(if mac { NOT_READ } else { was.name() }, why),
                 Route::Move { .. } if failed.contains_key(&permission) => {
                     missed(if mac { NOT_READ } else { is.name() }, failed.remove(&permission).unwrap_or_default());
@@ -626,7 +629,7 @@ impl Setup<'_> {
     }
 
     /// Stops the app, which may not be running.
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         let (program, args) = match &self.target {
             Target::Android { serial, package, .. } => ("adb", adb(serial, &["shell", "am", "force-stop", package])),
             Target::Simulator { device, bundle } => ("xcrun", strings(&["simctl", "terminate", device, bundle])),
@@ -638,7 +641,7 @@ impl Setup<'_> {
     /// Launches the app again with the connection's token (and, on the
     /// simulator, port), and waits for its server. Android's port forward
     /// outlives the app.
-    fn launch(&mut self) -> Result<(), Exit> {
+    pub(super) fn launch(&mut self) -> Result<(), Exit> {
         match &self.target {
             Target::Android { serial, package, .. } => {
                 let resolved = self
@@ -700,8 +703,9 @@ fn asked(failure: Failure) -> String {
 
 /// Sets `env` up on `connection`'s device, and gives the record, written:
 /// the device checked and the build installed first, then the permissions,
-/// unless nothing was installed and the record at `path` and the device
-/// already match. A permission setup didn't reach is in its `not_applied`.
+/// with a reinstall first when one is needed and allowed, unless nothing was
+/// installed and the record at `path` and the device already match. A
+/// permission setup didn't reach is in its `not_applied`.
 pub fn ensure(env: &Environment, connection: &Connection, path: &std::path::Path) -> Result<Record, Exit> {
     let previous = Record::read(path).map_err(Exit::config)?;
     // The device checked, and the build installed when it has another.
@@ -722,11 +726,8 @@ pub fn ensure(env: &Environment, connection: &Connection, path: &std::path::Path
         port: connection.port,
         settle: slate::steps::OS_SETTLE,
     };
-    let record = if !ready.installed && base.differences(env, &env.device.value).is_empty() && setup.unchanged(&base)? {
-        base
-    } else {
-        setup.up(base)?
-    };
+    let keep = super::reinstall::keep_dir(path);
+    let record = super::reinstall::permissions(&mut setup, base, ready.installed, &connection.link, &keep)?;
     record.write(path).map_err(Exit::config)?;
     Ok(record)
 }
@@ -758,6 +759,9 @@ pub fn up_command(args: &UpArgs) -> Result<(), Exit> {
     let path = env.record_path(&crate::launch::home().map_err(Exit::config)?);
     let record = ensure(&env, &connection, &path)?;
     println!("env {} on {} for {}: {}", env.name, record.device, record.app.id, path.display());
+    if let Some(reason) = record.fresh_install.as_ref().and_then(|fresh| fresh.reason.as_ref()) {
+        println!("  reinstalled: {reason}");
+    }
     for (permission, applied) in &record.permissions {
         println!("  {permission}: {} ({})", applied.state, applied.how);
     }

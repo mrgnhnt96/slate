@@ -26,7 +26,7 @@ fn record(env: &Environment) -> Record {
         app: RecordApp { id: env.app.value.clone(), version: None, build: None },
         build: None,
         written: "2026-12-15T14:02:11Z".into(),
-        fresh_install: Some(FreshInstall { installed: "2026-12-15T14:01:40Z".into(), used_by: None }),
+        fresh_install: Some(FreshInstall { installed: "2026-12-15T14:01:40Z".into(), reason: None, used_by: None }),
         keychain: None,
         permissions: BTreeMap::from([(
             Permission::Camera,
