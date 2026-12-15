@@ -1,0 +1,21 @@
+// Each test checks the app is up in the state the environment set. See
+// slate.toml.
+
+test "the camera was allowed through the app's request" needs camera-granted {
+  wait for #ask within 10s
+  shot "camera granted"
+}
+
+test "the camera was refused through the app's request" needs camera-denied {
+  wait for #ask within 10s
+  shot "camera denied"
+}
+
+test "photos are limited to the ones picked" needs photos-limited {
+  wait for #ask within 10s
+  shot "photos limited"
+}
+
+test "a fresh install, which no env here provides" needs fresh-install {
+  wait for #ask within 10s
+}
