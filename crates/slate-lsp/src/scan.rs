@@ -153,7 +153,9 @@ impl Reader<'_> {
         }
     }
 
-    /// `test "name" @tag {`.
+    /// `test "name" @tag {`, or a data-driven test's
+    /// `test "name ${u.id}" @tag for u in <value> {`: its row's name is its
+    /// parameter, and `for u in <value>` goes in its detail after its tags.
     fn test(&mut self, line: usize, start: usize, code: &str) -> Vec<Symbol> {
         let rest = &code[4..];
         let Some(open) = rest.find('"') else {
@@ -161,11 +163,17 @@ impl Reader<'_> {
         };
         let name_start = start + 4 + open + 1;
         let name_end = quoted_end(self.lines[line], name_start);
-        let tags: Vec<&str> = self.lines[line][name_end..text::code_end(self.lines[line])]
-            .split_whitespace()
-            .filter(|word| word.starts_with('@'))
-            .collect();
-        let mut symbol = self.symbol(Kind::Test, line, (name_start, name_end), tags.join(" "));
+        let after = self.lines[line].get(name_end + 1..text::code_end(self.lines[line])).unwrap_or_default();
+        let (tagged, rows) = match after.find(" for ").or_else(|| after.strip_prefix("for ").map(|_| 0)) {
+            Some(at) => (&after[..at], Some(after[at..].trim().trim_end_matches('{').trim_end())),
+            None => (after, None),
+        };
+        let mut detail: Vec<&str> = tagged.split_whitespace().filter(|word| word.starts_with('@')).collect();
+        detail.extend(rows);
+        let mut symbol = self.symbol(Kind::Test, line, (name_start, name_end), detail.join(" "));
+        if let Some(var) = rows.and_then(|rows| rows.split_whitespace().nth(1)) {
+            symbol.params.push(var.to_owned());
+        }
         if code.ends_with('{') {
             symbol.end_line = self.close();
         }
@@ -523,6 +531,19 @@ test "sends" @smoke @mail {
         assert_eq!(outline.symbols[5].detail, "@smoke @mail");
         let test = &outline.symbols[5];
         assert_eq!(&lines[test.line][test.name_range.0..test.name_range.1], "sends");
+    }
+
+    #[test]
+    fn a_data_driven_tests_row_is_its_parameter() {
+        let outline = Outline::read(
+            "test \"as ${u.name}\" @smoke for u in file json \"users.json\" {\n  type \"${u.name}\"\n}\ntest \"for all\" {\n}\n",
+        );
+        let (rows, plain) = (&outline.symbols[0], &outline.symbols[1]);
+        assert_eq!((rows.kind, rows.name.as_str(), rows.end_line), (Kind::Test, "as ${u.name}", 2));
+        assert_eq!(rows.detail, "@smoke for u in file json \"users.json\"");
+        assert_eq!(rows.params, ["u"]);
+        assert_eq!((plain.name.as_str(), plain.detail.as_str()), ("for all", ""));
+        assert!(plain.params.is_empty());
     }
 
     #[test]

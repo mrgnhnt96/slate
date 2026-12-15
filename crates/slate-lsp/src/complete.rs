@@ -13,6 +13,11 @@ use crate::{find, text};
 /// What a line can start with at the top of a file.
 const TOP: &[(&str, &str, &str)] = &[
     ("test", "test \"${1:name}\" {\n\t$0\n}", "a test"),
+    (
+        "test for",
+        "test \"${1:name} \\${${2:row}.${3:id}}\" for ${2:row} in ${4:file json \"rows.json\"} {\n\t$0\n}",
+        "a test played once per row of data",
+    ),
     ("app", "app ${1:name} {\n\trun \"${2:path}\"\n}", "the app to drive"),
     ("fn", "fn ${1:name}(${2}) {\n\t$0\n}", "a function tests call"),
     ("screen", "screen ${1:name} = ${2:#id} {\n\t${3:field} = ${4:selector}\n}", "a screen's selectors by name"),
@@ -406,7 +411,7 @@ mod tests {
         assert!(labels(10, None).contains(&"wait for".to_owned()));
         assert!(labels(10, None).contains(&"if".to_owned()) && labels(7, None).contains(&"if else".to_owned()));
         assert!(labels(10, None).contains(&"send".to_owned()));
-        assert_eq!(labels(17, None), ["test", "app", "fn", "screen", "alias", "import"]);
+        assert_eq!(labels(17, None), ["test", "test for", "app", "fn", "screen", "alias", "import"]);
     }
 
     #[test]
@@ -470,6 +475,19 @@ mod tests {
         assert_eq!(labels(7, at(7, "type")), None);
         let item = hole(file, 5, at(5, "}"), &run, &[]).unwrap().pop().unwrap();
         assert_eq!(item.detail.as_deref(), Some("run variable: Who"));
+    }
+
+    #[test]
+    fn a_data_driven_tests_name_and_lines_take_its_row() {
+        let file = "test \"as ${}\" for user in [1] {\n  type \"${}\"\n}\n";
+        let labels = |line: usize| {
+            let byte = file.lines().nth(line).unwrap().find("${").unwrap() + 2;
+            hole(file, line, byte, &[], &[]).map(|items| items.into_iter().map(|item| item.label).collect::<Vec<_>>())
+        };
+        assert_eq!(labels(0), Some(vec!["user".to_owned()]));
+        assert_eq!(labels(1), Some(vec!["user".to_owned()]));
+        let snippet = TOP.iter().find(|(label, ..)| *label == "test for").unwrap().1;
+        assert!(snippet.contains(r"\${${2:row}") && snippet.contains("for ${2:row} in"), "{snippet}");
     }
 
     #[test]
