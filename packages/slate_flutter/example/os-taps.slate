@@ -1,8 +1,10 @@
 // Touches the phone's OS sends, not the app's server: real taps, long
-// presses and swipes from `adb shell input` on Android. The app's server
-// does no click or drag, so those go to the OS without `like a finger`.
+// presses and swipes from `adb shell input` on Android and `idb ui` on the
+// iOS simulator. The app's server does no click or drag, so those go to the
+// OS without `like a finger`.
 //
 //   slate connect --android dev.slate.slate_flutter_example --as phone
+//   slate connect --simulator dev.slate.slateFlutterExample --as phone
 //   slate drive --to phone --steps packages/slate_flutter/example/os-taps.slate --out run
 
 test "taps, long presses and swipes like a finger" @phone {

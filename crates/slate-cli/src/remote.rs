@@ -234,7 +234,7 @@ pub fn check_form(info: &Info, step: &Step, touch: bool) -> Result<(), Problem> 
             return Ok(());
         }
         return Err(Problem::error(format!(
-            "{} goes to the phone's OS: it needs a connection made with slate connect --android",
+            "{} goes to the phone's OS: it needs a connection made with slate connect --android or --simulator",
             step.describe()
         )));
     }
@@ -272,7 +272,7 @@ pub fn play_step(client: &Client, info: &Info, step: &Step, out: &Path) -> Resul
         _ if step.os() => {
             let os = client.touch().ok_or_else(|| {
                 Problem::error(format!(
-                    "{} needs a phone connection made with slate connect --android",
+                    "{} needs a phone connection made with slate connect --android or --simulator",
                     step.describe()
                 ))
             })?;
