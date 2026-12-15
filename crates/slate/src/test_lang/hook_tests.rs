@@ -150,16 +150,20 @@ fn a_test_or_hook_can_t_set_a_before_all_variable_again_but_a_function_can() {
     let found = said("before all {\n  let user = 1\n}\ntest \"t\" {\n  let user = 2\n}\n");
     assert_eq!(
         found,
-        ["5:7: `user` is set in the before all block (line 1), and the tests only read it; call the variable something else"]
+        [
+            "5:7: `user` is set in the before all block (line 1), and the tests only read it; call the variable something else"
+        ]
     );
     let found = said("test \"t\" {\n  for token in [1] {\n  }\n}\n");
     assert!(
-        found[0].starts_with("2:7: `token` is set in global.slate's before all block (line 1), and the tests only read it"),
+        found[0]
+            .starts_with("2:7: `token` is set in global.slate's before all block (line 1), and the tests only read it"),
         "{found:?}"
     );
     let found = said("before all {\n  let token = 2\n}\n");
     assert!(found[0].starts_with("2:7: `token` is set in global.slate's"), "{found:?}");
-    let found = said("fn f() {\n  return 1\n}\nafter each {\n  if test.status == \"failed\" {\n    let token = f()\n  }\n}\n");
+    let found =
+        said("fn f() {\n  return 1\n}\nafter each {\n  if test.status == \"failed\" {\n    let token = f()\n  }\n}\n");
     assert!(found[0].starts_with("6:9: `token` is set in global.slate's"), "{found:?}");
 
     // A function plays with its own variables.

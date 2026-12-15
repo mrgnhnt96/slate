@@ -1205,9 +1205,13 @@ impl<'a> Reader<'a> {
             self.errors.push(self.line_error(line, message));
         }
         let lets = match when {
-            When::BeforeAll => {
-                ctx.names.all().iter().filter(|name| !self.kept.iter().any(|kept| kept.name == **name)).cloned().collect()
-            }
+            When::BeforeAll => ctx
+                .names
+                .all()
+                .iter()
+                .filter(|name| !self.kept.iter().any(|kept| kept.name == **name))
+                .cloned()
+                .collect(),
             _ => Vec::new(),
         };
         Some(Hook { when, line, lines, from: None, global: false, lets })
