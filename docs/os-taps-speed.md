@@ -41,15 +41,15 @@ Back and Home run last, because they take the app out of the front. The taps lan
 
 ## What each number includes
 
-The bench times each call on the Mac with a monotonic clock, around the same calls a step `like a finger` makes (`crates/slate-cli/src/touch.rs`). A time is everything the call costs: starting the `adb`, `idb` or `xcrun` process it runs, the round trip to the device and back, the device's own work, and the gesture's own length. The tables give the gesture's own length separately, under the measure that has one.
+The bench times each call on the Mac with a monotonic clock, around the same calls a step `like a finger` makes (`crates/slate-cli/src/touch.rs`). A time is everything the call costs: starting the `adb`, `idb` or `xcrun` process it runs (or, on a simulator, the gRPC call to its companion), the round trip to the device and back, the device's own work, and the gesture's own length. The tables give the gesture's own length separately, under the measure that has one.
 
 | Measure | What's timed | The gesture's own length |
 | --- | --- | --- |
-| Connect | A new connection until its first answer from the device: the screen's size, which every gesture needs before slate can send it. On a simulator this includes finding its udid with `xcrun simctl list devices`, and on Android, since slate's injector, starting the injector. | none |
+| Connect | A new connection until its first answer from the device: the screen's size, which every gesture needs before slate can send it. On a simulator this includes reaching its `idb_companion` (starting one when idb runs none for it) and finding its udid with `xcrun simctl list devices` when it isn't given by its udid, and on Android, since slate's injector, starting the injector. | none |
 | First tap | The first tap on the connection timed first. | none: a tap presses and lifts at once |
 | Tap | A tap, on a connection already in use. | none |
 | Swipe | A swipe sideways. | 100 ms, `--swipe-ms` |
-| Screen read | Reading the OS's screen, as `tap os` does: `uiautomator dump` on Android, `idb ui describe-all` on iOS. | none |
+| Screen read | Reading the OS's screen, as `tap os` does: `uiautomator dump` on Android, the companion's accessibility read (what `idb ui describe-all` prints) on iOS. | none |
 | Screen size | Reading the screen's size, which slate does before every tap, swipe, drag and scroll in a step. | none |
 | Back | `KEYCODE_BACK` on Android. On iOS, a screen size read and then a swipe in from the left edge. | 0 on Android, 300 ms on iOS |
 | Home | The Home button. | none |
@@ -85,8 +85,20 @@ iPhone 17, iOS 26.5, 402x874 points, slim boot. Xcode 27.3, idb_companion built 
 |---|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
 | 2026-12-15 | d5dff52 | idb ui, an idb process a touch | 779 (260) | 748 | 225 / 238 | 369 / 405 | 157 / 170 | 130 / 140 | 732 / 769 | 218 / 240 |
 | 2026-12-15 | d5dff52 | idb ui, an idb process a touch | 254 (251) | 214 | 223 / 246 | 383 / 427 | 160 / 177 | 129 / 152 | 780 / 813 | 226 / 252 |
+| 2026-12-15 | 5144f09 | idb_companion over gRPC, one connection a run | 155 (155) | 321 | 92 / 107 | 215 / 226 | 28 / 57 | 3.7 / 8.4 | 463 / 484 | 86 / 88 |
+| 2026-12-15 | 5144f09 | idb_companion over gRPC, one connection a run | 142 (154) | 322 | 98 / 110 | 220 / 230 | 35 / 61 | 6.2 / 10 | 463 / 487 | 84 / 87 |
+| 2026-12-15 | 5144f09 | idb_companion over gRPC, idb's own companion | 5.0 (5.9) | 318 | 97 / 107 | 218 / 228 | 33 / 65 | 5.0 / 10 | 462 / 489 | 86 / 88 |
+| 2026-12-15 | 5144f09 | idb ui, an idb process a touch (`SLATE_IDB=cli`) | 249 (249) | 215 | 220 / 247 | 355 / 426 | 159 / 171 | 130 / 139 | 734 / 779 | 217 / 243 |
 
-Both rows are the baseline. The first was idb's first use since the simulator booted, and its first connection and first tap each took about half a second more than the second row's. The other measures agree within 10%.
+The first two rows are the baseline. The first was idb's first use since the simulator booted, and its first connection and first tap each took about half a second more than the second row's. The other measures agree within 10%.
+
+The other four are after slate talks to the companion itself, over gRPC on its socket, with one connection kept for the run (`crates/slate-cli/src/touch/simulator.rs`). They were run one after another with `--keep-app`:
+
+- **Rows 3 and 4:** idb ran no companion for the simulator, so slate started its own at each connection and stopped it when the connection ended. Starting it and waiting for its socket is most of the 150 ms Connect. The device was given by its udid, so `simctl` wasn't asked.
+- **Row 5:** idb's own companion was running (`idb describe` had started it), and slate used it. Connect is then one call on an open socket.
+- **Row 6:** `SLATE_IDB=cli` asked for the idb command, which is still the way in when the companion can't be reached. It matches the baseline.
+
+Over the companion, the screen's size takes 4 to 6 ms instead of 130 ms, and the OS's screen takes about 30 ms instead of 160 ms. A tap takes about 95 ms and Home about 85 ms. Nearly all of that is the companion's own HID work, because the screen-size round trip shows the gRPC call itself costs about 5 ms. Back is a screen-size read plus a 300 ms swipe. The first tap on a connection takes about 320 ms, whoever started the companion.
 
 ## Where a tap's time goes
 
@@ -102,8 +114,8 @@ These were timed by hand at the baseline, 15 runs each, p50, on the same devices
 | `xcrun simctl list devices -j` | 141 ms |
 
 - **Android:** adb itself costs about 17 ms a call. The rest of a 90 ms tap is `input`, which starts a Java process on the device for each command: a second tap in the same shell adds about 65 ms. slate's injector, which stays running on the device and injects every touch, removed both: a tap is now about 5 ms, the rest of the round trip through `adb forward`.
-- **Simulator:** starting idb's Python command line costs about 127 ms before it does anything, and reaching the companion and tapping costs the other 95 ms. A connection to the companion kept for the whole run would remove the start-up on every touch. Each new connection also asks `simctl` for the udid, which takes 141 ms.
-- **Every tap, swipe, drag and scroll in a step** reads the screen's size first: about 130 ms on the simulator, on top of the tap itself. On Android it was 20 to 40 ms with `dumpsys`; the injector answers in 1 or 2 ms.
+- **Simulator:** starting idb's Python command line costs about 127 ms before it does anything, and reaching the companion and tapping costs the other 95 ms. Each new connection also asks `simctl` for the udid, which takes 141 ms. slate's one gRPC connection to the companion for the run removed the start-up, and `simctl` is asked only for a name or `booted`: a tap is now about 95 ms, almost all of it the companion's, and the screen's size about 5 ms.
+- **Every tap, swipe, drag and scroll in a step** reads the screen's size first: about 130 ms on the simulator with `idb describe` (about 5 ms over the companion), on top of the tap itself. On Android it was 20 to 40 ms with `dumpsys`; the injector answers in 1 or 2 ms.
 
 ## Compared with quill
 
