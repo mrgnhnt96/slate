@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Proves slate drives apps through their own servers: the slate_flutter
-# example on an Android phone or emulator (debug and release builds) and an
-# iOS simulator (debug: Flutter builds no release apps for the simulator),
-# and the GPUI hello example built for release on this Mac.
+# example on an Android phone or emulator and an iOS simulator (debug and
+# release builds; the simulator's release app comes from
+# scripts/ios-sim-release.sh, as Flutter builds none), and the GPUI hello
+# example built for release on this Mac.
 #
 # For each app it checks that
 #   - a release build launched normally opens no port and prints nothing
-#     (a debug one serves and prints its line);
+#     (a debug one serves and prints its line); on the simulator, also with
+#     SLATE_PORT and no token, and with a malformed token it prints why;
 #   - launched by `slate connect` with a token, slate reads the tree, presses,
 #     long-presses, focuses and types, scrolls and shoots by node;
 #   - a wrong token and no token get 401;
@@ -80,8 +82,28 @@ expect_field() {
   echo "  $id $key: $got"
 }
 
+connection_field() {
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$SLATE_HOME/connections/$1.json" "$2"
+}
+
 port_of() {
-  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["port"])' "$SLATE_HOME/connections/$1.json"
+  connection_field "$1" port
+}
+
+# The build mode a connection's app reports in GET /info.
+mode_of() {
+  curl -s -m 5 -H "Authorization: Bearer $(connection_field "$1" token)" "http://127.0.0.1:$(port_of "$1")/info" \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["mode"])'
+}
+
+# Launches the simulator app with SIMCTL_CHILD_ variables and prints the
+# ports its process listens on, none when it doesn't serve.
+simulator_listens() {
+  local pid
+  pid="$(env "$@" xcrun simctl launch --terminate-running-process "$device" "$bundle" | awk '{ print $NF }')"
+  sleep 3
+  kill -0 "$pid" 2> /dev/null || fail "the app quit on its own (launched with ${*:-no variables})"
+  lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN 2> /dev/null || true
 }
 
 # Requests with a token slate never made, and with none, get 401.
@@ -172,7 +194,35 @@ if [ "$simulator" = 1 ]; then
   "$slate" connect --simulator "$bundle" --device "$device" --as simulator
   drive_flutter simulator "$dir" --simulator "$bundle" --device "$device"
   "$slate" disconnect --as simulator
-  echo "  (release: Flutter builds no release apps for the simulator; see docs/protocol.md#limits)"
+
+  # Flutter builds no release app for the simulator; this script converts
+  # the iPhone one. A release build logs `print` to the unified log only.
+  dir="$out/simulator-release"
+  rm -rf "$dir" && mkdir -p "$dir"
+  echo "iOS simulator release ($device):"
+  "$root/scripts/ios-sim-release.sh" --simulator "$device" > "$dir/build.log" 2>&1 \
+    || fail "scripts/ios-sim-release.sh: $dir/build.log"
+  since="$(date '+%Y-%m-%d %H:%M:%S')"
+  listening="$(simulator_listens)"
+  [ -z "$listening" ] || fail "a release build launched without a token listens: $listening"
+  listening="$(simulator_listens SIMCTL_CHILD_SLATE_PORT=7600)"
+  [ -z "$listening" ] || fail "a release build launched with SLATE_PORT and no token listens: $listening"
+  listening="$(simulator_listens SIMCTL_CHILD_SLATE_TOKEN=short SIMCTL_CHILD_SLATE_PORT=7600)"
+  [ -z "$listening" ] || fail "a release build launched with a malformed token listens: $listening"
+  sleep 1
+  xcrun simctl spawn "$device" log show --start "$since" --style compact \
+    --predicate 'process == "Runner" AND eventMessage CONTAINS "slate: "' > "$dir/launches.log"
+  lines="$(grep -c 'slate: ' "$dir/launches.log" || true)"
+  grep -q 'slate: not serving: SLATE_TOKEN must be' "$dir/launches.log" && [ "$lines" = 1 ] \
+    || fail "the launches without a token printed a slate line, or the malformed token didn't say why: $dir/launches.log"
+  echo "  launched normally, and with SLATE_PORT only: no port, no slate line"
+  echo "  a malformed token: no port, and $(sed -n 's/.*\(slate: .*\)/\1/p' "$dir/launches.log")"
+
+  "$slate" connect --simulator "$bundle" --device "$device" --as simulator-release
+  [ "$(mode_of simulator-release)" = release ] || fail "GET /info doesn't say release"
+  echo "  GET /info: mode release"
+  drive_flutter simulator-release "$dir" --simulator "$bundle" --device "$device"
+  "$slate" disconnect --as simulator-release
 fi
 
 if [ "$mac" = 1 ]; then
