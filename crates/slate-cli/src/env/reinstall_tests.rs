@@ -4,6 +4,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -242,7 +243,7 @@ fn a_real_iphone_with_no_build_is_refused_and_nothing_is_deleted() {
     let client = Client::new(app.port, TOKEN);
     let mut tools = Script::new(|_, _| Ok(String::new()));
     let calls = tools.calls.clone();
-    let mut setup = setup(&env, Target::Iphone, &client, &mut tools);
+    let mut setup = setup(&env, iphone(Some(7528)), &client, &mut tools);
     let link = iphone_link(Some(7528));
     let record = permissions(&mut setup, base(&env), false, &link, Path::new("/nowhere")).unwrap();
     assert_eq!(*calls.lock().unwrap(), Vec::<String>::new());
@@ -250,6 +251,10 @@ fn a_real_iphone_with_no_build_is_refused_and_nothing_is_deleted() {
         record.not_applied[0].reason,
         "a real iPhone has no tool to reset it, and a reinstall on a real iPhone needs build"
     );
+}
+
+fn iphone(device_port: Option<u16>) -> Target {
+    Target::Iphone { udid: "U1".into(), bundle: APP.into(), device_port }
 }
 
 fn iphone_link(device_port: Option<u16>) -> Link {
@@ -275,7 +280,7 @@ fn a_real_iphone_installs_the_envs_build_and_launches_it_on_its_port() {
         })
     };
     let calls = tools.calls.clone();
-    let mut setup = setup(&env, Target::Iphone, &client, &mut tools);
+    let mut setup = setup(&env, iphone(Some(7528)), &client, &mut tools);
     let record = permissions(&mut setup, base(&env), false, &iphone_link(Some(7528)), Path::new("/nowhere")).unwrap();
     let calls = calls.lock().unwrap();
     assert_eq!(
@@ -309,7 +314,7 @@ fn a_phone_connection_that_never_said_its_port_is_refused_before_anything_is_del
     let client = Client::new(app.port, TOKEN);
     let mut tools = Script::new(|_, _| Ok(String::new()));
     let calls = tools.calls.clone();
-    let mut setup = setup(&env, Target::Iphone, &client, &mut tools);
+    let mut setup = setup(&env, iphone(None), &client, &mut tools);
     let Err(exit) = permissions(&mut setup, base(&env), false, &iphone_link(None), Path::new("/nowhere")) else {
         panic!("reinstalled with no port to launch on");
     };

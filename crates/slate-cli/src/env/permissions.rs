@@ -71,9 +71,14 @@ pub enum Target {
         device: String,
         bundle: String,
     },
-    /// A real iPhone: no OS tool, so only a prompt the app shows moves a
-    /// permission, answered with `tap_os` over the accessibility daemon.
-    Iphone,
+    /// A real iPhone: no OS tool to reset a permission. `device_port` is
+    /// the port the app serves on in the phone, which a launch gives it:
+    /// `None` on a connection saved before Slate kept it.
+    Iphone {
+        udid: String,
+        bundle: String,
+        device_port: Option<u16>,
+    },
     Mac {
         bundle: String,
     },
@@ -96,7 +101,9 @@ impl Target {
             Link::Simulator { device, bundle, .. } => {
                 Target::Simulator { device: device.clone(), bundle: bundle.clone() }
             }
-            Link::Ios { .. } => Target::Iphone,
+            Link::Ios { udid, bundle, device_port, .. } => {
+                Target::Iphone { udid: udid.clone(), bundle: bundle.clone(), device_port: *device_port }
+            }
             Link::Mac { .. } => Target::Mac { bundle: app.to_owned() },
         })
     }
@@ -356,7 +363,7 @@ fn route(target: &Target, permission: Permission, wanted: State, is: &Is, grant:
             }
             Route::Move { reset, then: forward(wanted) }
         }
-        Target::Iphone => {
+        Target::Iphone { .. } => {
             if reset {
                 return Route::Reinstall("a real iPhone has no tool to reset it".into());
             }
@@ -482,7 +489,7 @@ pub fn reset_commands(target: &Target, permission: Permission, then: Then, read:
                 commands.push(("tccutil", strings(&["reset", service, bundle])));
             }
         }
-        Target::Iphone => {}
+        Target::Iphone { .. } => {}
     }
     commands
 }
@@ -495,7 +502,7 @@ fn reset_how(target: &Target, then: Then) -> &'static str {
         (Target::Android { .. }, _) => "pm revoke",
         (Target::Simulator { .. }, _) => "simctl privacy reset",
         (Target::Mac { .. }, _) => "tccutil reset",
-        (Target::Iphone, _) => "",
+        (Target::Iphone { .. }, _) => "",
     }
 }
 
@@ -702,14 +709,15 @@ impl Setup<'_> {
         let (program, args) = match &self.target {
             Target::Android { serial, package, .. } => ("adb", adb(serial, &["shell", "am", "force-stop", package])),
             Target::Simulator { device, bundle } => ("xcrun", strings(&["simctl", "terminate", device, bundle])),
-            Target::Iphone | Target::Mac { .. } => return,
+            Target::Iphone { .. } | Target::Mac { .. } => return,
         };
         let _ = self.tools.run(program, &args, &[]);
     }
 
     /// Launches the app again with the connection's token (and, on the
-    /// simulator, port), and waits for its server. Android's port forward
-    /// outlives the app.
+    /// simulator, the Mac port; on a real iPhone, the phone's), stopping it
+    /// first where it runs, and waits for its server. Android's port forward
+    /// and iproxy outlive the app.
     pub(super) fn launch(&mut self) -> Result<(), Exit> {
         match &self.target {
             Target::Android { serial, package, .. } => {
@@ -758,7 +766,31 @@ impl Setup<'_> {
                     .run("xcrun", &strings(&["simctl", "launch", "--terminate-running-process", device, bundle]), &env)
                     .map_err(Exit::connect)?;
             }
-            Target::Iphone | Target::Mac { .. } => return Ok(()),
+            Target::Iphone { udid, bundle, device_port } => {
+                let Some(device_port) = device_port else {
+                    return Err(Exit::connect(
+                        "the connection doesn't say which port the app serves on the phone, so setup can't launch \
+                         it again: slate connect again",
+                    ));
+                };
+                let env = json!({ ENV_TOKEN: self.token, ENV_PORT: device_port.to_string() }).to_string();
+                let args = strings(&[
+                    "devicectl",
+                    "device",
+                    "process",
+                    "launch",
+                    "--device",
+                    udid,
+                    "--terminate-existing",
+                    "-e",
+                    &env,
+                    bundle,
+                ]);
+                self.tools
+                    .run("xcrun", &args, &[])
+                    .map_err(|why| Exit::connect(format!("launching {bundle}: {why}")))?;
+            }
+            Target::Mac { .. } => return Ok(()),
         }
         crate::connect::wait_for_info(self.client, LAUNCH_TIMEOUT)
             .map(|_| ())
@@ -795,11 +827,6 @@ pub fn ensure(env: &Environment, connection: &Connection, path: &std::path::Path
         port: connection.port,
         settle: slate::steps::OS_SETTLE,
     };
-    if ready.installed {
-        // Installing over the app stops it.
-        let device_port = super::reinstall::device_port(&connection.link, "installing the build")?;
-        super::reinstall::launch(&mut setup, &connection.link, device_port)?;
-    }
     let keep = super::reinstall::keep_dir(path);
     let record = super::reinstall::permissions(&mut setup, base, ready.installed, &connection.link, &keep)?;
     record.write(path).map_err(Exit::config)?;

@@ -186,31 +186,35 @@ fn the_simulator_resets_what_simctl_privacy_has_and_needs_a_reinstall_for_the_re
     assert_eq!(plan[&Microphone], moves(true, Then::Ask(Answer::Allow)));
 }
 
+fn iphone(device_port: Option<u16>) -> Target {
+    Target::Iphone { udid: "U1".into(), bundle: "com.example.app".into(), device_port }
+}
+
 #[test]
-fn a_real_iphone_answers_the_prompt_from_not_asked_and_reinstalls_for_the_rest() {
+fn a_real_iphone_goes_forward_from_not_asked_through_the_prompt_and_reinstalls_to_go_back() {
     let now = read(&[
         (Camera, "granted"),
         (Photos, "not-asked"),
-        (Notifications, "not-asked"),
         (Location, "not-asked"),
-        (Contacts, "not-asked"),
+        (Microphone, "not-asked"),
+        (Notifications, "not-asked"),
     ]);
     let plan = plan(
-        &Target::Iphone,
+        &iphone(Some(7528)),
         &wanted(&[
             (Camera, NotAsked),
             (Photos, Limited),
-            (Notifications, Provisional),
             (Location, Denied),
-            (Contacts, Granted),
+            (Microphone, Granted),
+            (Notifications, Provisional),
         ]),
         &now,
     );
     assert_eq!(plan[&Camera], Route::Reinstall("a real iPhone has no tool to reset it".into()));
     assert_eq!(plan[&Photos], moves(false, Then::Ask(Answer::Limit)));
-    assert_eq!(plan[&Notifications], moves(false, Then::Ask(Answer::Provisional)));
     assert_eq!(plan[&Location], moves(false, Then::Ask(Answer::Deny)));
-    assert_eq!(plan[&Contacts], moves(false, Then::Ask(Answer::Allow)));
+    assert_eq!(plan[&Microphone], moves(false, Then::Ask(Answer::Allow)));
+    assert_eq!(plan[&Notifications], moves(false, Then::Ask(Answer::Provisional)));
 }
 
 #[test]
@@ -335,7 +339,7 @@ fn ios_and_the_mac_reset_with_their_own_tools() {
         lines(reset_commands(&mac, Contacts, Then::Nothing, &Read::default())),
         ["tccutil reset AddressBook com.example.app"]
     );
-    assert!(reset_commands(&Target::Iphone, Camera, Then::Nothing, &Read::default()).is_empty());
+    assert!(reset_commands(&iphone(Some(7528)), Camera, Then::Nothing, &Read::default()).is_empty());
 }
 
 #[test]
@@ -636,6 +640,58 @@ fn simulator_setup_resets_photos_asks_and_says_what_needs_a_reinstall() {
         "env setup: not applied, so no test ran:\n  bluetooth: wanted not-asked, is granted: simctl privacy has no \
          bluetooth service to reset it, and reinstall is never"
     );
+}
+
+#[test]
+fn a_real_iphone_asks_and_taps_the_prompt_and_relaunches_the_app_on_its_port() {
+    let env = env("{ ios = \"U1\" }", "{ notifications = \"denied\" }", "never");
+    let states = Arc::new(Mutex::new(json!({"notifications": {"state": "not-asked"}})));
+    let app = {
+        let states = states.clone();
+        Fake::start(move |request| match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/info") => Reply::json(200, fake::info(&[])),
+            ("GET", "/permissions") => Reply::json(200, json!({"permissions": *states.lock().unwrap()})),
+            ("POST", "/permissions") => {
+                states.lock().unwrap()["notifications"] = json!({"state": "denied"});
+                Reply::json(200, json!({"permissions": {"notifications": {"state": "denied"}}}))
+            }
+            _ => Reply::error(404, "no_endpoint", "no such endpoint"),
+        })
+    };
+    let (touch, idb) = touches::simulator();
+    let client = Client::new(app.port, TOKEN).with_touch(Arc::new(touch));
+    let mut tools = Device::default();
+    let calls = tools.calls.clone();
+    let mut setup = Setup {
+        env: &env,
+        target: iphone(Some(7528)),
+        client: &client,
+        tools: &mut tools,
+        token: TOKEN,
+        port: app.port,
+        settle: Duration::ZERO,
+    };
+    let record = setup.up(base(&env)).unwrap();
+    assert_eq!(record.permissions[&Notifications].how, "app request, tapped Don't Allow");
+    assert_eq!(record.not_applied, []);
+    let taps: Vec<String> = touches::ui(&idb).into_iter().filter(|call| call.starts_with("idb ui tap")).collect();
+    assert_eq!(taps, ["idb ui tap 131 492"]);
+    assert_eq!(*calls.lock().unwrap(), Vec::<String>::new(), "nothing to reset on a phone");
+
+    setup.launch().unwrap();
+    let calls = calls.lock().unwrap();
+    assert!(
+        calls[0].starts_with("xcrun devicectl device process launch --device U1 --terminate-existing -e {")
+            && calls[0].contains(r#""SLATE_PORT":"7528""#)
+            && calls[0].contains(&format!(r#""SLATE_TOKEN":"{TOKEN}""#))
+            && calls[0].ends_with("com.example.app"),
+        "{}",
+        calls[0]
+    );
+
+    setup.target = iphone(None);
+    let refused = setup.launch().unwrap_err();
+    assert!(refused.message.contains("slate connect again"), "{}", refused.message);
 }
 
 #[test]
