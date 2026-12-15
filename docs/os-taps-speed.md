@@ -26,7 +26,7 @@ To bench a device with whatever app is in front, run the command yourself:
 slate bench os-taps --device emulator-5554 --json android.json
 ```
 
-`--device` takes an Android serial as `adb devices` lists it, a real iPhone's udid, or a simulator's udid, name or `booted`. A udid in a phone's own form (8 and 16 hex digits, or 40) is benched as a real iPhone, a serial `adb devices` lists as ready as Android, and anything else as a simulator. On a real iPhone the screen read is left out: slate can't read one's screen yet. `slate bench os-taps --help` lists the rest:
+`--device` takes an Android serial as `adb devices` lists it, a real iPhone's udid, or a simulator's udid, name or `booted`. A udid in a phone's own form (8 and 16 hex digits, or 40) is benched as a real iPhone, a serial `adb devices` lists as ready as Android, and anything else as a simulator. `slate bench os-taps --help` lists the rest:
 
 | Flag | Default | What it does |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ The bench times each call on the Mac with a monotonic clock, around the same cal
 | First tap | The first tap on the connection timed first. | none: a tap presses and lifts at once |
 | Tap | A tap, on a connection already in use. | none |
 | Swipe | A swipe sideways. | 100 ms, `--swipe-ms` |
-| Screen read | Reading the OS's screen, as `tap os` does: `uiautomator dump` on Android, the companion's accessibility read (what `idb ui describe-all` prints) on a simulator. Not on a real iPhone yet. | none |
+| Screen read | Reading the OS's screen, as `tap os` does: `uiautomator dump` on Android, the companion's accessibility read (what `idb ui describe-all` prints) on a simulator, and on a real iPhone a walk of the frontmost app's accessibility tree through the accessibility daemon (`remoteAXService`), a request an element, sent a level of the tree at a time. | none |
 | Screen size | Reading the screen's size, which slate does before every tap, swipe, drag and scroll in a step. | none |
 | Back | `KEYCODE_BACK` on Android. On iOS, a screen size read and then a swipe in from the left edge. | 0 on Android, 300 ms on iOS |
 | Home | The Home button. | none |
@@ -110,10 +110,12 @@ iPhone 16 Pro, iOS 27.3, 402x874 points, on USB with Auto-Lock off. pymobiledevi
 | 2026-12-15 | 0498247+ | CoreDevice HID through uv, a worker for the run | 2811 (2399) | 122 | 128 / 135 | 180 / 191 | – | 76 / 84 | 460 / 483 | 496 / 505 |
 | 2026-12-15 | e42d480 | CoreDevice HID, a worker kept warm between runs | 1698 (12) | 61 | 62 / 89 | 113 / 118 | – | 9.3 / 12 | 335 / 340 | 52 / 52 |
 | 2026-12-15 | e42d480 | CoreDevice HID, a worker kept warm between runs | 5.5 (13) | 56 | 59 / 65 | 116 / 120 | – | 7.8 / 13 | 333 / 354 | 51 / 52 |
+| 2026-12-15 | 7a5ceb0+ | CoreDevice HID, a worker kept warm; screen read a request at a time | 2837 (45) | 186 | 143 / 316 | 234 / 345 | 519 / 934 | 31 / 46 | 441 / 490 | 52 / 53 |
+| 2026-12-15 | 7a5ceb0+ | CoreDevice HID, a worker kept warm; screen read a level at a time | 4766 (52) | 213 | 124 / 255 | 184 / 349 | 311 / 545 | 34 / 51 | 426 / 478 | 52 / 53 |
 
 The first row is the baseline: the route as it was, timed with the bench's iPhone support on top (hence the `+`). Every connection started `uv run` with pymobiledevice3, which built its environment, started Python, opened a tunnel and a touch session, after `devicectl` had read the phone's iOS version and checked the developer disk image.
 
-The last two rows are after the worker is kept warm. The first is cold, run by the script straight after `slate procs --clean`; the second ran right after it, and found the worker running. Now:
+The next two rows are after the worker is kept warm. The first is cold, run by the script straight after `slate procs --clean`; the second ran right after it, and found the worker running. Now:
 
 - **The environment is installed once.** slate installs the pinned pymobiledevice3 with `uv` into `~/.slate/iphone` the first time, which makes that connection 8.7 s with Python's download, or 5.9 s when uv already has Python and the packages and runs the worker from it, so a cold start no longer pays uv's 220 ms of set-up.
 - **The worker checks the phone itself.** It reads the iOS version from the tunnel's handshake and asks the phone whether the developer disk image is mounted, which takes 50 ms. `devicectl`, which took 270 ms to 1.1 s, runs only when the image isn't mounted, as after the phone restarts.
@@ -122,6 +124,14 @@ The last two rows are after the worker is kept warm. The first is cold, run by t
 - **Tap** went from 128 to about 60 ms, of which 50 ms is the finger held down. Every tap asks how SpringBoard is turned first; the worker now keeps one SpringBoard connection open, so that costs about 10 ms, not 80. Screen size, which is that question alone, went from 76 to 8 or 9 ms.
 - **Swipe** went from 180 to about 115 ms, of which 100 is the swipe itself, and **Back** from 460 to about 335, of which 300 is its edge swipe.
 - **Home** went from 496 to 52 ms, of which 50 is the press: the worker keeps the button service open, where it opened it, and waited 100 ms before closing it, for each press. The first press of a worker still opens it: 407 ms.
+
+The last two rows time the screen read, both on Settings' first page (13 elements with a label), each cold, after `slate procs --clean`. The worker walks the tree of the app in front through `remoteAXService`, a request an element, and opens that session at its first read and closes it after 30 s without one. Its answers don't say which element they're for, but come back in the order asked:
+
+- **A request at a time** (the baseline): each element's attributes waited for before the next was asked for. A read took 519 ms at p50, 934 at p95.
+- **A level at a time**: every request for a level of the tree is sent, up to 64, before the first answer is waited for, and the answers are matched to the requests by their order; the elements are then put in reading order as before. A read went to 311 ms at p50, 545 at p95, with the same elements in the same order. Walked straight on the session, without the socket, the same page took 155 to 181 ms, against 562 to 935 a request at a time.
+- **The first read** opens the session: 1740 ms before, 1113 after.
+
+The other columns of those two rows are slower than the two before them: tap about 130 ms, not 60. That's not the screen read, which they don't use. Since then each tap also checks that the screen is on and unlocked before it touches; which part of the tap takes the extra time hasn't been measured yet.
 
 ## Where a tap's time goes
 
@@ -149,5 +159,5 @@ quill's own notes time almost none of its touches. What they give, beside this p
 | --- | --- | --- |
 | Simulator screen read | about 1 s | 157 ms |
 | Android screen read | about 2 to 3 s, with a reader that waits up to 2 s for the screen to go idle | 1132 ms, `uiautomator dump` |
-| Real iPhone screen read | about 3 to 9 s | not there yet |
+| Real iPhone screen read | about 3 to 9 s | 519 ms a request at a time; 311 a level at a time |
 | Real iPhone tap (iOS 27+) | a 50 ms contact plus one round trip to a worker that stays running, not timed | 128 ms; about 60 since the worker is kept warm |

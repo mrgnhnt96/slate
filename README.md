@@ -66,7 +66,7 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | `{"expect": {"node": "send", "is": "enabled"}}` | Checks a node once, now: a [check](#checks). Fails with what it saw instead. |
 | `{"click": {"node": "allow", "os": true}}` | `"os": true` on `click`, `long_press`, `scroll` or `drag` sends it as a real touch from the phone's OS instead of through the app ([touches the OS sends](#touches-the-os-sends)): a click is a tap (`count` taps, left button, no modifiers), a long press a swipe that doesn't move, a drag a swipe (default 300 ms), a scroll a swipe by `dx` and `dy` only. Only on an Android, simulator or iPhone connection, with `slate drive --to`. |
 | `"back"`, `"home"` | Presses the phone's Back or Home button. On iOS, which has no Back button, `back` swipes in from the left edge. Only on an Android, simulator or iPhone connection. |
-| `{"tap_os": "Allow"}`, `{"tap_os": {"label": "Allow", "timeout": 5000}}` | Taps something the phone's OS draws, which the app's tree never has, such as a permission prompt's button, found by its label on the OS's own screen ([OS labels](#tapping-what-the-os-draws-by-its-label)). Waits up to `timeout` ms (default 10 s) for it, then 1 s more for it to settle. Only on an Android or simulator connection: slate can't read a real iPhone's screen yet. |
+| `{"tap_os": "Allow"}`, `{"tap_os": {"label": "Allow", "timeout": 5000}}` | Taps something the phone's OS draws, which the app's tree never has, such as a permission prompt's button, found by its label on the OS's own screen ([OS labels](#tapping-what-the-os-draws-by-its-label)). Waits up to `timeout` ms (default 10 s) for it, then 1 s more for it to settle. Only on an Android, simulator or iPhone connection. |
 
 After each step Slate waits 50 ms and draws a frame, so the next click lands on what the window shows now.
 
@@ -639,7 +639,7 @@ On an iPhone with iOS 27 or later, slate sends touches through CoreDevice's HID 
 - Places are points on the screen as it's turned now, which slate turns upright and scales to the touchscreen's 0..65535.
 - `home` presses the Home button through the HID service.
 - A phone below iOS 27 is refused before anything starts, with its version: Apple opened the HID service to the Mac in iOS 27. Older phones need an XCUITest runner that slate doesn't have yet.
-- `tap os` doesn't work on an iPhone yet: slate can't read the phone's own screen, only the app's tree.
+- `tap os` reads the screen of the app in front through the phone's accessibility daemon (`remoteAXService`): about 0.2 s a read, and 1 to 2 s for the first, which opens the session. The worker closes it after 30 s without a read. Items inside a home-screen widget come with places inside the widget, not on the screen.
 - A debug or profile Flutter build asks, at its first launch after it's installed, to find devices on the local network (for Flutter's tools), and until someone answers, that prompt takes every touch. slate can't see it in the app's tree, so the steps fail as if the touches went nowhere. Answer it once on the phone, or drive a release build, which `slate connect --ios` launches with a token and which never asks.
 - When the worker fails, the step says why, with the end of its log, `~/.slate/connections/logs/iphone-hid-<udid>.log`. The next touch starts a new one.
 
@@ -676,7 +676,7 @@ Slate keeps a list of every process it starts for these touches: each `adb` and 
   ```
 
 - A pid is only signalled when the process holding it started when the entry says. A pid the OS has since handed to another program is never killed; its entry is just dropped.
-- A process kept warm between runs isn't stopped when its run ends. It stops once it has gone unused for its idle time (10 minutes by default), once its device is gone, or with `slate procs --clean`. Nothing is kept warm yet.
+- A process kept warm between runs isn't stopped when its run ends. It stops once it has gone unused for its idle time (10 minutes by default), once its device is gone, or with `slate procs --clean`. Today that's the iPhone's HID worker, which `slate procs` lists as kept warm.
 
 `slate procs` prints the list; `--json` prints the entries with `running` and `owner_running` added. `slate procs --clean` stops everything on the list, whoever started it:
 

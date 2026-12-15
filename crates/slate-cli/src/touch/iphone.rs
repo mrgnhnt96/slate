@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Element, Touch, Units, edge_swipe_back};
+use super::{Element, Frame, Touch, Units, edge_swipe_back};
 use crate::connect::Tools;
 use crate::procs;
 
@@ -234,10 +234,11 @@ impl Touch for Iphone {
         self.ask(json!({ "op": "button", "page": HOME.0, "code": HOME.1, "hold": 0.05 })).map(drop)
     }
 
+    /// The frontmost app's elements with a label, read through the
+    /// accessibility daemon, framed in points of the screen as it's turned.
     fn elements(&self) -> Result<Vec<Element>, String> {
-        Err("slate can't read a real iPhone's screen yet, so tap os doesn't work on one; \
-             tap the place like a finger instead"
-            .into())
+        let (answer, _) = self.ask(json!({ "op": "elements" }))?;
+        Ok(elements(&answer["elements"]))
     }
 }
 
@@ -286,6 +287,22 @@ impl Orientation {
 fn hid_place((x, y): (f64, f64), (width, height): (u32, u32)) -> [u32; 2] {
     let along = |at: f64, size: u32| (at / size as f64 * HID_MAX).round().clamp(0., HID_MAX) as u32;
     [along(x, width), along(y, height)]
+}
+
+/// The worker's elements, `{"label": ..., "frame": [x, y, width, height]}`,
+/// as slate's: one without a label or a whole frame is left out.
+fn elements(listed: &Value) -> Vec<Element> {
+    let listed = listed.as_array().map(Vec::as_slice).unwrap_or_default();
+    listed
+        .iter()
+        .filter_map(|element| {
+            let label = element["label"].as_str().filter(|label| !label.trim().is_empty())?;
+            let frame: Vec<f32> =
+                element["frame"].as_array()?.iter().filter_map(Value::as_f64).map(|n| n as f32).collect();
+            let [x, y, width, height] = frame[..] else { return None };
+            Some(Element { label: label.to_owned(), frame: Frame { x, y, width, height } })
+        })
+        .collect()
 }
 
 /// Why a phone on `version` can't be touched, when it's older than
@@ -340,7 +357,14 @@ impl Warm {
         }
         let log = log_path(udid);
         let device = procs::Device { kind: procs::Kind::Iphone, id: udid.to_owned() };
+        let version = worker_version();
         for entry in procs::warm(&device, SCRIPT) {
+            // One started from another worker's source doesn't know its
+            // requests: a new one takes over.
+            if !entry.command.contains(&version) {
+                procs::retire(&entry.id);
+                continue;
+            }
             match Self::reach(&socket, &entry.id, entry.pid, &log, REQUEST) {
                 Ok(found) => {
                     procs::used(&entry.id);
@@ -361,7 +385,9 @@ impl Warm {
         let _ = std::fs::remove_file(&socket);
         let idle = procs::IDLE.as_secs().to_string();
         let command: Vec<String> =
-            [python.as_path(), &script, Path::new(udid), &socket, Path::new(&idle)].map(path_text).to_vec();
+            [python.as_path(), &script, Path::new(udid), &socket, Path::new(&idle), Path::new(&version)]
+                .map(path_text)
+                .to_vec();
         let mut child = Command::new(&command[0])
             .args(&command[1..])
             .stdin(Stdio::null())
@@ -451,6 +477,15 @@ impl Drop for Warm {
             procs::used(id);
         }
     }
+}
+
+/// Which source a worker runs, as the last word of its command: a hash of
+/// [`WORKER`].
+fn worker_version() -> String {
+    let hash = WORKER
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    format!("worker-{hash:016x}")
 }
 
 /// Where the worker, its environment and its socket are kept:
@@ -600,6 +635,13 @@ mod tests {
             self.sent.lock().unwrap().push(request.clone());
             Ok(match self.fail {
                 Some(why) => json!({ "error": why }),
+                None if request["op"] == "elements" => json!({ "elements": [
+                    {"label": "Allow", "frame": [201, 470, 140, 44.5]},
+                    {"label": "  ", "frame": [0, 0, 10, 10]},
+                    {"label": "No frame"},
+                    {"label": "Half a frame", "frame": [1, 2]},
+                    {"frame": [0, 0, 402, 874]},
+                ]}),
                 None => json!({ "ok": true }),
             })
         }
@@ -679,6 +721,24 @@ mod tests {
         assert_eq!(*phone.starts.lock().unwrap(), 1, "one worker for every touch");
         assert!(phone.xcrun.lock().unwrap().is_empty(), "the worker checks the phone, not devicectl");
         assert_eq!(*phone.stops.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn reads_the_screen_through_the_worker() {
+        let phone = phone("27.3", 1, None);
+        let elements = phone.iphone.elements().unwrap();
+        let allow = Element { label: "Allow".into(), frame: Frame { x: 201., y: 470., width: 140., height: 44.5 } };
+        assert_eq!(elements, [allow], "one without a label or a whole frame is left out");
+        assert_eq!(sent(&phone), [json!({"op": "elements"})]);
+        let failing = phone_saying(vec![ready("27.3", 1)], "27.3", Some("TimeoutError: axauditd"));
+        assert_eq!(failing.iphone.elements().unwrap_err(), "elements: TimeoutError: axauditd");
+        assert_eq!(*failing.stops.lock().unwrap(), 1, "a worker whose read failed is stopped");
+    }
+
+    #[test]
+    fn a_worker_runs_its_own_source() {
+        assert!(worker_version().starts_with("worker-"));
+        assert_eq!(worker_version(), worker_version());
     }
 
     #[test]
@@ -799,7 +859,7 @@ mod tests {
         let iphone = Iphone::with_worker(UDID.into(), Box::new(Xcrun(Arc::default(), listed("27.3"))), start);
         let why = iphone.home().unwrap_err();
         assert_eq!(why, "the HID worker didn't start: TimeoutError: touch session");
-        assert!(iphone.elements().unwrap_err().contains("can't read a real iPhone's screen"));
+        assert_eq!(iphone.elements().unwrap_err(), "the HID worker didn't start: TimeoutError: touch session");
         assert!(iphone.key("F13").unwrap_err().contains("HID usage code"));
     }
 
