@@ -360,6 +360,14 @@ impl<'s, 't> Env<'s, 't> {
                 }
                 value
             }
+            Expr::Index(value, at) => {
+                let (value, at) = (self.value(value)?, self.value(at)?);
+                index(&value, &at)?
+            }
+            Expr::Slice(value, from, to) => {
+                let (value, from, to) = (self.value(value)?, self.value(from)?, self.value(to)?);
+                slice(&value, &from, &to)?
+            }
         })
     }
 
@@ -634,6 +642,47 @@ fn field(value: &Value, name: &str) -> Result<Value, Problem> {
         Value::List(items) => Ok(Value::List(items.iter().map(|item| field(item, name)).collect::<Result<_, _>>()?)),
         other => Err(wrong(format!("{} has no fields: .{name} on {}", other.kind(), other.show()))),
     }
+}
+
+/// A position in a list of `len`: from 0, negative from the end.
+fn position(at: &Value, len: usize) -> Result<usize, Problem> {
+    let whole = at
+        .number()
+        .filter(|number| number.fract() == 0. && number.abs() < 1e15)
+        .ok_or_else(|| wrong(format!("an index is a whole number, not {}", at.show())))? as i64;
+    let place = if whole < 0 { whole + len as i64 } else { whole };
+    if place < 0 || place >= len as i64 {
+        return Err(wrong(format!("index {whole} is out of range: the list has {len} item{}", plural(len))));
+    }
+    Ok(place as usize)
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+/// `value[at]`: a list's item, or a record's field by its key.
+fn index(value: &Value, at: &Value) -> Result<Value, Problem> {
+    match (value, at) {
+        (Value::List(items), _) => Ok(items[position(at, items.len())?].clone()),
+        (Value::Record(_) | Value::Node(_), Value::Text(key)) => field(value, key),
+        (Value::Record(_) | Value::Node(_), _) => {
+            Err(wrong(format!("a record is indexed by a key in quotes, not {}", at.show())))
+        }
+        (other, _) => Err(wrong(format!("{} can't be indexed: [{}] on {}", other.kind(), at.show(), other.show()))),
+    }
+}
+
+/// `value[from..to]`, both ends in.
+fn slice(value: &Value, from: &Value, to: &Value) -> Result<Value, Problem> {
+    let Value::List(items) = value else {
+        return Err(wrong(format!("only a list has a range: [{}..{}] on {}", from.show(), to.show(), value.show())));
+    };
+    let (first, last) = (position(from, items.len())?, position(to, items.len())?);
+    if first > last {
+        return Err(wrong(format!("the range {}..{} runs backwards", from.show(), to.show())));
+    }
+    Ok(Value::List(items[first..=last].to_vec()))
 }
 
 const NODE_FIELDS: &str = "role, id, label, value, text, hint, checked, selected, expanded, enabled, focused, hidden";
@@ -931,6 +980,36 @@ mod tests {
             }
         }
         Ok(said)
+    }
+
+    #[test]
+    fn indexes_lists_and_records_and_cuts_ranges() {
+        let said = values(
+            r#"let users = [{name: "Ann", tags: ["a", "b", "c"]}, {name: "Bo", tags: ["d"]}]
+let first = users[0].name
+let last = users[-1].tags[-1]
+let key = users[0]["name"]
+let part = users[0].tags[1..2]
+let tags = users | map .tags[0]
+let i = 1
+let by = users[i].name"#,
+        );
+        assert_eq!(said, ["[{name: \"Ann\", tags: [\"a\", \"b\", \"c\"]}, {name: \"Bo\", tags: [\"d\"]}]", "\"Ann\"", "\"d\"", "\"Ann\"", "[\"b\", \"c\"]", "[\"a\", \"d\"]", "1", "\"Bo\""]);
+    }
+
+    #[test]
+    fn an_index_out_of_range_or_a_missing_key_names_what_was_there() {
+        let out = problem("let xs = [1, 2]\nlet x = xs[2]");
+        assert!(out.message.contains("index 2") && out.message.contains("2 items"), "{}", out.message);
+        let back = problem("let xs = [1]\nlet x = xs[-2]");
+        assert!(back.message.contains("index -2") && back.message.contains("1 item"), "{}", back.message);
+        let key = problem("let r = {a: 1, b: 2}\nlet x = r[\"c\"]");
+        assert!(key.message.contains("no c") && key.message.contains("a, b"), "{}", key.message);
+        let range = problem("let xs = [1, 2]\nlet x = xs[0..2]");
+        assert!(range.message.contains("index 2"), "{}", range.message);
+        assert!(problem("let xs = [1, 2]\nlet x = xs[1..0]").message.contains("backwards"));
+        assert!(problem("let xs = [1, 2]\nlet x = xs[0.5]").message.contains("whole"));
+        assert!(problem("let n = 3\nlet x = n[0]").message.contains("can't be indexed"));
     }
 
     fn values(lines: &str) -> Vec<String> {

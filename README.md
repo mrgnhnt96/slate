@@ -310,6 +310,7 @@ test "marking one read" {
 | `random <list>`, `random between 1 and 6` | A pick from the run's seed (below). |
 | `a + b`, `-`, `*`, `/ `, `(…)`, `-a` | Arithmetic. `+` joins text when either side isn't a number, and joins lists. A `/` needs a space after it (a `/` right before text starts a regex). |
 | `name`, `name.field`, `list.field` | A value, a record's field or a node's, or that field of each item of a list. |
+| `list[0]`, `list[-1]`, `record["first name"]`, `list[1..3]` | An item by its place, counted from 0 (negative counts from the end), a record's field by its key in quotes, or a range of items with both ends in. The place can be any value that works out to a whole number, and indexes chain: `data.items[0].tags[-1]`, `map .tags[0]`. A place past the list's end, or a key the record lacks, stops the line and says the index and the list's length, or the keys it has. The `[` comes straight after the value, no space. |
 
 A `|` after a value passes it through stages, which work on each item of a list where that makes sense; in a stage `.field` (or `it`) is the item:
 

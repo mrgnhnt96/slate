@@ -70,6 +70,10 @@ pub enum Expr {
     Math(Box<Expr>, Op, Box<Expr>),
     Negate(Box<Expr>),
     Pipe(Box<Expr>, Vec<Stage>),
+    /// `value[at]`: from 0, negative from the end; or a record's key.
+    Index(Box<Expr>, Box<Expr>),
+    /// `value[from..to]`, both ends in.
+    Slice(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
 /// What a read gives.
@@ -342,11 +346,25 @@ fn unary(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
         return Ok(Expr::Negate(Box::new(unary(cursor, place)?)));
     }
     let mut value = primary(cursor, place)?;
-    // `.name`, straight after the value; `..` is a range's.
-    while cursor.next_is(".") && !cursor.next_is("..") {
-        cursor.eat_mark(".");
-        let name = cursor.word("a field's name after the .")?;
-        value = Expr::Field(Box::new(value), name.to_owned());
+    // `.name` or `[at]`, straight after the value; `..` is a range's.
+    loop {
+        if cursor.next_is(".") && !cursor.next_is("..") {
+            cursor.eat_mark(".");
+            let name = cursor.word("a field's name after the .")?;
+            value = Expr::Field(Box::new(value), name.to_owned());
+        } else if cursor.next_is("[") {
+            cursor.eat_mark("[");
+            let from = sum(cursor, place)?;
+            value = if cursor.eat_mark("..") {
+                let to = sum(cursor, place)?;
+                Expr::Slice(Box::new(value), Box::new(from), Box::new(to))
+            } else {
+                Expr::Index(Box::new(value), Box::new(from))
+            };
+            cursor.expect_mark("]")?;
+        } else {
+            break;
+        }
     }
     Ok(value)
 }
@@ -585,6 +603,8 @@ impl Expr {
             Expr::List(items) => items.iter().any(Expr::reads_tree),
             Expr::Record(fields) => fields.iter().any(|(_, value)| value.reads_tree()),
             Expr::Field(value, _) | Expr::Random(value) | Expr::Negate(value) => value.reads_tree(),
+            Expr::Index(value, at) => value.reads_tree() || at.reads_tree(),
+            Expr::Slice(value, from, to) => value.reads_tree() || from.reads_tree() || to.reads_tree(),
             Expr::RandomBetween(low, high) | Expr::Math(low, _, high) => low.reads_tree() || high.reads_tree(),
             Expr::Pipe(value, stages) => value.reads_tree() || stages.iter().any(Stage::reads_tree),
         }
@@ -644,6 +664,32 @@ mod tests {
 
     fn var(name: &str) -> Box<Expr> {
         Box::new(Expr::Var(name.into()))
+    }
+
+    #[test]
+    fn reads_indexes_chains_and_ranges() {
+        let at = |value: Expr, index: Expr| Expr::Index(Box::new(value), Box::new(index));
+        assert_eq!(read("users[0]", &["users"]).unwrap(), at(Expr::Var("users".into()), Expr::Number(0.)));
+        assert_eq!(read("users[-1]", &["users"]).unwrap(), at(Expr::Var("users".into()), Expr::Number(-1.)));
+        assert_eq!(
+            read(r#"user["first name"]"#, &["user"]).unwrap(),
+            at(Expr::Var("user".into()), Expr::Text("first name".into()))
+        );
+        assert_eq!(
+            read("data.items[0].tags[-1]", &["data"]).unwrap(),
+            at(
+                Expr::Field(Box::new(at(Expr::Field(var("data"), "items".into()), Expr::Number(0.))), "tags".into()),
+                Expr::Number(-1.)
+            )
+        );
+        assert_eq!(
+            read("users[1..3]", &["users"]).unwrap(),
+            Expr::Slice(var("users"), Box::new(Expr::Number(1.)), Box::new(Expr::Number(3.)))
+        );
+        assert_eq!(read("users[i + 1]", &["users", "i"]).unwrap().reads_tree(), false);
+        assert!(read("users[1", &["users"]).is_err());
+        // A space before the `[` isn't an index.
+        assert!(read("users [0]", &["users"]).is_err());
     }
 
     #[test]

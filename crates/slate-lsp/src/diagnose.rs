@@ -130,6 +130,13 @@ mod tests {
     }
 
     #[test]
+    fn indexes_and_ranges_read_and_a_broken_one_is_pointed_at() {
+        let ok = "test \"t\" {\n  let xs = [[1, 2], [3]]\n  let a = xs[-1][0]\n  let b = xs[0][0..1]\n}\n";
+        assert!(diagnose(ok).is_empty());
+        assert_eq!(diagnose("test \"t\" {\n  let xs = [1]\n  let a = xs[0\n}\n").len(), 1);
+    }
+
+    #[test]
     fn imports_are_read_from_the_file_s_folder_the_editor_s_text_first() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("slate.toml"), "").unwrap();

@@ -54,3 +54,10 @@ test('colours a test file', async () => {
   assert.match(scope('#email') ?? '', /entity|constant|variable/);
   assert.match(said.join('\n'), /2s?: [^\n]*numeric/);
 });
+
+test('colours indexes and ranges', async () => {
+  const said = tokens(await grammar(), 'let tag = data.items[-1].tags[1..3]');
+  assert.ok(said.some((line) => /^-1: .*numeric/.test(line)), said.join('\n'));
+  assert.ok(said.some((line) => /^\.\.: .*operator/.test(line)), said.join('\n'));
+  assert.ok(said.some((line) => /^3: .*numeric/.test(line)), said.join('\n'));
+});
