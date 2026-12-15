@@ -264,7 +264,7 @@ fn block_problems() {
     assert!(error("  for it in [1] {\n  }").message.contains("the language's own"));
     assert_eq!(
         error("  click #a {\n  }").message,
-        "only for, retry, timeout, on error and precondition open a block here"
+        "only if, for, retry, timeout, on error and precondition open a block here"
     );
     assert_eq!(error("  check {\n  }").message, "a check block goes in a precondition block");
     assert_eq!(error("  on error {\n    on error {\n    }\n  }").message, "an on error block can't go in another");

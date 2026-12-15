@@ -250,6 +250,15 @@ impl Scope {
             }
         }
     }
+
+    /// Whether `cond` holds, as an `if` asks: a value that isn't there (no
+    /// such node, an empty list) is no; one that's wrong is the problem.
+    pub fn test(&mut self, cond: &Cond, tree: &mut dyn FnMut() -> Result<Tree, Problem>) -> Result<bool, Problem> {
+        match Env::new(self, tree).test(cond) {
+            Err(problem) if problem.kind == Kind::Failure => Ok(false),
+            other => other,
+        }
+    }
 }
 
 /// One line's work: the scope, and the tree read once for the line.
