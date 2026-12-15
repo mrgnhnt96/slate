@@ -344,6 +344,11 @@ impl Names {
             self.0.push(name.to_owned());
         }
     }
+
+    /// Every name, in the order they were added.
+    pub fn all(&self) -> &[String] {
+        &self.0
+    }
 }
 
 /// Where a value is read: what names it may use.

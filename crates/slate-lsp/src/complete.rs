@@ -7,7 +7,7 @@ use slate::tree::{Node, Tree};
 
 use crate::scan::{Kind, Outline};
 use crate::stages;
-use crate::vars::{self, RunVar};
+use crate::vars::{self, Kept, RunVar};
 use crate::{find, text};
 
 /// What a line can start with at the top of a file.
@@ -220,26 +220,35 @@ pub fn complete(source: &str, line: usize, byte: usize, tree: Option<&Tree>) -> 
 /// The names a `${…}` can take at `byte` of line `line` (from 0): the
 /// file's variables and its run variables. None when `byte` isn't at a
 /// name's start in one.
-pub fn hole(source: &str, line: usize, byte: usize, run: &[RunVar]) -> Option<Vec<CompletionItem>> {
+pub fn hole(source: &str, line: usize, byte: usize, run: &[RunVar], kept: &[Kept]) -> Option<Vec<CompletionItem>> {
     let text = source.lines().nth(line)?;
     let hole = vars::hole_at(text, byte)?;
     let typed = text.get(hole.inner()..byte)?;
     if !typed.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return None;
     }
-    let values = find::variables(source, &Outline::read(source)).into_iter().map(|name| CompletionItem {
-        label: name,
+    let kept_items = kept.iter().map(|kept| CompletionItem {
+        label: kept.name.clone(),
         kind: Some(CompletionItemKind::VARIABLE),
-        detail: Some("a value, filled in as the line plays".into()),
+        detail: Some(format!("set in {}", kept.by)),
         ..Default::default()
     });
+    let values = find::variables(source, &Outline::read(source))
+        .into_iter()
+        .filter(|name| !kept.iter().any(|kept| kept.name == *name))
+        .map(|name| CompletionItem {
+            label: name,
+            kind: Some(CompletionItemKind::VARIABLE),
+            detail: Some("a value, filled in as the line plays".into()),
+            ..Default::default()
+        });
     let run = run.iter().map(|var| CompletionItem {
         label: var.name.clone(),
         kind: Some(CompletionItemKind::CONSTANT),
         detail: Some(format!("run variable: {}", var.about)),
         ..Default::default()
     });
-    Some(values.chain(run).collect())
+    Some(kept_items.chain(values).chain(run).collect())
 }
 
 /// Whether `before` ends inside quotes.
@@ -421,19 +430,36 @@ mod tests {
     }
 
     #[test]
+    fn a_hole_takes_the_before_all_values_first() {
+        let file = "before all {\n  let id = 1\n}\ntest \"t\" {\n  let n = 2\n  tap #row-${}\n}\n";
+        let kept = vars::kept(file, Some("before all {\n  let token = \"t\"\n}\n"));
+        let items = hole(file, 5, file.lines().nth(5).unwrap().find('}').unwrap(), &[], &kept).unwrap();
+        let said: Vec<String> =
+            items.iter().map(|item| format!("{}: {}", item.label, item.detail.as_deref().unwrap_or(""))).collect();
+        assert_eq!(
+            said,
+            [
+                "token: set in global.slate's before all block (line 1)",
+                "id: set in the before all block (line 1)",
+                "n: a value, filled in as the line plays",
+            ]
+        );
+    }
+
+    #[test]
     fn a_hole_takes_the_file_s_values_and_run_variables() {
         let file = "fn greet(who) {\n  type \"hi ${w\"\n}\ntest \"t\" {\n  for row in [1] {\n    tap #row-${}\n  }\n  type \"${row.x}\"\n}\n";
         let run = [RunVar { name: "user".into(), about: "Who".into() }];
         let at = |line: usize, part: &str| file.lines().nth(line).unwrap().find(part).unwrap();
         let labels = |line: usize, byte: usize| {
-            hole(file, line, byte, &run).map(|items| items.into_iter().map(|item| item.label).collect::<Vec<_>>())
+            hole(file, line, byte, &run, &[]).map(|items| items.into_iter().map(|item| item.label).collect::<Vec<_>>())
         };
         let all = Some(vec!["row".to_owned(), "who".to_owned(), "user".to_owned()]);
         assert_eq!(labels(1, at(1, "w\"") + 1), all, "in quotes, the name begun");
         assert_eq!(labels(5, at(5, "}")), all, "in a selector");
         assert_eq!(labels(7, at(7, "x}")), None, "a field isn't a name");
         assert_eq!(labels(7, at(7, "type")), None);
-        let item = hole(file, 5, at(5, "}"), &run).unwrap().pop().unwrap();
+        let item = hole(file, 5, at(5, "}"), &run, &[]).unwrap().pop().unwrap();
         assert_eq!(item.detail.as_deref(), Some("run variable: Who"));
     }
 

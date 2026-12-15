@@ -145,3 +145,16 @@ test('colours values in text, selectors and commands', async () => {
   has(/^\\"first name\\": .*interpolation.*string/);
   assert.ok(!said.some((line) => /^x: .*interpolation/.test(line)), 'a $$ is no ${…}');
 });
+
+test('colours a before all block and its values in the tests', async () => {
+  const said = tokens(
+    await grammar(),
+    ['before all {', '  let user = shell json "./seed.sh"', '}', 'test "t" {', '  shell "./check.sh ${user.id}"', '}'].join('\n'),
+  );
+  const has = (pattern: RegExp) => assert.ok(said.some((line) => pattern.test(line)), said.join('\n'));
+  has(/^before: .*keyword/);
+  has(/^all: .*keyword/);
+  has(/^let: .*storage\.type\.let/);
+  has(/^user: .*string.*interpolation.*variable/);
+  has(/^id: .*string.*interpolation.*variable/);
+});

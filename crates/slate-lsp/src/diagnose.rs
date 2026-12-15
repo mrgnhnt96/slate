@@ -13,7 +13,7 @@ use slate::test_lang::{Loader, RunVars, Source};
 use crate::{text, vars};
 
 /// The file beside a project's slate.toml that every test file imports.
-const GLOBAL_FILE: &str = "global.slate";
+pub const GLOBAL_FILE: &str = "global.slate";
 
 /// The problems in `source`, the text of the file at `path` (None for one
 /// that isn't saved anywhere, which can't import). `open` holds the text of
@@ -92,7 +92,7 @@ impl Loader for Unsaved {
 
 /// The global file of the project the file at `path` is in, when there is
 /// one and it isn't `path`.
-fn global(path: &Path) -> Option<PathBuf> {
+pub fn global(path: &Path) -> Option<PathBuf> {
     let project = path.parent()?.ancestors().find(|dir| dir.join("slate.toml").is_file())?;
     let global = project.join(GLOBAL_FILE);
     (global.is_file() && global != path).then_some(global)
@@ -232,6 +232,23 @@ mod tests {
         assert!(found[0].message.contains("a run variable"), "{found:?}");
         // Unsaved, its slate.toml is anyone's guess.
         assert!(diagnose("test \"t\" {\n  type \"${user}\"\n}\n").is_empty());
+    }
+
+    #[test]
+    fn the_global_file_s_before_all_values_are_known_and_set_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("slate.toml"), "").unwrap();
+        std::fs::write(dir.path().join("global.slate"), "before all {\n  let token = \"t\"\n}\n").unwrap();
+        let path = dir.path().join("t.slate");
+        let source = "test \"t\" {\n  type \"${token}\" into #row-${token}\n}\n";
+        assert!(super::diagnose(source, Some(&path), &HashMap::new()).is_empty());
+        let found = super::diagnose("test \"t\" {\n  let token = 1\n}\n", Some(&path), &HashMap::new());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].range.start, Position::new(1, 6));
+        assert!(
+            found[0].message.starts_with("`token` is set in global.slate's before all block (line 1)"),
+            "{found:?}"
+        );
     }
 
     #[test]

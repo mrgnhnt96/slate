@@ -7,7 +7,7 @@
 //! `{"stop_record": "name"}` stops it (`record.rs`). The runner's steps never
 //! go to the app.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -601,12 +601,44 @@ pub struct Around<'a> {
     pub broke: Option<(bool, Problem)>,
     /// Set once the hooks around the test began: the app answered.
     pub played: bool,
+    /// The values the before all blocks set on the app, for the tests after
+    /// them there: given to the next test on the app.
+    pub kept: Kept,
 }
 
 impl Around<'_> {
     /// A test on an app of its own: the first and last of everything.
     pub fn alone(last: &mut dyn FnMut() -> Span) -> Around<'_> {
-        Around { first: Span::Run, last, broken: None, broke: None, played: false }
+        Around { first: Span::Run, last, broken: None, broke: None, played: false, kept: Kept::default() }
+    }
+}
+
+/// The variables the before all blocks played on an app left: the global
+/// file's, for the app's whole run, and those of the file playing.
+#[derive(Clone, Debug, Default)]
+pub struct Kept {
+    global: HashMap<String, Held>,
+    file: HashMap<String, Held>,
+}
+
+impl Kept {
+    /// Every value, as a test starts with them.
+    fn all(&self) -> HashMap<String, Held> {
+        self.global.iter().chain(&self.file).map(|(name, value)| (name.clone(), value.clone())).collect()
+    }
+
+    /// Keeps what a before all block left in `vars`: the global file's
+    /// as the run's, another's as its file's.
+    fn keep(&mut self, global: bool, vars: &HashMap<String, Held>) {
+        if global {
+            self.global = vars.clone();
+        } else {
+            self.file = vars
+                .iter()
+                .filter(|(name, _)| !self.global.contains_key(*name))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+        }
     }
 }
 
@@ -663,6 +695,7 @@ pub fn play<W: Write>(
                 baselines: &baselines,
                 recorder: &mut recorder,
                 scope: Scope::new(options.seed, &test.name, &test.path).hiding(&options.secrets),
+                kept: HashMap::new(),
                 returned: None,
                 report: &mut report,
                 reporter,
@@ -778,6 +811,8 @@ struct Player<'p, 'r, W: Write> {
     baselines: &'p Baselines,
     recorder: &'p mut Recorder,
     scope: Scope,
+    /// The before all blocks' values: the test and its hooks start with them.
+    kept: HashMap<String, Held>,
     /// Set by a `return` playing: the function's value, or none for a bare
     /// `return`. The lines playing stop until the call takes it.
     returned: Option<Option<Held>>,
@@ -870,6 +905,13 @@ impl<W: Write> Player<'_, '_, W> {
         let test = self.test;
         let hooks = test.hooks.clone();
         let of = |when: When| hooks.iter().filter(move |hook| hook.when == when);
+        // The tests before it on the app set what's still theirs.
+        match around.first {
+            Span::Run => around.kept = Kept::default(),
+            Span::File => around.kept.file.clear(),
+            Span::Neither => {}
+        }
+        self.kept = around.kept.all();
         // Whether no before all failed on the app. A test the app can't play
         // is in the report already: only the all blocks play around it.
         let mut ready = true;
@@ -881,7 +923,11 @@ impl<W: Write> Player<'_, '_, W> {
         }
         if ready {
             for hook in of(When::BeforeAll).filter(|hook| around.first.covers(hook)) {
-                if let Err(fail) = self.hook(hook) {
+                let played = self.hook(hook);
+                if played.is_ok() {
+                    around.kept.keep(hook.global, &self.kept);
+                }
+                if let Err(fail) = played {
                     if fail.stopped {
                         return true;
                     }
@@ -903,6 +949,9 @@ impl<W: Write> Player<'_, '_, W> {
             }
         }
         if ready && playable {
+            for (name, value) in &self.kept {
+                self.scope.set(name, value.clone());
+            }
             // Where the test's lines that didn't play start.
             let mut unplayed = None;
             for hook in of(When::BeforeEach) {
@@ -971,11 +1020,12 @@ impl<W: Write> Player<'_, '_, W> {
         }
     }
 
-    /// Plays a hook's lines with variables of their own: an `each` one's
-    /// `test`, the test's name, file and tags, and in an after each how it
-    /// ended, as `status`.
+    /// Plays a hook's lines with variables of their own: the before all
+    /// blocks' values, and an `each` one's `test`, the test's name, file and
+    /// tags, and in an after each how it ended, as `status`. What a before
+    /// all block leaves is kept, for the tests and hooks after it.
     fn hook(&mut self, hook: &Hook) -> Result<(), Fail> {
-        let mut vars = std::collections::HashMap::new();
+        let mut vars = self.kept.clone();
         if hook.when.each() {
             let test = self.test;
             let mut fields = vec![
@@ -992,7 +1042,11 @@ impl<W: Write> Player<'_, '_, W> {
         let file = std::mem::replace(&mut self.from, hook.from.clone());
         let result = self.within(format!("{} › ", hook.when.as_str()), &hook.lines);
         self.from = file;
-        self.scope.swap_vars(outer);
+        let left = self.scope.swap_vars(outer);
+        if hook.when == When::BeforeAll && result.is_ok() {
+            // A call's hidden variables aren't the tests'.
+            self.kept = left.into_iter().filter(|(name, _)| !name.starts_with('$')).collect();
+        }
         result
     }
 
@@ -1816,6 +1870,8 @@ fn play_all<'a>(
                 // failed on it: the global file's, or that file's.
                 let mut previous: Option<&str> = None;
                 let mut broken: Option<(bool, Problem)> = None;
+                // What the app's before all blocks set: each worker's own.
+                let mut kept = Kept::default();
                 let mut index = next.fetch_add(1, Ordering::SeqCst);
                 while let Some(test) = tests.get(index) {
                     let first = match previous {
@@ -1844,6 +1900,7 @@ fn play_all<'a>(
                         broken: broken.as_ref().map(|(_, problem)| problem.clone()),
                         broke: None,
                         played: false,
+                        kept: std::mem::take(&mut kept),
                     };
                     // One test keeps its files in the run folder; more get a folder each.
                     let dir = if tests.len() == 1 { out.to_owned() } else { out.join(&test.name) };
@@ -1856,6 +1913,7 @@ fn play_all<'a>(
                     if let Some(broke) = around.broke.take() {
                         broken = Some(broke);
                     }
+                    kept = std::mem::take(&mut around.kept);
                     // A test whose app didn't answer began nothing on it.
                     let played = around.played;
                     reporter.into_inner().release();

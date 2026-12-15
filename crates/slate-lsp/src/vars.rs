@@ -168,9 +168,84 @@ fn unquote(name: &str) -> String {
     name.trim_matches(['"', '\'']).to_owned()
 }
 
+/// A variable a `before all` block sets: the file's tests and hooks read
+/// it, and every file's for the global file's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kept {
+    pub name: String,
+    /// `the before all block (line 2)`, `global.slate's before all block (line 2)`.
+    pub by: String,
+}
+
+/// The before all blocks' variables the file at `path` reads: its global
+/// file's, then its own.
+pub fn kept_of(path: Option<&Path>, source: &str) -> Vec<Kept> {
+    let global = path.and_then(crate::diagnose::global).and_then(|global| std::fs::read_to_string(global).ok());
+    kept(source, global.as_deref())
+}
+
+/// The variables the before all blocks of the global file's `global` and
+/// of `source` set.
+pub fn kept(source: &str, global: Option<&str>) -> Vec<Kept> {
+    let mut kept = Vec::new();
+    if let Some(global) = global {
+        set_in(global, &format!("{}'s ", crate::diagnose::GLOBAL_FILE), &mut kept);
+    }
+    set_in(source, "the ", &mut kept);
+    kept
+}
+
+/// The `let`s at the top of `source`'s before all block: those in an
+/// `if` or a loop are only theirs.
+fn set_in(source: &str, whose: &str, kept: &mut Vec<Kept>) {
+    let (mut depth, mut block) = (0usize, None);
+    for (at, line) in source.lines().enumerate() {
+        let (_, code) = text::code(line);
+        let mut words = code.split_whitespace();
+        match (words.next(), words.next()) {
+            (Some("before"), Some(all)) if depth == 0 && all.starts_with("all") && code.ends_with('{') => {
+                block = Some(at + 1);
+            }
+            (Some("let"), Some(name)) if depth == 1 => {
+                let name = name.trim_end_matches('=');
+                if let Some(line) = block.filter(|_| !kept.iter().any(|kept| kept.name == name)) {
+                    kept.push(Kept { name: name.to_owned(), by: format!("{whose}before all block (line {line})") });
+                }
+            }
+            _ => {}
+        }
+        for c in code.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            block = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn before_all_variables_are_the_global_file_s_then_the_file_s_own() {
+        let global = "before all {\n  let token = \"t\"\n}\n";
+        let file = "test \"t\" {\n  let mine = 1\n}\n// before all {\nbefore all {\n  let id = 2\n  if #a is visible {\n    let hidden = 3\n  }\n  let row = \"${id}\"\n}\nafter all {\n  let after = 4\n}\n";
+        let said: Vec<String> =
+            kept(file, Some(global)).into_iter().map(|kept| format!("{}: {}", kept.name, kept.by)).collect();
+        assert_eq!(
+            said,
+            [
+                "token: global.slate's before all block (line 1)",
+                "id: the before all block (line 5)",
+                "row: the before all block (line 5)",
+            ]
+        );
+    }
 
     #[test]
     fn a_hole_is_found_around_a_place() {

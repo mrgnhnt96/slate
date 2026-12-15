@@ -112,3 +112,78 @@ fn a_hook_says_what_is_wrong_with_it() {
     let said = messages(read("test \"t\" {\n  before each {\n  }\n}\n", None, vec![]).unwrap_err());
     assert!(said[0].contains("this test (line 1) has no closing }"), "{said:?}");
 }
+
+#[test]
+fn a_before_all_block_s_variables_are_the_file_s_tests_and_hooks() {
+    // Its block comes after the tests that read it: it's read first.
+    let text = "test \"t\" {\n  type \"${token}\" into [id=\"${user.id}\"]\n  let out = shell text \"echo ${token}\"\n  expect user.id == 3\n}\nbefore each {\n  tap #row-${user.id}\n}\nafter all {\n  type token into #search\n}\nbefore all {\n  let token = \"abc\"\n  let user = { id: 3 }\n  if #banner is visible {\n    let hidden = 1\n  }\n}\n";
+    let file = read(text, None, vec![]).unwrap_or_else(|errors| panic!("{errors:?}"));
+    let before = file.hooks.iter().find(|hook| hook.when == When::BeforeAll).unwrap();
+    assert_eq!(before.lets, ["token", "user"], "an if's let is only its branch's");
+    assert!(file.hooks.iter().filter(|hook| hook.when != When::BeforeAll).all(|hook| hook.lets.is_empty()));
+
+    let said = messages(read(&text.replace("echo ${token}", "echo ${hidden}"), None, vec![]).unwrap_err());
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("3:"), "{said:?}");
+}
+
+#[test]
+fn the_global_file_s_before_all_variables_are_every_file_s() {
+    let global = "before all {\n  let token = \"abc\"\n}\n";
+    let files = vec![("lib.slate", "before all {\n  let seeded = [1, 2]\n}\n")];
+    let text = "import \"lib.slate\"\nbefore all {\n  let mine = \"${token}-${seeded[0]}\"\n}\ntest \"t\" {\n  tap text \"${token} ${mine} ${seeded[1]}\"\n}\n";
+    let file = read(text, Some(global), files).unwrap_or_else(|errors| panic!("{errors:?}"));
+    let lets: Vec<(&str, &[String])> = file
+        .hooks
+        .iter()
+        .map(|hook| (hook.from.as_deref().map_or("", |from| from.file.as_str()), hook.lets.as_slice()))
+        .collect();
+    let (token, seeded, mine) = (["token".to_owned()], ["seeded".to_owned()], ["mine".to_owned()]);
+    assert_eq!(lets, [("global.slate", &token[..]), ("lib.slate", &seeded[..]), ("", &mine[..])]);
+}
+
+#[test]
+fn a_test_or_hook_can_t_set_a_before_all_variable_again_but_a_function_can() {
+    let global = "before all {\n  let token = \"abc\"\n}\n";
+    let said = |text: &str| messages(read(text, Some(global), vec![]).unwrap_err());
+
+    let found = said("before all {\n  let user = 1\n}\ntest \"t\" {\n  let user = 2\n}\n");
+    assert_eq!(
+        found,
+        [
+            "5:7: `user` is set in the before all block (line 1), and the tests only read it; call the variable something else"
+        ]
+    );
+    let found = said("test \"t\" {\n  for token in [1] {\n  }\n}\n");
+    assert!(
+        found[0]
+            .starts_with("2:7: `token` is set in global.slate's before all block (line 1), and the tests only read it"),
+        "{found:?}"
+    );
+    let found = said("before all {\n  let token = 2\n}\n");
+    assert!(found[0].starts_with("2:7: `token` is set in global.slate's"), "{found:?}");
+    let found =
+        said("fn f() {\n  return 1\n}\nafter each {\n  if test.status == \"failed\" {\n    let token = f()\n  }\n}\n");
+    assert!(found[0].starts_with("6:9: `token` is set in global.slate's"), "{found:?}");
+
+    // A function plays with its own variables.
+    let text = "fn f(token) {\n  let user = token\n  type user into #a\n}\nbefore all {\n  let user = 1\n}\ntest \"t\" {\n  f(token)\n}\n";
+    read(text, Some(global), vec![]).unwrap_or_else(|errors| panic!("{errors:?}"));
+    // And can't see the before all's.
+    let found = said("fn f() {\n  type token into #a\n}\n");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("2:"), "{found:?}");
+}
+
+#[test]
+fn a_file_has_one_before_all_block_wherever_they_are() {
+    let said = messages(
+        read("test \"t\" {\n}\nbefore all {\n  let a = 1\n}\nbefore all {\n  tap #b\n}\n", None, vec![]).unwrap_err(),
+    );
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("6:1: a file has one before all block, and it's on line 3"), "{said:?}");
+
+    // A problem in one is told once.
+    let said = messages(read("before all {\n  tap\n}\ntest \"t\" {\n}\n", None, vec![]).unwrap_err());
+    assert_eq!(said.len(), 1, "{said:?}");
+}
