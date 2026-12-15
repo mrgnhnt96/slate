@@ -116,6 +116,11 @@ enum Command {
     ///
     /// Example: slate shot --out now.png --to phone
     Shot(ShotArgs),
+    /// Named environments, [env.<name>] in slate.toml.
+    Env {
+        #[command(subcommand)]
+        command: EnvCommand,
+    },
     /// Check an app for what makes it hard to test.
     Doctor {
         #[command(subcommand)]
@@ -136,6 +141,19 @@ enum BenchCommand {
     ///
     /// Example: slate bench os-taps --device emulator-5554 --json android.json
     OsTaps(bench::OsTapsArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum EnvCommand {
+    /// Set a connected device up as an environment says: read each
+    /// permission the app has, take it to the state the environment wants
+    /// (the OS's own tool, or the app's request with slate answering the
+    /// prompt), read it again and write the record slate drive --env checks.
+    /// Exits 4 naming each permission it can't reach, and why. slate drive
+    /// --env does this itself before the first test.
+    ///
+    /// Example: slate env up --env first-launch --to phone
+    Up(env::permissions::UpArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -406,6 +424,7 @@ fn main() -> ExitCode {
         Command::Tree(args) => remote::tree_command(&args).map(|()| Code::Pass),
         Command::Act(args) => remote::act_command(&args).map(|()| Code::Pass),
         Command::Shot(args) => remote::shot_command(&args).map(|()| Code::Pass),
+        Command::Env { command: EnvCommand::Up(args) } => env::permissions::up_command(&args).map(|()| Code::Pass),
         Command::Doctor { command: DoctorCommand::Ids(args) } => doctor::ids(&args),
         Command::Bench { command: BenchCommand::OsTaps(args) } => bench::os_taps(&args).map(|()| Code::Pass),
     };

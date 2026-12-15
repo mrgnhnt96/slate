@@ -144,14 +144,36 @@ pub fn tap_os(touch: &dyn Touch, tap: &OsTap, settle: Duration) -> Result<(), Pr
             return touch.tap(x.round() as i32, y.round() as i32, 1).map_err(os);
         }
         if Instant::now() >= deadline {
-            return Err(Problem::failure(not_shown(&tap.label, tap.timeout, &elements)));
+            return Err(Problem::failure(not_shown(&[&tap.label], tap.timeout, &elements)));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Plays `tap os` for whichever of `labels` the OS shows first, the
+/// earlier of them when it shows several, within `timeout` milliseconds,
+/// and gives the label it tapped. A prompt's buttons differ by OS version
+/// (`While using the app` on Android 11, `Allow` before), so setup gives
+/// each wording it knows.
+pub fn tap_os_any(touch: &dyn Touch, labels: &[&str], timeout: u64, settle: Duration) -> Result<String, Problem> {
+    let os = |why: String| Problem::error(format!("{}: {why}", touch.name()));
+    let deadline = Instant::now() + Duration::from_millis(timeout);
+    loop {
+        let elements = touch.elements().map_err(os)?;
+        if let Some(label) = labels.iter().find(|label| find(&elements, label).is_some()) {
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+            let tap = OsTap { label: (*label).to_owned(), timeout: left.max(settle.as_millis() as u64 * 2) };
+            return tap_os(touch, &tap, settle).map(|()| (*label).to_owned());
+        }
+        if Instant::now() >= deadline {
+            return Err(Problem::failure(not_shown(labels, timeout, &elements)));
         }
         std::thread::sleep(POLL);
     }
 }
 
 /// Why `tap os` found nothing: what the OS showed instead.
-fn not_shown(label: &str, timeout: u64, elements: &[Element]) -> String {
+fn not_shown(wanted: &[&str], timeout: u64, elements: &[Element]) -> String {
     let mut labels: Vec<String> = Vec::new();
     for element in elements {
         let shown = format!("{:?}", element.label.trim());
@@ -165,7 +187,8 @@ fn not_shown(label: &str, timeout: u64, elements: &[Element]) -> String {
         n if n > 20 => format!("{} and {} more", labels[..20].join(", "), n - 20),
         _ => labels.join(", "),
     };
-    format!("the OS showed nothing labelled {label:?} within {seconds}s; it shows {shows}")
+    let label: Vec<String> = wanted.iter().map(|label| format!("{label:?}")).collect();
+    format!("the OS showed nothing labelled {} within {seconds}s; it shows {shows}", label.join(" or "))
 }
 
 /// Whether a step the app turned down with `failure` goes to the OS
@@ -643,14 +666,32 @@ mod tests {
     }
 
     #[test]
+    fn taps_the_first_of_several_wordings_the_os_shows() {
+        let (phone, adb) = android();
+        let tapped = tap_os_any(&phone, &["While using the app", "Allow"], 1000, Duration::ZERO).unwrap();
+        assert_eq!(tapped, "Allow", "API 29 has no While using the app");
+        assert_eq!(fake::inputs(&adb), ["input tap 878 1313"]);
+        let (phone, _) = android();
+        assert_eq!(tap_os_any(&phone, &["Deny", "Allow"], 1000, Duration::ZERO).unwrap(), "Deny", "the earlier first");
+        let (phone, adb) = android();
+        let missing = tap_os_any(&phone, &["Always", "Only this time"], 0, Duration::ZERO).unwrap_err();
+        assert!(
+            missing.message.contains("nothing labelled \"Always\" or \"Only this time\" within 0s"),
+            "{}",
+            missing.message
+        );
+        assert_eq!(fake::inputs(&adb), Vec::<String>::new());
+    }
+
+    #[test]
     fn says_what_the_os_shows_when_the_label_isnt_there() {
         let many: Vec<Element> = (0..25)
             .map(|n| Element { label: format!("row {}", n % 23), frame: Frame { x: 0., y: 0., width: 1., height: 1. } })
             .collect();
-        let said = not_shown("Allow", 2500, &many);
+        let said = not_shown(&["Allow"], 2500, &many);
         assert!(said.ends_with("\"row 19\" and 3 more"), "{said}");
         assert!(said.contains("within 2.5s"), "{said}");
-        assert!(not_shown("Allow", 1000, &[]).ends_with("it shows nothing with a label"));
+        assert!(not_shown(&["Allow"], 1000, &[]).ends_with("it shows nothing with a label"));
     }
 
     #[test]

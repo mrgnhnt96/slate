@@ -50,14 +50,11 @@ fn an_env_run_is_on_one_connected_device() {
 }
 
 #[test]
-fn a_run_stops_before_the_first_test_when_the_record_is_missing_or_differs() {
+fn a_run_stops_before_the_first_test_when_the_record_differs() {
     let env = first_launch();
-    let missing = EnvRun::with(&env, None, "/h/r.json".into()).err().unwrap();
-    assert_eq!(missing.code, Code::Config);
-    assert!(missing.message.starts_with("env first-launch: no record of its setup on { simulator = \"iPhone 16\" }"));
     let mut granted = record(&env);
     granted.permissions.get_mut(&Permission::Camera).unwrap().state = "granted".into();
-    let differs = EnvRun::with(&env, Some(granted), "/h/r.json".into()).err().unwrap();
+    let differs = EnvRun::with(&env, granted, "/h/r.json".into()).err().unwrap();
     assert_eq!(
         (differs.code, differs.message.as_str()),
         (
@@ -65,7 +62,7 @@ fn a_run_stops_before_the_first_test_when_the_record_is_missing_or_differs() {
             "env first-launch: the device isn't as the env says, so no test ran:\n  camera: wanted not-asked, is granted"
         )
     );
-    let agrees = EnvRun::with(&env, Some(record(&env)), "/h/r.json".into()).ok().unwrap();
+    let agrees = EnvRun::with(&env, record(&env), "/h/r.json".into()).ok().unwrap();
     assert_eq!(
         agrees.provided(),
         Provided {
@@ -82,7 +79,7 @@ fn the_test_that_ran_on_the_fresh_install_is_written_in_the_record_and_its_copy(
     let (home, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let path = env.record_path(home.path());
     record(&env).write(&path).unwrap();
-    let run = EnvRun::with(&env, Record::read(&path).unwrap(), path.clone()).ok().unwrap();
+    let run = EnvRun::with(&env, Record::read(&path).unwrap().unwrap(), path.clone()).ok().unwrap();
     run.use_fresh_install("asks for the camera", out.path()).unwrap();
     for written in [path, out.path().join(env::OUT_NAME)] {
         let used = Record::read(&written).unwrap().unwrap().fresh();

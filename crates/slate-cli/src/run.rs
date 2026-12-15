@@ -2041,9 +2041,11 @@ struct EnvRun {
 
 impl EnvRun {
     /// The environment's record, once the run's connection is the
-    /// environment's device and app and the record agrees with the
-    /// environment: anything else stops the run (exit 4) before anything
-    /// plays.
+    /// environment's device and app, setup has made the device as the
+    /// environment says (unless its record and the device agreed with it
+    /// already) and the record agrees with the environment: anything else
+    /// stops the run (exit 4, or 3 when the app can't be reached) before
+    /// anything plays.
     fn check(env: &Environment, parallel: Option<u16>, to: Option<&str>) -> Result<Self, Exit> {
         let name = &env.name;
         if parallel.is_some_and(|count| count > 1) {
@@ -2061,28 +2063,13 @@ impl EnvRun {
         env::matches(env, &connection.link)
             .map_err(|problem| Exit::config(format!("--env {name} --to {to}: {problem}")))?;
         let path = env.record_path(&launch::home().map_err(Exit::config)?);
-        let previous = Record::read(&path).map_err(Exit::config)?;
-        // The device checked, and the build installed when it has another.
-        let ready = env::build::up(env, previous.as_ref(), &mut crate::connect::System)?;
-        if let (true, Some(build)) = (ready.installed, &ready.build) {
-            eprintln!("slate: env {name}: installed {} on {}", build.path.display(), env.device.value);
-        }
-        let record = ready.record(env, previous, crate::report::utc(SystemTime::now()));
-        record.write(&path).map_err(Exit::config)?;
-        Self::with(env, Some(record), path)
+        let record = env::permissions::ensure(env, &connection, &path)?;
+        Self::with(env, record, path)
     }
 
-    /// The environment's `record`, read from `path`, once it agrees.
-    fn with(env: &Environment, record: Option<Record>, path: PathBuf) -> Result<Self, Exit> {
+    /// The environment's `record`, kept at `path`, once it agrees.
+    fn with(env: &Environment, record: Record, path: PathBuf) -> Result<Self, Exit> {
         let name = &env.name;
-        let record = record.ok_or_else(|| {
-            Exit::config(format!(
-                "env {name}: no record of its setup on {} for {} ({}): setting the device up isn't built yet",
-                env.device.value,
-                env.app.value,
-                path.display()
-            ))
-        })?;
         let differences = record.differences(env, &env.device.value);
         if !differences.is_empty() {
             return Err(Exit::config(env::stop_message(name, &record, &differences)));
