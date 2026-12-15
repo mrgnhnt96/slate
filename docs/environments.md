@@ -175,7 +175,8 @@ A reinstall deletes the app and installs it again, which takes every permission 
 
 - `device` picks the device. When it isn't connected (a simulator that isn't booted, an Android serial `adb` doesn't list, an iPhone that isn't paired), the run stops before anything plays and says so. Slate doesn't boot a simulator or start an emulator.
 - Without `build`, the device must have the app already, or the run stops before anything plays.
-- `build` is installed when the device doesn't have the app, or has a different version or build number from the file's. Installing over the app keeps its data and permissions; it isn't a reinstall.
+- `build` is installed when the device doesn't have the app, or has a different build from the file's. A build is told by its SHA-256 (of the `.apk`, `.ipa`, or every file in the `.app`): on Android, the installed APK's hash (`adb shell sha256sum`); elsewhere, the hash the [record](#the-record) kept when setup installed it, while the installed app's version and build number are still the record's. Installing over the app (`adb install -r`, `xcrun simctl install`, `xcrun devicectl device install app`) keeps its data and permissions; it isn't a reinstall. Android installs an `.apk` (not an `.aab`), the simulator an `.app`, a real iPhone an `.app` or `.ipa`; on the Mac `build` is the app to launch and nothing is installed.
+- The record keeps the device's model (Android's `ro.product.model`, the simulator's or iPhone's name) and the build: its path and hash.
 - An install that would replace the app rather than update it (signed with another key, or an older version) loses the app's data, so it counts as a reinstall: with `reinstall = "never"`, setup stops before installing and says why. Slate checks the installed app's signature and version against the build before it installs; where it can't tell beforehand, it reads the permissions after installing and records a reinstall when they were reset.
 
 ## Setup, in order
@@ -201,7 +202,9 @@ The record is what setup did: every permission's wanted state, the state it reac
 {
   "env": "first-launch",
   "device": { "simulator": "10C58C88-F29D-4B4B-9160-338B32728665" },
+  "model": "iPhone 16",
   "app": { "id": "com.example.app", "version": "1.2.0", "build": "15" },
+  "build": { "path": "/p/build/ios/iphonesimulator/Runner.app", "sha256": "9f2c…" },
   "written": "2026-12-15T14:02:11Z",
   "fresh_install": { "installed": "2026-12-15T14:01:40Z", "used_by": null },
   "keychain": "kept",

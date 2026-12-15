@@ -24,6 +24,9 @@ toml = "1"
 # feature brings aws-lc-rs, a C build). No gzip.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+# The SHA-256 an environment's record keeps of the build it installed: ring,
+# already built for rustls.
+ring = { version = "0.17", default-features = false }
 # A simulator's touches go to its idb_companion over gRPC on a Unix socket,
 # one connection a run: tonic's client only (no server, no TLS), idb's
 # messages written out with prost's derives (no protoc), and a runtime with

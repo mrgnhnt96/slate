@@ -2061,7 +2061,15 @@ impl EnvRun {
         env::matches(env, &connection.link)
             .map_err(|problem| Exit::config(format!("--env {name} --to {to}: {problem}")))?;
         let path = env.record_path(&launch::home().map_err(Exit::config)?);
-        Self::with(env, Record::read(&path).map_err(Exit::config)?, path)
+        let previous = Record::read(&path).map_err(Exit::config)?;
+        // The device checked, and the build installed when it has another.
+        let ready = env::build::up(env, previous.as_ref(), &mut crate::connect::System)?;
+        if let (true, Some(build)) = (ready.installed, &ready.build) {
+            eprintln!("slate: env {name}: installed {} on {}", build.path.display(), env.device.value);
+        }
+        let record = ready.record(env, previous, crate::report::utc(SystemTime::now()));
+        record.write(&path).map_err(Exit::config)?;
+        Self::with(env, Some(record), path)
     }
 
     /// The environment's `record`, read from `path`, once it agrees.

@@ -7153,6 +7153,7 @@ dependencies = [
  "image",
  "prost",
  "rcgen",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
