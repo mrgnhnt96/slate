@@ -28,6 +28,7 @@ use crate::config::{Set, Source};
 use crate::connect::Link;
 
 pub mod build;
+pub mod permissions;
 
 /// Slate's own need: the app was installed afresh by setup, and no test
 /// that needs it has run since.

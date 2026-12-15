@@ -116,6 +116,18 @@ impl Client {
         json(self.post("/wait", body, Duration::from_millis(timeout) + WAIT_MARGIN)?)
     }
 
+    /// `GET /permissions`: `{"permissions": {"camera": {"state": …}, …}}`.
+    pub fn permissions(&self) -> Result<Value, Failure> {
+        json(self.get("/permissions")?)
+    }
+
+    /// `POST /permissions`: the app asks for `body["request"]` and answers
+    /// once the prompt is answered, within the body's `timeout` and a margin.
+    pub fn request_permission(&self, body: &Value) -> Result<Value, Failure> {
+        let timeout = body["timeout"].as_u64().unwrap_or(30_000);
+        json(self.post("/permissions", body, Duration::from_millis(timeout) + WAIT_MARGIN)?)
+    }
+
     pub fn shot(&self) -> Result<Png, Failure> {
         let mut answer = self.get("/shot")?;
         let scale = answer
