@@ -169,3 +169,17 @@ test('colours a before all block and its values in the tests', async () => {
   has(/^user: .*string.*interpolation.*variable/);
   has(/^id: .*string.*interpolation.*variable/);
 });
+
+test('colours a data-driven test: its rows and the ${…} in its name', async () => {
+  const said = tokens(await grammar(), 'test "as ${u.name}" @smoke for u in file json "users.json" {');
+  const has = (pattern: RegExp) => assert.ok(said.some((line) => pattern.test(line)), said.join('\n'));
+  has(/^test: .*keyword\.other\.test/);
+  has(/^"as: .*entity\.name\.function\.test/);
+  has(/^u: .*entity\.name\.function\.test.*interpolation.*variable/);
+  has(/^@smoke: .*entity\.name\.tag/);
+  has(/^for: .*keyword\.control\.loop/);
+  has(/^u: variable\.other/);
+  has(/^in: .*keyword\.control\.loop/);
+  has(/^file: .*keyword/);
+  has(/^users\.json: .*string/);
+});

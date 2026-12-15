@@ -149,6 +149,17 @@ mod tests {
     }
 
     #[test]
+    fn a_data_driven_test_reads_and_rows_from_the_tree_are_pointed_at() {
+        let ok =
+            "test \"as ${u.name}\" @smoke for u in file json \"users.json\" {\n  type \"${u.name}\" into #email\n}\n";
+        assert!(diagnose(ok).is_empty(), "{:?}", diagnose(ok));
+        let found = diagnose("test \"t\" for row in #rows {\n  wait 1s\n}\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.contains("before the app starts"), "{found:?}");
+        assert_eq!(found[0].range.start.line, 0);
+    }
+
+    #[test]
     fn indexes_and_ranges_read_and_a_broken_one_is_pointed_at() {
         let ok = "test \"t\" {\n  let xs = [[1, 2], [3]]\n  let a = xs[-1][0]\n  let b = xs[0][0..1]\n}\n";
         assert!(diagnose(ok).is_empty());

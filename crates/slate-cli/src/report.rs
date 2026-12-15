@@ -303,6 +303,10 @@ pub struct TestReport {
     /// The file it's in, as given on the command line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// A data-driven test's name as written, `${…}` and all: the same for
+    /// each of its rows, so a reader can put them together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
     pub status: Status,
     pub duration_ms: u64,
     /// The app it ran against, as `GET /info` describes it.
@@ -331,6 +335,7 @@ impl TestReport {
         Self {
             name: name.into(),
             file,
+            template: None,
             status: Status::Passed,
             duration_ms: 0,
             app: None,
@@ -586,9 +591,18 @@ impl<'a, W: Write> Reporter<'a, W> {
         }
     }
 
-    pub fn test_start(&mut self, name: &str, file: Option<&str>) {
+    /// A test begins: `test` is its report so far, for its name, file and,
+    /// for a row of a data-driven test, its template.
+    pub fn test_start(&mut self, test: &TestReport) {
+        let (name, file) = (&test.name, test.file.as_deref());
         match self.format {
-            Format::Ndjson => self.event(serde_json::json!({"event": "test", "name": name, "file": file})),
+            Format::Ndjson => {
+                let mut event = serde_json::json!({"event": "test", "name": name, "file": file});
+                if let Some(template) = &test.template {
+                    event["template"] = template.clone().into();
+                }
+                self.event(event)
+            }
             Format::Verbose => {
                 let _ = writeln!(self.out, "{name}{}", file.map(|file| format!(" ({file})")).unwrap_or_default());
             }
@@ -881,7 +895,7 @@ mod tests {
         let mut reporter = Reporter::new(format, Vec::new());
         reporter.run_start(run.tests.len(), Path::new(&run.out), 7);
         for test in &run.tests {
-            reporter.test_start(&test.name, test.file.as_deref());
+            reporter.test_start(test);
             for step in &test.steps {
                 reporter.step(&test.name, step);
             }

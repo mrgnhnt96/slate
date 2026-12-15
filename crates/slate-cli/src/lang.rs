@@ -147,7 +147,11 @@ pub fn tests(path: &Path, text: &str, expand: Expand) -> Result<Vec<Test>, Strin
         .tests
         .into_iter()
         .map(|test| {
+            let template = test.rows.is_some().then(|| test.name.clone());
             let mut test = Test {
+                template,
+                rows: test.rows.map(Arc::new),
+                row: None,
                 name: test.name,
                 tags: test.tags,
                 file: file.clone(),

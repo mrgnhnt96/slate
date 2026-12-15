@@ -53,7 +53,7 @@ pub fn play<W: Write>(
         return report;
     }
     let mut report = test.report();
-    reporter.test_start(&test.name, Some(&test.file));
+    reporter.test_start(&report);
     let result = launched.and_then(|launched| match launched {
         Launched::Serving(..) => unreachable!("played above"),
         // The app plays only the steps it does itself; record, compare,

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { RunReader, describe, driveArgs } from '../src/run';
+import { RowsOutcome, RunReader, describe, driveArgs, placeOf } from '../src/run';
 
 test('drive arguments name the tests, the app and the breakpoints', () => {
   assert.deepEqual(
@@ -44,4 +44,35 @@ test('reads a pause', () => {
     step: 'tap send',
     resolved: [{ name: 'send', kind: 'alias', line: 1, selector: 'button "Send"' }],
   });
+});
+
+test('a row of a data-driven test says its template, and lands under that test', () => {
+  const reader = new RunReader();
+  const [started, ended] = reader.push(
+    '{"event":"test","name":"as ann","file":"a.slate","template":"as ${u.name}"}\n' +
+      '{"event":"test_end","name":"as ann","file":"a.slate","template":"as ${u.name}","status":"passed","duration_ms":4}\n',
+  );
+  assert.deepEqual(started, { kind: 'started', test: 'as ann', file: 'a.slate', template: 'as ${u.name}' });
+  assert.equal(ended.kind === 'ended' && ended.template, 'as ${u.name}');
+  const names = ['as ${u.name}', 'plain'];
+  assert.deepEqual(placeOf(started as { test: string; template?: string }, names), { test: 'as ${u.name}', row: 'as ann' });
+  assert.deepEqual(placeOf({ test: 'plain' }, names), { test: 'plain' });
+  assert.equal(placeOf({ test: 'gone' }, names), undefined);
+  // -t with a row's own name: the explorer runs the row's item, found by it.
+  assert.deepEqual(placeOf({ test: 'as ann', template: 'as ${u.name}' }, ['as ann']), { test: 'as ann' });
+});
+
+test('a data-driven test takes the worst of its rows', () => {
+  const rows = new RowsOutcome();
+  rows.add('as ann', 'passed', 3);
+  rows.add('as bo', 'skipped', 0);
+  assert.equal(rows.status, 'passed');
+  assert.equal(rows.message, '2 rows passed');
+  rows.add('as cy', 'failed', 5);
+  assert.equal(rows.status, 'failed');
+  rows.add('as di', 'error', 1);
+  assert.equal(rows.status, 'error');
+  assert.equal(rows.message, "2 of 4 rows didn't pass: as cy, as di");
+  assert.equal(rows.durationMs, 9);
+  assert.equal(new RowsOutcome().status, 'skipped');
 });

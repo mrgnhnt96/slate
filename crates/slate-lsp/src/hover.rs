@@ -72,6 +72,9 @@ fn value_word(text: &str, byte: usize) -> Option<(String, (usize, usize))> {
     if word == "env" && after.starts_with('(') {
         return Some((stages::ENV.to_owned(), (start, end)));
     }
+    if word == "for" && text.trim_start().starts_with("test ") && text[..start].matches('"').count() >= 2 {
+        return Some((stages::ROWS.to_owned(), (start, end)));
+    }
     if matches!(word, "log" | "save") && text[..start].trim().is_empty() {
         return Some(((if word == "log" { stages::LOG } else { stages::SAVE }).to_owned(), (start, end)));
     }
@@ -92,9 +95,20 @@ pub fn hole(source: &str, line: usize, byte: usize, run: &[RunVar], kept: &[Kept
     let hole = vars::hole_at(text, byte).filter(|hole| byte < hole.end)?;
     let written = &text[hole.start..hole.end];
     let root = hole.root();
-    let values = find::variables(source, &Outline::read(source));
+    let outline = Outline::read(source);
+    let values = find::variables(source, &outline);
     let kept = kept.iter().find(|kept| kept.name == root);
+    // A data-driven test's name: each row's test is named with its value.
+    let row = outline
+        .symbols
+        .iter()
+        .find(|symbol| symbol.kind == Kind::Test && symbol.line == line && symbol.params.iter().any(|var| var == root));
     let said = match run.iter().find(|var| var.name == root) {
+        _ if row.is_some() => format!(
+            "**row value** `{written}`\n\nEach row of the test's data is a test of its own, named with this filled in \
+             from the row's `{root}`, anything but letters, digits, `-`, `_`, `.` and spaces made `-`. `-t` finds a \
+             row by that name, or all of them by the name as written."
+        ),
         // A variable of the same name is a problem the file is told about.
         Some(var) if !values.contains(root) && kept.is_none() => format!(
             "**run variable** `{root}`: {}\n\nFilled in from `--var`, slate.toml or the environment before the file is read.",
@@ -272,6 +286,24 @@ mod tests {
             ),
             "{said}"
         );
+    }
+
+    #[test]
+    fn a_data_driven_test_says_it_is_one_test_per_row() {
+        let source =
+            "test \"as ${u.name} for ${who}\" @smoke for u in [{ name: \"ann\" }] {\n  type \"${u.name}\"\n}\n";
+        let line = source.lines().next().unwrap();
+        let at = line.find(" for u").unwrap() + 1;
+        assert!(hover(source, 0, at, &mut app()).unwrap().0.starts_with("**test \"name\" for row in value**"));
+        // A `for` in the name is the name's.
+        assert_eq!(hover(source, 0, line.find("for $").unwrap(), &mut app()), None);
+        let run = [RunVar { name: "who".into(), about: "Who".into() }];
+        let (said, _) = hole(source, 0, line.find("u.name").unwrap(), &run, &[]).unwrap();
+        assert!(said.starts_with("**row value** `${u.name}`") && said.contains("-t"), "{said}");
+        let (said, _) = hole(source, 0, line.find("who").unwrap(), &run, &[]).unwrap();
+        assert!(said.starts_with("**run variable**"), "{said}");
+        let (said, _) = hole(source, 1, source.lines().nth(1).unwrap().find("u.name").unwrap(), &run, &[]).unwrap();
+        assert!(said.starts_with("**value** `${u.name}`"), "{said}");
     }
 
     #[test]

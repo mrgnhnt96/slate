@@ -41,6 +41,10 @@ pub const FILE: &str = "**file json|csv|text \"path\"**: reads a file, from the 
 1 MiB at most). `json` gives its data, `csv` records from its header, `text` its text.";
 pub const ENV: &str = "**env(\"NAME\")**: a variable of the run's environment; **env(\"NAME\", default)** gives the \
 default when it isn't set. Without a default, a missing one stops the test.";
+pub const ROWS: &str = "**test \"name\" for row in value**: a test played once per row of data, each a test of its \
+own with its own report. The value is a list, a range, `file json` or `shell json`, worked out once before any test \
+(so it can't read the app's tree). The row's `${…}` in the name name each one; without any they're `name [0]`, \
+`name [1]`. The tags are every row's.";
 pub const LOG: &str = "**log value**: puts the value in the report, and in `--format verbose` and `ndjson`. Secrets are \
 masked.";
 pub const SAVE: &str = "**save value to \"name.json\"**: writes the value to a file in the run folder, listed in the \

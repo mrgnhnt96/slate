@@ -40,12 +40,20 @@ export interface Problem {
 /** What one event says happened. */
 export type Happened =
   | { kind: 'run'; tests: number; out: string; seed?: number }
-  | { kind: 'started'; test: string; file?: string }
+  | {
+      kind: 'started';
+      test: string;
+      file?: string;
+      /** For a row of a data-driven test, the test's name as written. */
+      template?: string;
+    }
   | { kind: 'step'; test: string; index: number; step: string; line?: number; status: Status; problem?: Problem }
   | {
       kind: 'ended';
       test: string;
       file?: string;
+      /** For a row of a data-driven test, the test's name as written. */
+      template?: string;
       status: Status;
       durationMs: number;
       problem?: Problem;
@@ -103,7 +111,7 @@ export class RunReader {
         return { kind: 'run', tests: event.tests, out: event.out, seed: event.seed };
       case 'test':
         this.lines.set(event.name, new Map());
-        return { kind: 'started', test: event.name, file: event.file };
+        return { kind: 'started', test: event.name, file: event.file, template: event.template ?? undefined };
       case 'step': {
         if (typeof event.line === 'number') {
           this.lines.get(event.test)?.set(event.index, event.line);
@@ -124,6 +132,7 @@ export class RunReader {
           kind: 'ended',
           test: event.name,
           file: event.file ?? undefined,
+          template: event.template ?? undefined,
           status: event.status,
           durationMs: event.duration_ms ?? 0,
           problem: event.problem ?? undefined,
@@ -147,6 +156,47 @@ export class RunReader {
       default:
         return { kind: 'output', text: line };
     }
+  }
+}
+
+/**
+ * Where a test's event goes in the explorer, which knows the tests by the
+ * names they're written with: its own item, or, for a row of a data-driven
+ * test, a row under the item its template names.
+ */
+export function placeOf(happened: { test: string; template?: string }, names: string[]): { test: string; row?: string } | undefined {
+  if (happened.template !== undefined && names.includes(happened.template)) {
+    return { test: happened.template, row: happened.test };
+  }
+  return names.includes(happened.test) ? { test: happened.test } : undefined;
+}
+
+/** A data-driven test's outcome, from its rows': the worst of them. */
+export class RowsOutcome {
+  private readonly ended: { row: string; status: Status }[] = [];
+  durationMs = 0;
+
+  add(row: string, status: Status, durationMs: number): void {
+    this.ended.push({ row, status });
+    this.durationMs += durationMs;
+  }
+
+  get status(): Status {
+    const statuses = this.ended.map((row) => row.status);
+    for (const worst of ['error', 'failed', 'passed'] as Status[]) {
+      if (statuses.includes(worst)) {
+        return worst;
+      }
+    }
+    return 'skipped';
+  }
+
+  /** Which rows didn't pass, for the parent's message. */
+  get message(): string {
+    const bad = this.ended.filter((row) => row.status === 'failed' || row.status === 'error').map((row) => row.row);
+    return bad.length === 0
+      ? `${this.ended.length} rows ${this.status}`
+      : `${bad.length} of ${this.ended.length} rows didn't pass: ${bad.join(', ')}`;
   }
 }
 

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 use slate::steps::{self, Compare, NodeValue, SetValue, Step};
 use slate::test_lang::values::{Eval, Expr, Statement};
-use slate::test_lang::{Ask, Flow, Guard, Hole, Imported, Name, NameKind, Over, Param, RunVars, Values, When};
+use slate::test_lang::{Ask, Flow, Guard, Hole, Imported, Name, NameKind, Over, Param, Rows, RunVars, Values, When};
 use slate::wire::Info;
 
 use crate::DriveArgs;
@@ -190,6 +190,13 @@ pub struct Test {
     pub names: Arc<BTreeMap<usize, Vec<Name>>>,
     /// The `before` and `after` blocks it plays in, outermost first.
     pub hooks: Arc<Vec<Hook>>,
+    /// A data-driven test's name as written, `${…}` and all, before and
+    /// after it's made a test of each row: `-t` finds its rows by it.
+    pub template: Option<String>,
+    /// A data-driven test's `for`: what the run makes a test of each row from.
+    pub rows: Option<Arc<Rows>>,
+    /// A data-driven test's row: the item's name and its value.
+    pub row: Option<(String, Held)>,
 }
 
 impl Test {
@@ -253,6 +260,7 @@ impl Test {
     /// The report before anything plays: every step skipped.
     pub fn report(&self) -> TestReport {
         let mut report = TestReport::new(&self.name, Some(self.file.clone()));
+        report.template = self.template.clone();
         report.steps = self
             .lines
             .iter()
@@ -374,6 +382,9 @@ fn read_with(path: &Path, expand: Expand) -> Result<Vec<Test>, Unread> {
         functions: Default::default(),
         names: Default::default(),
         hooks: Default::default(),
+        template: None,
+        rows: None,
+        row: None,
     }])
 }
 
@@ -400,7 +411,12 @@ pub fn read_all_with(paths: &[PathBuf], expand: Expand) -> Result<Vec<Test>, Exi
     if !unset.is_empty() {
         return Err(Exit::config(unset.join("\n")));
     }
-    // Two tests with one name, from two folders or files, get a folder each.
+    unique(&mut tests);
+    Ok(tests)
+}
+
+/// Two tests with one name, from two folders or files, get a folder each.
+fn unique(tests: &mut [Test]) {
     for index in 0..tests.len() {
         let mut name = tests[index].name.clone();
         let mut count = 1;
@@ -410,7 +426,6 @@ pub fn read_all_with(paths: &[PathBuf], expand: Expand) -> Result<Vec<Test>, Exi
         }
         tests[index].name = name;
     }
-    Ok(tests)
 }
 
 /// Parses a steps file's text. A problem reads `<line>: …` or
@@ -656,7 +671,7 @@ pub fn play<W: Write>(
 ) -> TestReport {
     let started = Instant::now();
     let mut report = test.report();
-    reporter.test_start(&test.name, Some(&test.file));
+    reporter.test_start(&report);
     let mut recorder = Recorder::new(client.clone(), options.ffmpeg.clone());
     let captures = out.join("captures");
     // Time spent paused at a breakpoint isn't the test's.
@@ -705,6 +720,9 @@ pub fn play<W: Write>(
                 from: None,
                 paused: Duration::ZERO,
             };
+            if let Some((var, value)) = &test.row {
+                player.scope.set(var, value.clone());
+            }
             if let Some(walk) = &options.walk {
                 walk.see(client, &format!("at the start of {}", test.name));
             }
@@ -1414,21 +1432,7 @@ impl<W: Write> Player<'_, '_, W> {
 
     /// What a `for` goes over.
     fn items(&mut self, over: &Over) -> Result<Vec<Held>, Problem> {
-        match over {
-            Over::Value(expr) => match self.eval(expr)? {
-                Held::List(items) => Ok(items),
-                other => Err(Problem::error(format!("a for goes over a list, not {}", other.show()))),
-            },
-            Over::Range(low, high) => {
-                let whole = |value: Held| match value {
-                    Held::Number(number) if number.fract() == 0. && number.abs() < 1e15 => Ok(number as i64),
-                    other => Err(Problem::error(format!("a range goes between whole numbers, not {}", other.show()))),
-                };
-                let (low, high) = (whole(self.eval(low)?)?, whole(self.eval(high)?)?);
-                let numbers: Vec<i64> = if low <= high { (low..=high).collect() } else { (high..=low).rev().collect() };
-                Ok(numbers.into_iter().map(|number| Held::Number(number as f64)).collect())
-            }
-        }
+        items(over, "a for goes", &mut |expr| self.eval(expr))
     }
 
     /// The timeout that ran out, of the blocks the lines playing are in.
@@ -1694,9 +1698,15 @@ fn choice<T: clap::ValueEnum>(set: &Set<String>, key: &str) -> Result<T, Exit> {
 fn picked(tests: Vec<Test>, tags: &[String], skip: &[String], names: &[String]) -> Result<Vec<Test>, Exit> {
     let all = tests.len();
     let has = |test: &Test, tags: &[String]| test.tags.iter().any(|tag| tags.contains(tag));
+    // A data-driven test's rows go by their own names and the name as written.
     let named = |test: &Test| {
         let name = test.name.to_lowercase();
-        names.is_empty() || names.iter().any(|part| name.contains(&part.to_lowercase()))
+        let template = test.template.as_deref().map(str::to_lowercase);
+        names.is_empty()
+            || names
+                .iter()
+                .map(|part| part.to_lowercase())
+                .any(|part| name.contains(&part) || template.as_ref().is_some_and(|template| template.contains(&part)))
     };
     let left: Vec<Test> = tests
         .into_iter()
@@ -1719,6 +1729,44 @@ fn picked(tests: Vec<Test>, tags: &[String], skip: &[String], names: &[String]) 
         return Err(Exit::config(format!("none of the {all} tests is {}", said.join(" and "))));
     }
     Ok(left)
+}
+
+/// The tests a run plays, of those read: picked by their tags first, so a
+/// data-driven test's rows are worked out only when it may play (its tags
+/// are each row's); then each row made a test, and picked by its name or
+/// its test's as written.
+fn to_play(
+    tests: Vec<Test>,
+    tags: &[String],
+    skip: &[String],
+    names: &[String],
+    seed: u64,
+    secrets: &[Vars],
+) -> Result<Vec<Test>, Exit> {
+    let tests = picked(tests, tags, skip, &[])?;
+    let mut tests = rows::expand(tests, seed, secrets)?;
+    unique(&mut tests);
+    picked(tests, tags, skip, names)
+}
+
+/// The items a for or a test's rows go over (`what`, said as `a for
+/// goes`): a list's, or a range's whole numbers, both ends in.
+fn items(over: &Over, what: &str, eval: &mut dyn FnMut(&Expr) -> Result<Held, Problem>) -> Result<Vec<Held>, Problem> {
+    match over {
+        Over::Value(expr) => match eval(expr)? {
+            Held::List(items) => Ok(items),
+            other => Err(Problem::error(format!("{what} over a list, not {}", other.show()))),
+        },
+        Over::Range(low, high) => {
+            let whole = |value: Held| match value {
+                Held::Number(number) if number.fract() == 0. && number.abs() < 1e15 => Ok(number as i64),
+                other => Err(Problem::error(format!("a range goes between whole numbers, not {}", other.show()))),
+            };
+            let (low, high) = (whole(eval(low)?)?, whole(eval(high)?)?);
+            let numbers: Vec<i64> = if low <= high { (low..=high).collect() } else { (high..=low).rev().collect() };
+            Ok(numbers.into_iter().map(|number| Held::Number(number as f64)).collect())
+        }
+    }
 }
 
 /// `slate drive`: plays each steps file, and each test of a `.slate` file,
@@ -1752,7 +1800,8 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<Walk>>) -> Result<Code, Exi
     let mut fill = RunFill { explicit, flags: &flags, secrets: Vec::new() };
     let tests = read_all_with(&args.steps, &mut fill)?;
     let secrets = fill.secrets;
-    let tests = picked(tests, &args.tag, &args.skip_tag, &args.test)?;
+    let seed = args.seed.unwrap_or_else(values::new_seed);
+    let tests = to_play(tests, &args.tag, &args.skip_tag, &args.test, seed, &secrets)?;
     let debug = debugging
         .then(|| Debugger::new(&args.break_at, Box::new(BufReader::new(std::io::stdin()))))
         .transpose()
@@ -1814,7 +1863,6 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<Walk>>) -> Result<Code, Exi
     };
     std::fs::create_dir_all(&args.out)
         .map_err(|error| Exit::config(format!("making {}: {error}", args.out.display())))?;
-    let seed = args.seed.unwrap_or_else(values::new_seed);
     let update_baselines = args.update_baselines;
     let options =
         Options { shots, record, encoding, ffmpeg, update_baselines, debug, walk, seed, secrets: secrets.clone() };
@@ -1939,7 +1987,7 @@ fn not_played<W: Write>(test: &Test, reporter: &mut Reporter<'_, W>) -> TestRepo
     let mut report = test.report();
     report.status = Status::Skipped;
     report.warnings.push("not played: the debugger stopped the run".into());
-    reporter.test_start(&test.name, Some(&test.file));
+    reporter.test_start(&report);
     for step in &report.steps {
         reporter.step(&test.name, step);
     }
@@ -2085,6 +2133,9 @@ mod tests {
             functions: Default::default(),
             names: Default::default(),
             hooks: Default::default(),
+            template: None,
+            rows: None,
+            row: None,
         }
     }
 
@@ -2592,10 +2643,15 @@ mod tests {
             functions: Default::default(),
             names: Default::default(),
             hooks: Default::default(),
+            template: None,
+            rows: None,
+            row: None,
         };
         assert!(server_ready(&test).unwrap_err().starts_with("s.json:1: step 1: a selector in until"));
     }
 }
+
+mod rows;
 
 #[cfg(test)]
 mod fill_tests;

@@ -367,11 +367,31 @@ pub struct App {
 /// A `test "name" @tag {` block.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Test {
+    /// As written: a data-driven test's `${…}` left in, to fill from each row.
     pub name: String,
     pub tags: Vec<String>,
     /// The line `test` is on.
     pub line: usize,
     pub lines: Vec<Line>,
+    /// `test "name" for row in <value> {`: the test is played once for each
+    /// item of the value, `row` the item.
+    pub rows: Option<Rows>,
+}
+
+/// `for row in <value>` on a test's line: what makes one test of each item.
+/// The run works the value out before any test plays (no app is up, so it
+/// can't read a tree) and names each test from its `${…}`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rows {
+    /// The line `test` is on.
+    pub line: usize,
+    /// The item's name in the test's lines and its name.
+    pub var: String,
+    pub over: Over,
+    /// The test's name with a token where each of `holes` is.
+    pub name: String,
+    /// The `${…}` in the test's name, each filled from the item.
+    pub holes: Vec<Hole>,
 }
 
 /// What one line of a test does, and the line.
@@ -936,7 +956,24 @@ impl<'a> Reader<'a> {
         let line = cursor.line();
         cursor.expect("test").ok()?;
         let header = self.test_header(&mut cursor);
-        let opened = header.is_some() && self.open(&mut cursor, "a test's name and tags");
+        let mut ctx = Ctx { names: Names::default(), handler: false, in_fn: false };
+        let mut rows = None;
+        let opened = match header {
+            Some(_) if cursor.peek_word() == Some("for") => match self.rows(&mut cursor, &mut ctx) {
+                Ok(found) => {
+                    rows = Some(found);
+                    true
+                }
+                Err(error) => {
+                    self.errors.push(error);
+                    // Its name's `${…}` are told no more: the line has its problem.
+                    let _ = self.holes.take(line, &|_| true);
+                    false
+                }
+            },
+            Some(_) => self.open(&mut cursor, "a test's name and tags"),
+            None => false,
+        };
         let (name, tags) = match header {
             Some(header) if opened => header,
             _ => {
@@ -944,11 +981,78 @@ impl<'a> Reader<'a> {
                 return None;
             }
         };
-        let lines = self.lines(line, "this test", &mut Ctx { names: self.kept_names(), handler: false, in_fn: false });
+        let rows = rows.map(|(var, over)| self.row_name(line, &name, var, over));
+        // As written, `${…}` and all: two tests can't be called the same.
+        let mut name = name;
+        self.holes.restore(&mut name);
+        // The before all blocks' values, and the row's item.
+        for kept in &self.kept {
+            ctx.names.add(&kept.name);
+        }
+        let lines = self.lines(line, "this test", &mut ctx);
         if let Err((line, message)) = statement::check_names(&lines) {
             self.errors.push(self.line_error(line, message));
         }
-        Some(Test { name, tags, line, lines })
+        Some(Test { name, tags, line, lines, rows })
+    }
+
+    /// `for row in <value> {` after a test's name and tags: the item's name
+    /// and the value, the name put in `ctx` for the test's lines.
+    fn rows(&mut self, cursor: &mut Cursor<'a>, ctx: &mut Ctx) -> Result<(String, Over), Error> {
+        let opens = cursor.cut_brace();
+        cursor.expect("for")?;
+        let at = cursor.here();
+        let (var, over) = for_header(cursor, ctx, &self.defs, &self.kept)?;
+        cursor.end()?;
+        if !opens {
+            return Err(cursor.error(
+                "a test's steps go in a { … } block: end the line with {, like test \"signs in as ${u.name}\" for u in users {",
+            ));
+        }
+        const SAYS: &str = "a test's rows are worked out before the app starts, so they can't read its tree: \
+                            give a list, a range, file json \"rows.json\" or shell json \"…\"";
+        let reads = match &over {
+            Over::Value(Expr::Find { .. }) => true,
+            Over::Value(value) => value.reads_tree(),
+            Over::Range(low, high) => low.reads_tree() || high.reads_tree(),
+        };
+        // A before all block's value reads as a selector here: it isn't set yet.
+        let source = cursor.since(at);
+        let source = source.split_once(" in ").map_or(source, |(_, over)| over);
+        // Its words outside quotes: every other piece between `"`s is quoted.
+        let words =
+            || source.split('"').step_by(2).flat_map(|code| code.split(|c: char| !(c.is_alphanumeric() || c == '_')));
+        if let Some(kept) = self.kept.iter().find(|kept| words().any(|word| word == kept.name)) {
+            return Err(cursor.error_at(
+                at,
+                format!(
+                    "a test's rows are worked out before the before all blocks run, so they can't use `{}` ({})",
+                    kept.name, kept.by
+                ),
+            ));
+        }
+        if reads {
+            return Err(cursor.error_at(at, SAYS));
+        }
+        Ok((var, over))
+    }
+
+    /// The test's name, called `name` on `line`, with the `${…}` its rows
+    /// fill: each names the row's item or a run variable.
+    fn row_name(&mut self, line: usize, name: &str, var: String, over: Over) -> Rows {
+        let holes = self.holes.take(line, &|name| name == var).unwrap_or_default();
+        let (inside, outside): (Vec<Hole>, Vec<Hole>) = holes.into_iter().partition(|hole| name.contains(&hole.token));
+        for hole in outside {
+            if matches!(&hole.path, Expr::Text(_)) {
+                continue;
+            }
+            let message = format!(
+                "{}: the rows' value can't use `{var}`, which is each of its items; ${{…}} with it goes in the test's name and lines",
+                hole.written()
+            );
+            self.errors.push(self.line_error(line, message));
+        }
+        Rows { line, var, over, name: name.to_owned(), holes: inside }
     }
 
     /// Before the rest: each `import "path"`, its file read and what it
@@ -1819,33 +1923,7 @@ fn block_header(cursor: &mut Cursor, ctx: &mut Ctx, defs: &Defs, kept: &[Kept]) 
     let word = cursor.word("a block")?;
     Ok(match word {
         "for" => {
-            let var_at = cursor.here();
-            let var = cursor.word("the loop's variable, like for name in [\"a\", \"b\"] {")?.to_owned();
-            if values::reserved(&var) {
-                return Err(
-                    cursor.error_at(var_at, format!("{var} is the language's own; call the variable something else"))
-                );
-            }
-            if let Some((what, line)) = defs.claimant(&var) {
-                return Err(
-                    cursor.error_at(var_at, format!("`{var}` is {what} ({line}); call the variable something else"))
-                );
-            }
-            if let Some(problem) = shadows(kept, ctx, &var) {
-                return Err(cursor.error_at(var_at, problem));
-            }
-            cursor.expect("in")?;
-            let over = if cursor.peek_mark("[") || values::starts_value(cursor, &ctx.names) {
-                let first = values::value(cursor, &ctx.names)?;
-                if cursor.eat_mark("..") {
-                    Over::Range(first, values::value(cursor, &ctx.names)?)
-                } else {
-                    Over::Value(first)
-                }
-            } else {
-                Over::Value(Expr::Find { node: cursor.target()?, fields: None })
-            };
-            ctx.names.add(&var);
+            let (var, over) = for_header(cursor, ctx, defs, kept)?;
             Flow::For { var, over }
         }
         "retry" => {
@@ -1871,6 +1949,31 @@ fn block_header(cursor: &mut Cursor, ctx: &mut Ctx, defs: &Defs, kept: &[Kept]) 
         "if" => Flow::Branch(Some(statement::guard(cursor, &ctx.names)?)),
         _ => return Err(cursor.error_at(at, format!("a {word} block goes in a precondition block"))),
     })
+}
+
+/// `name in <value>`, after `for`: the variable, put in `ctx`, and what it
+/// goes over.
+fn for_header(cursor: &mut Cursor, ctx: &mut Ctx, defs: &Defs, kept: &[Kept]) -> Result<(String, Over), Error> {
+    let var_at = cursor.here();
+    let var = cursor.word("the loop's variable, like for name in [\"a\", \"b\"] {")?.to_owned();
+    if values::reserved(&var) {
+        return Err(cursor.error_at(var_at, format!("{var} is the language's own; call the variable something else")));
+    }
+    if let Some((what, line)) = defs.claimant(&var) {
+        return Err(cursor.error_at(var_at, format!("`{var}` is {what} ({line}); call the variable something else")));
+    }
+    if let Some(problem) = shadows(kept, ctx, &var) {
+        return Err(cursor.error_at(var_at, problem));
+    }
+    cursor.expect("in")?;
+    let over = if cursor.peek_mark("[") || values::starts_value(cursor, &ctx.names) {
+        let first = values::value(cursor, &ctx.names)?;
+        if cursor.eat_mark("..") { Over::Range(first, values::value(cursor, &ctx.names)?) } else { Over::Value(first) }
+    } else {
+        Over::Value(Expr::Find { node: cursor.target()?, fields: None })
+    };
+    ctx.names.add(&var);
+    Ok((var, over))
 }
 
 /// A test's name names its folder in the run: no `/`, and not hidden.
@@ -1958,6 +2061,8 @@ mod hook_tests;
 mod if_tests;
 #[cfg(test)]
 mod import_tests;
+#[cfg(test)]
+mod rows_tests;
 #[cfg(test)]
 mod tests;
 

@@ -117,6 +117,11 @@ impl<'a> Cursor<'a> {
         self.pos
     }
 
+    /// The line's code from `from`, a place `here` gave, to where it's read to.
+    pub fn since(&self, from: usize) -> &'a str {
+        &self.text[from.min(self.pos)..self.pos]
+    }
+
     fn rest(&self) -> &'a str {
         &self.text[self.pos..]
     }
