@@ -129,7 +129,8 @@ impl Reader<'_> {
                     return line;
                 }
                 depth -= 1;
-            } else if code.ends_with('{') {
+            } else if code.ends_with('{') && !code.starts_with('}') {
+                // `} else {` closes one block and opens the next.
                 depth += 1;
             }
         }
@@ -536,6 +537,15 @@ test "sends" @smoke @mail {
         assert_eq!(outline.block_at(16).unwrap().name, "send_to");
         assert_eq!(outline.block_at(9).unwrap().path, "inbox");
         assert_eq!(outline.block_at(4), None);
+    }
+
+    #[test]
+    fn an_if_s_else_closes_one_branch_and_opens_the_next() {
+        let outline =
+            Outline::read("fn f() {\n  if #a {\n    tap #a\n  } else {\n    tap #b\n  }\n}\ntest \"t\" {\n}\n");
+        let ends: Vec<(&str, usize, usize)> =
+            outline.symbols.iter().map(|symbol| (symbol.name.as_str(), symbol.line, symbol.end_line)).collect();
+        assert_eq!(ends, [("f", 0, 6), ("t", 7, 8)]);
     }
 
     #[test]

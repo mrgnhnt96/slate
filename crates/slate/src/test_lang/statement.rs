@@ -44,7 +44,7 @@ use crate::steps::{
 use super::condition::check;
 use super::cursor::Cursor;
 use super::values::{self, Eval, Names, Statement};
-use super::{Action, Error, Line, Video};
+use super::{Action, Ask, Error, Guard, Line, Video};
 
 /// Reads a line of a test: its actions, each checked as a steps file's
 /// step is. `names` are the variables the lines before it `let`.
@@ -161,11 +161,16 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
         }
         "wait" => {
             if cursor.eat("for") {
+                let wait = |within: Option<u64>| within.unwrap_or(steps::UNTIL_TIMEOUT);
                 return Ok(vec![match checked(cursor, names, true)? {
-                    Checked::Node(check, timeout) => {
-                        Action::Step(Step::Until(Until { node: check.node, condition: check.condition, timeout }))
+                    Checked::Node(check, within) => Action::Step(Step::Until(Until {
+                        node: check.node,
+                        condition: check.condition,
+                        timeout: wait(within),
+                    })),
+                    Checked::Value(cond, within) => {
+                        eval(cursor, Statement::Expect { cond, within: Some(wait(within)) })
                     }
-                    Checked::Value(cond, within) => eval(cursor, Statement::Expect { cond, within: Some(within) }),
                 }]);
             }
             step(Step::Wait(cursor.duration("how long to wait, like wait 300ms, or wait for #node")?))
@@ -203,21 +208,31 @@ fn literal_text(cursor: &mut Cursor) -> Option<String> {
     (cursor.at_end() || cursor.peek_word() == Some("into")).then_some(text)
 }
 
-/// What `expect` or `wait for` checks: a node, as a step checks it, or a
-/// value the runner works out.
+/// What `expect`, `wait for` or `if` checks: a node, as a step checks it,
+/// or a value the runner works out; and its `within`, when it has one.
 enum Checked {
-    Node(crate::check::Check, u64),
-    Value(values::Cond, u64),
+    Node(crate::check::Check, Option<u64>),
+    Value(values::Cond, Option<u64>),
+}
+
+/// What an `if` or `else if` asks, after the word: a check or a condition,
+/// as `expect` takes them, and maybe `within 2s`.
+pub(super) fn guard(cursor: &mut Cursor, names: &Names) -> Result<Guard, Error> {
+    Ok(match checked(cursor, names, true)? {
+        Checked::Node(check, within) => Guard { ask: Ask::Node(check), within },
+        Checked::Value(cond, within) => Guard { ask: Ask::Value(cond), within },
+    })
 }
 
 /// A check on a node when the line reads as one, so it plays as a step
 /// anywhere; else a condition on values. A line that only says what a node
 /// check says shows its problem as one; when neither reads, the problem
-/// shown is the one found furthest along the line.
-fn checked(cursor: &mut Cursor, names: &Names, wait: bool) -> Result<Checked, Error> {
+/// shown is the one found furthest along the line. `waits` says whether it
+/// may end with `within 3s`.
+fn checked(cursor: &mut Cursor, names: &Names, waits: bool) -> Result<Checked, Error> {
     let start = cursor.here();
-    let ends = |cursor: &mut Cursor| -> Result<u64, Error> {
-        let timeout = if wait { within(cursor)?.unwrap_or(steps::UNTIL_TIMEOUT) } else { 0 };
+    let ends = |cursor: &mut Cursor| -> Result<Option<u64>, Error> {
+        let timeout = if waits { within(cursor)? } else { None };
         cursor.end()?;
         Ok(timeout)
     };

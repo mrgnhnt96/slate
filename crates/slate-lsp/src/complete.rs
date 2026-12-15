@@ -65,6 +65,8 @@ const STEPS: &[(&str, &str, &str)] = &[
     ("timeout", "timeout ${1:5s} {\n\t$0\n}", "lines that must finish in time"),
     ("on error", "on error {\n\t$0\n}", "lines run when the test fails"),
     ("precondition", "precondition {\n\tcheck {\n\t\t$1\n\t}\n\tsetup {\n\t\t$0\n\t}\n}", "set up what a check needs"),
+    ("if", "if ${1:condition} {\n\t$0\n}", "lines played when a check or condition holds"),
+    ("if else", "if ${1:condition} {\n\t$2\n} else {\n\t$0\n}", "one set of lines or the other"),
 ];
 
 /// Value functions a line's expression can call.
@@ -326,6 +328,7 @@ mod tests {
         assert!(labels(1, None).contains(&"run".to_owned()));
         assert!(labels(7, None).contains(&"click".to_owned()));
         assert!(labels(10, None).contains(&"wait for".to_owned()));
+        assert!(labels(10, None).contains(&"if".to_owned()) && labels(7, None).contains(&"if else".to_owned()));
         assert!(labels(10, None).contains(&"send".to_owned()));
         assert_eq!(labels(17, None), ["test", "app", "fn", "screen", "alias", "import"]);
     }

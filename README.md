@@ -435,8 +435,26 @@ A test's lines (and a function's) can sit in blocks:
 | `timeout 5s {` | Failing the test when they take longer: a step that ends past the time fails, the rest don't play, and a `wait for … within` in it waits no longer than the time left. A line ending `timeout 2s` is a block of that one line. |
 | `on error {` | Only when a line of the block it's in (or the test) fails: then its lines play, and the test still fails, at the step that failed. A step of its own that fails is a warning. One to a block. |
 | `precondition { check { … } setup { … } }` | `check`; only when it fails, `setup`, then `check` again, which must pass. Each on its own line. |
+| `if … { } else if … { } else { }` | Those of the first branch whose condition holds, or the `else`'s when none does. Below. |
 
-The report shows where each step played from: `for who = "ann" › write_to(who) › tap inbox.compose`, `try 2/3 › expect #fresh`, `on error › shot "failed"`. Calls and blocks are played by Slate over the app's server, as value lines are.
+An `if` asks anything `expect` takes: a check on a node or a condition on values. Each `else if` and `else` goes on the line of the `}` before it, and the `else` comes last:
+
+```
+if #banner is visible within 2s {
+  tap #close
+} else if count(row in #inbox) > 20 {
+  tap #mark-read
+} else {
+  shot "quiet"
+}
+```
+
+- A check reads the tree once; one that doesn't hold just picks the next branch, and never fails the test. With `within 2s` it reads again until it holds or the time runs out (or the `timeout` block it's in does). A value read from a node that isn't there, such as `text(#banner)`, counts as not holding too. A condition that can't be worked out at all, comparing text with `>` say, fails the test as an error.
+- A `let` in a branch is known only in that branch, since it may not play.
+- They go in tests, functions and before and after blocks. An `after each` can shoot only the tests that failed: `if test.status == "failed" { shot "failed" }`, each part on its own line.
+- `if` and `else` can't name a function, screen or alias.
+
+The report shows where each step played from: `for who = "ann" › write_to(who) › tap inbox.compose`, `try 2/3 › expect #fresh`, `on error › shot "failed"`, and the branch an `if` took, `if #banner is visible › tap #close` or `else › shot "quiet"`. Calls and blocks are played by Slate over the app's server, as value lines are.
 
 ## Drive an app through its own server
 

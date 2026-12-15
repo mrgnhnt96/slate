@@ -64,7 +64,7 @@ pub fn play<W: Write>(
             if !test.hooks.is_empty() {
                 "before and after blocks"
             } else if test.has_flow() {
-                "calls and blocks (for, retry, timeout, on error, precondition)"
+                "calls and blocks (if, for, retry, timeout, on error, precondition)"
             } else if test.has_values() {
                 "value lines (let, and the lines that use values)"
             } else {

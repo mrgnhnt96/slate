@@ -62,6 +62,13 @@
 //!   on error {
 //!     shot "failed"
 //!   }
+//!   if #banner is visible within 2s {
+//!     tap #close
+//!   } else if unread > 3 {
+//!     click #mark-read
+//!   } else {
+//!     shot "quiet"
+//!   }
 //! }
 //! ```
 //! Selectors are [`crate::select`]'s, written straight into the line. A
@@ -277,6 +284,30 @@ pub enum Flow {
     Check,
     /// A precondition's `setup {`.
     Setup,
+    /// `if <condition> {` and its `} else if <condition> {` and `} else {`
+    /// blocks: its lines are a [`Flow::Branch`] block for each, and the
+    /// first whose condition holds plays.
+    If,
+    /// One of an `if`'s branches: what it asks, nothing for `else`.
+    Branch(Option<Guard>),
+}
+
+/// What an `if` or `else if` asks: a check on a node or a condition on
+/// values, as `expect` takes them. A check reads the tree once, or with
+/// `within` again until it holds or that many milliseconds pass; one that
+/// doesn't hold is no, not a failure.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Guard {
+    pub ask: Ask,
+    pub within: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ask {
+    /// `#banner is visible`: a check on a node.
+    Node(crate::check::Check),
+    /// `unread > 3`: a condition on values.
+    Value(values::Cond),
 }
 
 /// What a `for` goes over.
@@ -664,7 +695,7 @@ struct Ctx {
 }
 
 /// The words that start a block in a test or a function.
-const BLOCKS: &[&str] = &["for", "retry", "timeout", "on", "precondition", "check", "setup"];
+const BLOCKS: &[&str] = &["for", "retry", "timeout", "on", "precondition", "check", "setup", "if"];
 
 impl<'a> Reader<'a> {
     fn new(text: &'a str, defs: Defs) -> Self {
@@ -707,20 +738,42 @@ impl<'a> Reader<'a> {
     }
 
     /// A block's lines up to its `}`: each one read by `line`.
-    fn body(&mut self, start: usize, what: &str, mut line: impl FnMut(&mut Self, Cursor<'a>)) {
+    fn body(&mut self, start: usize, what: &str, line: impl FnMut(&mut Self, Cursor<'a>)) {
+        self.body_until(start, what, false, line);
+    }
+
+    /// A block's lines up to its `}`, each one read by `line`. With
+    /// `branches` (an `if`'s), a `} else` line ends it too and is given back.
+    fn body_until(
+        &mut self,
+        start: usize,
+        what: &str,
+        branches: bool,
+        mut line: impl FnMut(&mut Self, Cursor<'a>),
+    ) -> Option<Cursor<'a>> {
         loop {
-            let Some(cursor) = self.next_line() else {
+            let Some(mut cursor) = self.next_line() else {
                 self.errors.push(self.line_error(start, format!("{what} has no closing }}")));
-                return;
+                return None;
             };
             if cursor.code() == "}" {
-                return;
+                return None;
+            }
+            if else_line(cursor.code()) {
+                if branches {
+                    return Some(cursor);
+                }
+                // Its } closes this block; the else's lines are left out.
+                self.errors.push(cursor.error(format!("{what} isn't an if block, so no else goes after it")));
+                if cursor.code().ends_with('{') {
+                    self.skip_block();
+                }
+                return None;
             }
             // A block that never closes would take every block after it.
             if starts_block(cursor.code()) {
-                let mut cursor = cursor;
                 self.errors.push(cursor.error(format!("{what} (line {start}) has no closing }} before this")));
-                return;
+                return None;
             }
             line(self, cursor);
         }
@@ -736,6 +789,10 @@ impl<'a> Reader<'a> {
                 return;
             }
             self.lines.next();
+            // `} else {` closes a branch and opens the next.
+            if else_line(code) {
+                continue;
+            }
             if code == "}" {
                 if depth == 0 {
                     return;
@@ -1058,8 +1115,20 @@ impl<'a> Reader<'a> {
 
     /// A body's lines up to its `}`: statements, calls and blocks.
     fn lines(&mut self, start: usize, what: &str, ctx: &mut Ctx) -> Vec<Line> {
+        self.lines_until(start, what, ctx, false).0
+    }
+
+    /// A body's lines up to its `}`, and with `branches` the `} else` line
+    /// that ended it, when one did.
+    fn lines_until(
+        &mut self,
+        start: usize,
+        what: &str,
+        ctx: &mut Ctx,
+        branches: bool,
+    ) -> (Vec<Line>, Option<Cursor<'a>>) {
         let mut lines = Vec::new();
-        self.body(start, what, |reader, cursor| reader.body_line(cursor, ctx, &mut lines));
+        let closer = self.body_until(start, what, branches, |reader, cursor| reader.body_line(cursor, ctx, &mut lines));
         let mut handler = None;
         for line in &lines {
             if matches!(&line.action, Action::Block(Block { flow: Flow::OnError, .. })) {
@@ -1071,7 +1140,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        lines
+        (lines, closer)
     }
 
     fn body_line(&mut self, mut cursor: Cursor<'a>, ctx: &mut Ctx, lines: &mut Vec<Line>) {
@@ -1080,8 +1149,15 @@ impl<'a> Reader<'a> {
             lines.extend(self.block(cursor, ctx));
             return;
         }
+        if cursor.peek_word() == Some("else") {
+            self.errors.push(cursor.error("else goes on the line of its if block's }, like } else {"));
+            if cursor.code().ends_with('{') {
+                self.skip_block();
+            }
+            return;
+        }
         if cursor.code().ends_with('{') {
-            self.errors.push(cursor.error("only for, retry, timeout, on error and precondition open a block here"));
+            self.errors.push(cursor.error("only if, for, retry, timeout, on error and precondition open a block here"));
             self.skip_block();
             return;
         }
@@ -1180,6 +1256,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         let lines = match flow {
+            Flow::Branch(_) => return Some(self.if_chain(line, code, flow, ctx)),
             Flow::Precondition => self.precondition(line, ctx),
             Flow::OnError => {
                 let was = std::mem::replace(&mut ctx.handler, true);
@@ -1193,6 +1270,61 @@ impl<'a> Reader<'a> {
             }
         };
         Some(Line { action: Action::Block(Block { flow, code, lines }), line })
+    }
+
+    /// An `if` block, its first line read (`flow`, its first branch), and
+    /// the `} else if` and `} else` blocks after it. A `let` in a branch is
+    /// known only in that branch, as it may not play.
+    fn if_chain(&mut self, start: usize, code: String, first: Flow, ctx: &mut Ctx) -> Line {
+        let mut branches = Vec::new();
+        let (mut flow, mut branch_code, mut at) = (first, code.clone(), start);
+        loop {
+            let what = if at == start { "this if block".to_owned() } else { format!("the {branch_code} block") };
+            let mut inner = Ctx { names: ctx.names.clone(), handler: ctx.handler };
+            let (lines, closer) = self.lines_until(at, &what, &mut inner, true);
+            let last = flow == Flow::Branch(None);
+            branches.push(Line { action: Action::Block(Block { flow, code: branch_code, lines }), line: at });
+            let Some(mut closer) = closer else {
+                break;
+            };
+            let opens = closer.code().ends_with('{');
+            match self.else_header(&mut closer, ctx, last) {
+                Ok(next) => {
+                    at = closer.line();
+                    branch_code = closer.code().trim_start_matches('}').trim_start().to_owned();
+                    flow = next;
+                }
+                Err(error) => {
+                    self.errors.push(error);
+                    if opens {
+                        self.skip_block();
+                    }
+                    break;
+                }
+            }
+        }
+        Line { action: Action::Block(Block { flow: Flow::If, code, lines: branches }), line: start }
+    }
+
+    /// `} else {` or `} else if <condition> {`, read up to its `{`: the
+    /// branch it opens. `after_else` says the branch before was an `else`.
+    fn else_header(&self, cursor: &mut Cursor<'a>, ctx: &Ctx, after_else: bool) -> Result<Flow, Error> {
+        cursor.expect_mark("}")?;
+        let at = cursor.here();
+        cursor.expect("else")?;
+        if after_else {
+            return Err(cursor.error_at(at, "an if block's else is its last branch: else if goes before it"));
+        }
+        if !cursor.cut_brace() {
+            return Err(cursor.expected("{ at the end of the line, the branch's lines on the lines after"));
+        }
+        let flow = if cursor.eat("if") {
+            Flow::Branch(Some(statement::guard(cursor, &ctx.names)?))
+        } else {
+            cursor.end().map_err(|_| cursor.expected("{, or if and a condition, after else"))?;
+            Flow::Branch(None)
+        };
+        Ok(flow)
     }
 
     /// A precondition's lines: its `check {` block, then its `setup {`.
@@ -1277,6 +1409,15 @@ impl<'a> Reader<'a> {
         });
         Some(app)
     }
+}
+
+/// Whether a line is `} else ...`: an if block's branch closing and the
+/// next opening.
+fn else_line(code: &str) -> bool {
+    code.strip_prefix('}').is_some_and(|rest| {
+        let rest = rest.trim_start();
+        rest.strip_prefix("else").is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    })
 }
 
 /// Whether a line starts a block that goes at the top of a file.
@@ -1377,6 +1518,7 @@ fn block_header(cursor: &mut Cursor, ctx: &mut Ctx, defs: &Defs) -> Result<Flow,
             Flow::OnError
         }
         "precondition" => Flow::Precondition,
+        "if" => Flow::Branch(Some(statement::guard(cursor, &ctx.names)?)),
         _ => return Err(cursor.error_at(at, format!("a {word} block goes in a precondition block"))),
     })
 }
@@ -1460,6 +1602,8 @@ fn app_line(app: &mut App, cursor: &mut Cursor) -> Result<(), Error> {
 mod flow_tests;
 #[cfg(test)]
 mod hook_tests;
+#[cfg(test)]
+mod if_tests;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]

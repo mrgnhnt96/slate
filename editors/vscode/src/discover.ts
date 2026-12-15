@@ -41,7 +41,8 @@ function closing(lines: string[], start: number): number {
         return at;
       }
       depth--;
-    } else if (code.endsWith('{')) {
+    } else if (code.endsWith('{') && !code.startsWith('}')) {
+      // `} else {` closes one block and opens the next.
       depth++;
     }
   }

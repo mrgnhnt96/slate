@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 use slate::steps::{self, Compare, NodeValue, SetValue, Step};
 use slate::test_lang::values::{Eval, Expr, Statement};
-use slate::test_lang::{Flow, Imported, Name, NameKind, Over, Param, When};
+use slate::test_lang::{Ask, Flow, Guard, Imported, Name, NameKind, Over, Param, When};
 use slate::wire::Info;
 
 use crate::DriveArgs;
@@ -922,7 +922,8 @@ impl<W: Write> Player<'_, '_, W> {
             return Ok(());
         };
         // A step with its own `timeout` is a block of one line: stop at the step.
-        if let Item::Block { lines, .. } = &line.item
+        if let Item::Block { flow, lines, .. } = &line.item
+            && *flow != Flow::If
             && lines.first().is_some_and(|inner| inner.line == line.line)
         {
             return Ok(());
@@ -1100,6 +1101,68 @@ impl<W: Write> Player<'_, '_, W> {
             // Played by the lines they're in.
             Flow::OnError => Ok(()),
             Flow::Check | Flow::Setup => self.lines(lines).map_err(|(_, fail)| fail),
+            // Its lines are its branches: the first that holds plays, its
+            // steps told as `if #banner is visible › tap #close`.
+            Flow::If => {
+                for branch in lines {
+                    let Item::Block { flow: Flow::Branch(guard), code, lines: inner } = &branch.item else {
+                        continue;
+                    };
+                    // The first is on the if's line, which paused already.
+                    if branch.line != line.line {
+                        self.pause(branch)?;
+                    }
+                    let outer = self.names.len();
+                    let names = self.names_of(branch);
+                    self.names.extend(names);
+                    let holds = match guard.as_ref().map_or(Ok(true), |guard| self.holds(guard)) {
+                        Ok(holds) => holds,
+                        Err(problem) => {
+                            let fail = self.failed(branch, problem);
+                            self.names.truncate(outer);
+                            return Err(fail);
+                        }
+                    };
+                    let result = if holds { Some(self.within(format!("{code} › "), inner)) } else { None };
+                    self.names.truncate(outer);
+                    if let Some(result) = result {
+                        return result;
+                    }
+                }
+                Ok(())
+            }
+            // Played by its if.
+            Flow::Branch(_) => self.lines(lines).map_err(|(_, fail)| fail),
+        }
+    }
+
+    /// Whether an `if`'s guard holds. A check reads the tree once, or with
+    /// `within` again until it holds or that runs out (or the timeouts it's
+    /// in do); one that doesn't hold is no, not a failure. A value that
+    /// can't be worked out (a wrong kind, a shell command that fails) is.
+    fn holds(&mut self, guard: &Guard) -> Result<bool, Problem> {
+        /// How often a check with `within` reads the tree again.
+        const POLL: Duration = Duration::from_millis(250);
+        if let Some(problem) = self.overdue() {
+            return Err(problem);
+        }
+        let within = match (guard.within, self.left()) {
+            (Some(within), Some(left)) => within.min(left),
+            (within, _) => within.unwrap_or(0),
+        };
+        let deadline = Instant::now() + Duration::from_millis(within);
+        let client = self.client;
+        let mut tree = || Ok(client.tree()?.tree());
+        loop {
+            let (holds, reads_tree) = match &guard.ask {
+                Ask::Node(check) => (check.evaluate(&tree()?).is_ok(), true),
+                Ask::Value(cond) => (self.scope.test(cond, &mut tree)?, cond.reads_tree()),
+            };
+            let now = Instant::now();
+            if holds || !reads_tree || now >= deadline {
+                return Ok(holds);
+            }
+            std::thread::sleep(POLL.min(deadline - now));
         }
     }
 
@@ -2243,3 +2306,5 @@ mod tests {
 mod flow_tests;
 #[cfg(test)]
 mod hook_tests;
+#[cfg(test)]
+mod if_tests;

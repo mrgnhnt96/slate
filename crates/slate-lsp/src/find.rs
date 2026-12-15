@@ -66,6 +66,8 @@ const WORDS: &[&str] = &[
     "precondition",
     "check",
     "setup",
+    "if",
+    "else",
     "error",
     "in",
     "find",
@@ -263,6 +265,9 @@ mod tests {
         assert_eq!(found("expect rows == 24", "rows"), None);
         assert_eq!(found("menu \"View > Hide\"", "View"), None);
         assert_eq!(found("tap #x // tap #y", "#y"), None);
+        assert_eq!(found("  if #banner is visible within 2s {", "banner").unwrap(), "#banner = #banner");
+        assert_eq!(found("  } else if count(row in #rows) > 2 {", "#rows").unwrap(), "row in #rows = row in #rows");
+        assert_eq!(found("  } else {", "else"), None);
     }
 
     #[test]

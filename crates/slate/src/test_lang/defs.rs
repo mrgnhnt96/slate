@@ -350,6 +350,8 @@ pub(super) const TAKEN: &[&str] = &[
     "precondition",
     "check",
     "setup",
+    "if",
+    "else",
     "fn",
     "screen",
     "alias",
