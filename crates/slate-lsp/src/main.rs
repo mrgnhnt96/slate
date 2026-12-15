@@ -19,6 +19,7 @@ mod find;
 mod hover;
 mod rank;
 mod scan;
+mod stages;
 mod text;
 
 use std::collections::HashMap;

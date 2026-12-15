@@ -6,6 +6,7 @@ use lsp_types::{CompletionItem, CompletionItemKind, InsertTextFormat};
 use slate::tree::{Node, Tree};
 
 use crate::scan::{Kind, Outline};
+use crate::stages;
 use crate::text;
 
 /// What a line can start with at the top of a file.
@@ -76,6 +77,7 @@ const VALUES: &[(&str, &str, &str)] = &[
     ("text", "text(${1:selector})", "a node's text"),
     ("number", "number(${1:selector})", "a node's text as a number"),
     ("node", "node(${1:selector})", "a node, to read its properties"),
+    ("null", "null", "no value, as JSON has it"),
 ];
 
 /// Roles most apps have, beside those in the running app's tree.
@@ -153,6 +155,14 @@ pub fn complete(source: &str, line: usize, byte: usize, tree: Option<&Tree>) -> 
                 ..Default::default()
             })
             .collect();
+    }
+    // After a `|` the next word is a stage.
+    let lead_text = before[..word_start].trim_end();
+    if lead_text.ends_with('|') && !lead_text.ends_with("||") {
+        return snippets(
+            stages::STAGES.iter().map(|(label, body, about)| (*label, body.to_string(), *about)),
+            CompletionItemKind::FUNCTION,
+        );
     }
     let first = before[..word_start].trim().is_empty();
     let block = outline.block_at(line).map(|symbol| symbol.kind);
@@ -360,5 +370,19 @@ mod tests {
         .unwrap();
         assert_eq!(labels(14, Some(&tree)), ["send"]);
         assert!(labels(14, None).is_empty());
+    }
+
+    #[test]
+    fn a_pipe_is_followed_by_stages() {
+        let source = "test \"t\" {\n  let n = users | \n  let m = a || b\n}\n";
+        let found: Vec<String> = complete(source, 1, source.lines().nth(1).unwrap().len(), None)
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        for stage in ["filter", "keys", "join", "flatten", "round"] {
+            assert!(found.contains(&stage.to_owned()), "{stage} in {found:?}");
+        }
+        assert!(!found.contains(&"button".to_owned()), "{found:?}");
+        assert!(labels(11, None).contains(&"null".to_owned()));
     }
 }

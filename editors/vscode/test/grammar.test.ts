@@ -86,3 +86,14 @@ test('colours if, else if and else', async () => {
   assert.ok(said.some((line) => line.startsWith('#banner:') && /entity|constant|variable/.test(line)), said.join('\n'));
   assert.ok(said.some((line) => line.startsWith('tap:') && /step/.test(line)));
 });
+
+test('colours data stages, null and ??', async () => {
+  const said = tokens(await grammar(), 'let names = user | keys | join ", " | round 2\nlet nick = user.nick ?? null');
+  const scope = (text: string) => said.find((line) => line.startsWith(`${text}:`)) ?? '';
+  assert.match(scope('keys'), /support\.function\.stage/, said.join('\n'));
+  assert.match(scope('join'), /support\.function\.stage/);
+  assert.match(scope('round'), /support\.function\.stage/);
+  assert.match(scope('??'), /operator/);
+  assert.match(scope('null'), /constant\.language/);
+  assert.match(scope('|'), /operator/);
+});

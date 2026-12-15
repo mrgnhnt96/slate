@@ -39,6 +39,8 @@ pub enum Value {
     Record(Vec<(String, Value)>),
     /// A node as the tree had it, without its children.
     Node(Box<Node>),
+    /// No value: JSON's `null`, or what `null` writes.
+    Null,
 }
 
 impl Value {
@@ -50,6 +52,7 @@ impl Value {
             Value::List(_) => "a list",
             Value::Record(_) => "a record",
             Value::Node(_) => "a node",
+            Value::Null => "null",
         }
     }
 
@@ -73,6 +76,28 @@ impl Value {
                 fields.iter().map(|(name, value)| format!("{name}: {}", value.shown())).collect::<Vec<_>>().join(", ")
             ),
             Value::Node(node) => node.describe(),
+            Value::Null => "null".to_owned(),
+        }
+    }
+
+    /// As JSON, for what writes a value out (a file, a request, a command's
+    /// input): text, numbers, true and false, lists and records as they
+    /// are, `null` as `null`, a node as its text. A number that isn't one
+    /// (a division's NaN) is `null`.
+    #[allow(dead_code)] // for the steps that save, send and pass values on
+    pub fn to_json(&self) -> serde_json::Value {
+        use serde_json::Value as Json;
+        match self {
+            Value::Text(text) => Json::String(text.clone()),
+            Value::Number(number) if number.fract() == 0. && number.abs() < 1e15 => Json::from(*number as i64),
+            Value::Number(number) => serde_json::Number::from_f64(*number).map_or(Json::Null, Json::Number),
+            Value::Bool(value) => Json::Bool(*value),
+            Value::List(items) => Json::Array(items.iter().map(Value::to_json).collect()),
+            Value::Record(fields) => {
+                Json::Object(fields.iter().map(|(name, value)| (name.clone(), value.to_json())).collect())
+            }
+            Value::Node(node) => Json::String(check::text(node).to_owned()),
+            Value::Null => Json::Null,
         }
     }
 
@@ -83,6 +108,7 @@ impl Value {
             Value::Number(number) => Ok(number_text(*number)),
             Value::Bool(value) => Ok(value.to_string()),
             Value::Node(node) => Ok(check::text(node).to_owned()),
+            Value::Null => Ok(String::new()),
             other => Err(wrong(format!("{} isn't text: {}", other.kind(), other.show()))),
         }
     }
@@ -377,7 +403,37 @@ impl<'s, 't> Env<'s, 't> {
                 let (value, from, to) = (self.value(value)?, self.value(from)?, self.value(to)?);
                 slice(&value, &from, &to)?
             }
+            Expr::Null => Value::Null,
+            Expr::Coalesce(value, fallback) => match self.optional(value)? {
+                Some(found) if found != Value::Null => found,
+                _ => self.value(fallback)?,
+            },
         })
+    }
+
+    /// `value`, or None when it names a field or key that isn't there, which
+    /// is what `??` takes the fallback for. Any other problem stays one.
+    fn optional(&mut self, value: &Expr) -> Result<Option<Value>, Problem> {
+        match value {
+            Expr::Field(from, name) => Ok(match self.optional(from)? {
+                Some(Value::Record(fields)) => {
+                    fields.into_iter().find(|(field, _)| field == name).map(|(_, value)| value)
+                }
+                Some(Value::Null) | None => None,
+                Some(other) => Some(field(&other, name)?),
+            }),
+            Expr::Index(from, at) => {
+                let at = self.value(at)?;
+                Ok(match (self.optional(from)?, &at) {
+                    (Some(Value::Record(fields)), Value::Text(key)) => {
+                        fields.into_iter().find(|(field, _)| field == key).map(|(_, value)| value)
+                    }
+                    (Some(Value::Null) | None, _) => None,
+                    (Some(other), _) => Some(index(&other, &at)?),
+                })
+            }
+            other => self.value(other).map(Some),
+        }
     }
 
     /// The nodes a selector matches: in a find's fields, inside the node
@@ -507,6 +563,84 @@ impl<'s, 't> Env<'s, 't> {
                 item.cloned().ok_or_else(|| Problem::failure("the list is empty"))?
             }
             Stage::Count => Value::Number(value.list("count")?.len() as f64),
+            Stage::Keys => match &value {
+                Value::Record(fields) => {
+                    Value::List(fields.iter().map(|(name, _)| Value::Text(name.clone())).collect())
+                }
+                other => return Err(wrong(format!("keys takes a record, not {}: {}", other.kind(), other.show()))),
+            },
+            Stage::Values => match &value {
+                Value::Record(fields) => Value::List(fields.iter().map(|(_, value)| value.clone()).collect()),
+                other => return Err(wrong(format!("values takes a record, not {}: {}", other.kind(), other.show()))),
+            },
+            Stage::Has(wanted) => {
+                let wanted = self.value(wanted)?;
+                Value::Bool(match &value {
+                    Value::Record(fields) => fields.iter().any(|(name, _)| Value::Text(name.clone()) == wanted),
+                    Value::List(items) => items.iter().any(|item| equal(item, &wanted)),
+                    other => {
+                        return Err(wrong(format!(
+                            "has takes a record or a list, not {}: {}",
+                            other.kind(),
+                            other.show()
+                        )));
+                    }
+                })
+            }
+            Stage::Join(separator) => {
+                let separator = self.value(separator)?.text()?;
+                let items = value.list("join")?.iter().map(Value::text).collect::<Result<Vec<_>, _>>()?;
+                Value::Text(items.join(&separator))
+            }
+            Stage::Split(separator) => {
+                let separator = self.value(separator)?.text()?;
+                if separator.is_empty() {
+                    return Err(wrong("split needs a separator that isn't empty"));
+                }
+                Value::List(
+                    value.text()?.split(separator.as_str()).map(|piece| Value::Text(piece.to_owned())).collect(),
+                )
+            }
+            Stage::Unique => {
+                let mut kept: Vec<Value> = Vec::new();
+                for item in value.list("unique")? {
+                    if !kept.iter().any(|seen| equal(seen, item)) {
+                        kept.push(item.clone());
+                    }
+                }
+                Value::List(kept)
+            }
+            Stage::Sum => Value::Number(numbers(&value, "sum")?.iter().sum()),
+            Stage::Min | Stage::Max => {
+                let name = if *stage == Stage::Min { "min" } else { "max" };
+                let numbers = numbers(&value, name)?;
+                let picked =
+                    numbers.iter().copied().reduce(|a, b| if *stage == Stage::Min { a.min(b) } else { a.max(b) });
+                Value::Number(picked.ok_or_else(|| Problem::failure(format!("{name} of an empty list")))?)
+            }
+            Stage::Round(places) => {
+                let scale = 10f64.powi(*places as i32);
+                each(&value, &mut |item| {
+                    let number =
+                        item.number().ok_or_else(|| wrong(format!("round takes numbers, not {}", item.show())))?;
+                    Ok(Value::Number((number * scale).round() / scale))
+                })?
+            }
+            Stage::Length => match &value {
+                Value::List(items) => Value::Number(items.len() as f64),
+                Value::Null => Value::Number(0.),
+                other => Value::Number(other.text()?.chars().count() as f64),
+            },
+            Stage::Flatten => {
+                let mut flat = Vec::new();
+                for item in value.list("flatten")? {
+                    match item {
+                        Value::List(inner) => flat.extend(inner.iter().cloned()),
+                        other => flat.push(other.clone()),
+                    }
+                }
+                Value::List(flat)
+            }
         })
     }
 
@@ -601,6 +735,7 @@ impl<'s, 't> Env<'s, 't> {
             }
             Some(Test::Empty) => {
                 let empty = match left {
+                    Value::Null => true,
                     Value::List(items) => items.is_empty(),
                     Value::Record(fields) => fields.is_empty(),
                     other => other.text()?.is_empty(),
@@ -715,6 +850,15 @@ fn node_field(node: &Node, name: &str) -> Result<Value, Problem> {
     })
 }
 
+/// A list's items as numbers, for `sum`, `min` and `max`.
+fn numbers(value: &Value, stage: &str) -> Result<Vec<f64>, Problem> {
+    value
+        .list(stage)?
+        .iter()
+        .map(|item| item.number().ok_or_else(|| wrong(format!("{stage} takes numbers, not {}", item.show()))))
+        .collect()
+}
+
 /// Text stages go over each of a list's items.
 fn each(value: &Value, apply: &mut dyn FnMut(&Value) -> Result<Value, Problem>) -> Result<Value, Problem> {
     match value {
@@ -737,6 +881,7 @@ fn equal(a: &Value, b: &Value) -> bool {
                 && a.iter().all(|(name, value)| b.iter().any(|(other, b)| other == name && equal(value, b)))
         }
         (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Null, Value::Null) => true,
         (Value::Node(a), Value::Node(b)) => a == b,
         (Value::Number(_), _) | (_, Value::Number(_)) => match (a.number(), b.number()) {
             (Some(a), Some(b)) => (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.),
@@ -804,7 +949,7 @@ fn parse_output(format: Format, output: &str) -> Result<Value, String> {
 fn from_json(json: serde_json::Value) -> Value {
     use serde_json::Value as Json;
     match json {
-        Json::Null => Value::Text(String::new()),
+        Json::Null => Value::Null,
         Json::Bool(value) => Value::Bool(value),
         Json::Number(number) => Value::Number(number.as_f64().unwrap_or(f64::NAN)),
         Json::String(text) => Value::Text(text),
@@ -1140,6 +1285,109 @@ let by = users[i].name"#,
     }
 
     #[test]
+    fn data_stages_work_on_records_lists_and_text() {
+        let said = values(
+            r#"let user = {name: "Ann", tags: ["b", "a", "b"], scores: [1.234, 2.5, 4]}
+let k = user | keys
+let v = user.scores | sum
+let has = user | has "name"
+let lacks = user | has "age"
+let inlist = user.tags | has "a"
+let joined = user.tags | join ", "
+let parts = "a,b,c" | split ","
+let once = user.tags | unique
+let low = user.scores | min
+let high = user.scores | max
+let r = user.scores | round 1
+let whole = 2.5 | round
+let len = "héllo" | length
+let n = user.tags | length
+let flat = [[1, 2], [3], 4] | flatten
+let vals = {a: 1, b: "x"} | values"#,
+        );
+        assert_eq!(
+            said,
+            [
+                r#"{name: "Ann", tags: ["b", "a", "b"], scores: [1.234, 2.5, 4]}"#,
+                r#"["name", "tags", "scores"]"#,
+                "7.734",
+                "true",
+                "false",
+                "true",
+                "\"b, a, b\"",
+                r#"["a", "b", "c"]"#,
+                r#"["b", "a"]"#,
+                "1.234",
+                "4",
+                "[1.2, 2.5, 4]",
+                "3",
+                "5",
+                "3",
+                "[1, 2, 3, 4]",
+                r#"[1, "x"]"#,
+            ]
+        );
+        assert_eq!(problem(r#"let x = "a" | keys"#).kind, Kind::Error);
+        assert_eq!(problem("let x = [] | min").kind, Kind::Failure);
+        assert_eq!(problem(r#"let x = ["a"] | sum"#).kind, Kind::Error);
+        assert_eq!(problem(r#"let x = "a" | split """#).kind, Kind::Error);
+    }
+
+    #[test]
+    fn json_null_is_a_value_of_its_own() {
+        let said = values(
+            r#"let data = shell json "echo '{\"a\": null, \"b\": 1}'"
+let a = data.a
+let joined = "x" + data.a + "y"
+expect data.a == null
+expect data.a is empty
+expect data.b != null
+expect "" != null
+expect data.a != ""
+expect null == null
+let len = data.a | length"#,
+        );
+        assert_eq!(said[1], "null");
+        assert_eq!(said[2], "\"xy\"");
+        assert_eq!(said[3], "0");
+        assert_eq!(Value::Null.show(), "null");
+        assert_eq!(Value::Null.text().unwrap(), "");
+        assert_eq!(problem("expect 1 == null").kind, Kind::Failure);
+    }
+
+    #[test]
+    fn writes_values_back_as_json() {
+        let value = Value::Record(vec![
+            ("b".into(), Value::List(vec![Value::Number(1.), Value::Number(2.5), Value::Null])),
+            ("a".into(), Value::Text("x".into())),
+            ("c".into(), Value::Bool(true)),
+            ("d".into(), Value::Number(f64::NAN)),
+        ]);
+        assert_eq!(value.to_json().to_string(), r#"{"b":[1,2.5,null],"a":"x","c":true,"d":null}"#);
+        let back = from_json(serde_json::from_str(r#"{"z": null, "y": [1, "a"]}"#).unwrap());
+        assert_eq!(back.to_json().to_string(), r#"{"z":null,"y":[1,"a"]}"#);
+    }
+
+    #[test]
+    fn coalesce_takes_the_fallback_for_a_missing_field_or_null() {
+        let said = values(
+            r#"let user = {name: "Ann", nick: null, tags: []}
+let a = user.nick ?? "none"
+let b = user.age ?? 0
+let c = user.name ?? "none"
+let d = user["age"] ?? "?"
+let e = user.age.deep ?? "deep"
+let f = user.nick ?? user.age ?? "last"
+let g = user.age ?? 1 + 1"#,
+        );
+        assert_eq!(&said[1..], ["\"none\"", "0", "\"Ann\"", "\"?\"", "\"deep\"", "\"last\"", "2"]);
+        // Without it a missing field still fails the line.
+        assert_eq!(problem("let user = {a: 1}\nlet b = user.age").kind, Kind::Error);
+        // Other problems aren't hidden by it.
+        assert_eq!(problem("let l = [1]\nlet b = l[5] ?? 0").kind, Kind::Error);
+    }
+
+    #[test]
     fn waits_until_a_value_holds() {
         let file =
             test_lang::parse("test \"t\" {\n  wait for count(row in #inbox) + 0 == 4 within 600ms\n}\n").unwrap();
@@ -1193,8 +1441,8 @@ let by = users[i].name"#,
   let who = shell text "echo hello"
   let age = users | map .age | first"#,
         );
-        // A JSON object's fields come in name order.
-        assert_eq!(said[0], r#"[{age: 3, name: "Ann"}]"#);
+        // A JSON object's fields come in the order it wrote them.
+        assert_eq!(said[0], r#"[{name: "Ann", age: 3}]"#);
         assert_eq!(said[1], r#"[{name: "Ann", note: "says \"hi\", ok"}, {name: "Bo", note: ""}]"#);
         assert_eq!(said[2], r#""hello""#);
         assert_eq!(said[3], "3");

@@ -137,6 +137,16 @@ mod tests {
     }
 
     #[test]
+    fn data_stages_null_and_coalesce_read_and_a_wrong_stage_is_pointed_at() {
+        let ok = "test \"t\" {\n  let u = {a: null, b: [1, 2]}\n  let k = u | keys | join \", \"\n  let n = u.a ?? null\n  \
+                  let r = u.b | sum | round 2\n  expect u | has \"a\"\n}\n";
+        assert!(diagnose(ok).is_empty(), "{:?}", diagnose(ok));
+        let found = diagnose("test \"t\" {\n  let k = [1] | wiggle\n}\n");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].message.contains("flatten"), "{found:?}");
+    }
+
+    #[test]
     fn imports_are_read_from_the_file_s_folder_the_editor_s_text_first() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("slate.toml"), "").unwrap();

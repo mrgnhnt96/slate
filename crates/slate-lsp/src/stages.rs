@@ -1,0 +1,44 @@
+//! The words a pipeline's stages and a few values go by, for completion
+//! and hover.
+
+/// A stage: its word, what completion inserts, and what it does.
+pub const STAGES: &[(&str, &str, &str)] = &[
+    ("filter", "filter ${1:.field > 0}", "the items a condition holds for"),
+    ("sort", "sort by ${1:.field}", "the items in order (`desc` for the other way)"),
+    ("map", "map ${1:.field}", "a value for each item"),
+    ("capture", "capture /${1:(\\d+)}/", "the regex's first group, or the match"),
+    ("as number", "as number", "the text as a number"),
+    ("as text", "as text", "the value as text"),
+    ("trim", "trim", "the text without the space around it"),
+    ("upper", "upper", "the text in capitals"),
+    ("lower", "lower", "the text in small letters"),
+    ("replace", "replace /${1:re}/ with ${2:\"x\"}", "the text with matches changed"),
+    ("lines", "lines", "the text's non-empty lines"),
+    ("first", "first", "a list's first item"),
+    ("last", "last", "a list's last item"),
+    ("count", "count", "how many items a list has"),
+    ("keys", "keys", "a record's field names, as a list"),
+    ("values", "values", "a record's values, as a list"),
+    ("has", "has ${1:\"key\"}", "whether a record has the key, or a list the item"),
+    ("join", "join ${1:\", \"}", "a list's items as one text, with a separator between"),
+    ("split", "split ${1:\",\"}", "a text's pieces, cut at the separator"),
+    ("unique", "unique", "a list without repeats"),
+    ("sum", "sum", "the total of a list of numbers"),
+    ("min", "min", "the least of a list of numbers"),
+    ("max", "max", "the most of a list of numbers"),
+    ("round", "round", "a number rounded; `round 2` keeps 2 places"),
+    ("length", "length", "how many characters a text has, or items a list has"),
+    ("flatten", "flatten", "a list of lists as one list"),
+];
+
+/// What hovering a value word shows: `null` and `??`.
+pub const NULL: &str = "**null**: no value, as JSON has it. It equals only `null`, is empty, joins into text as nothing \
+                        and is written back to JSON as `null`.";
+pub const COALESCE: &str = "**a ?? b**: `b` when `a` is a missing field or `null`; without `??` a missing field stops \
+                            the line.";
+
+/// What hovering a stage's word shows.
+pub fn stage_about(word: &str) -> Option<String> {
+    let (name, _, about) = STAGES.iter().find(|(name, ..)| name.split(' ').next() == Some(word))?;
+    Some(format!("**| {name}**: {about}."))
+}
