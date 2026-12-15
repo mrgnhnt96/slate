@@ -1,6 +1,7 @@
 //! Works out a test's value lines (see [`slate::test_lang::values`]) as the
 //! test plays: its variables, what they read from the app's tree, the data
-//! a command gives and the random picks a run's seed makes.
+//! a command gives, an HTTP API's replies and the random picks a run's seed
+//! makes.
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -14,11 +15,15 @@ use std::time::{Duration, Instant};
 use slate::check;
 use slate::test_lang::values::{Compare, Cond, Expr, Fake, Format, Op, Read, Stage, Statement, Test};
 use slate::tree::{Node, Target, Tree};
+use ureq::tls::Certificate;
 
 use crate::config::Vars;
 use crate::report::{Kind, Problem};
 
 mod clock;
+mod http;
+#[cfg(test)]
+mod http_tests;
 mod invent;
 
 /// How long a `shell` command may run.
@@ -291,6 +296,11 @@ pub struct Scope {
     now_said: bool,
     /// The run's secrets, masked in what `save` writes.
     secrets: Vec<Vars>,
+    /// Secrets an `http` request sent or got (an `Authorization` header, a
+    /// `token` field), which the report and what `save` writes show as `***`.
+    learned: Vec<String>,
+    /// Certificates `http` trusts in place of the webpki roots: a test's own.
+    roots: Vec<Certificate<'static>>,
 }
 
 /// What a value line did, for the report.
@@ -317,6 +327,8 @@ impl Scope {
             now_read: false,
             now_said: false,
             secrets: Vec::new(),
+            learned: Vec::new(),
+            roots: Vec::new(),
         }
     }
 
@@ -326,14 +338,15 @@ impl Scope {
         self
     }
 
+    /// `text` with the run's secrets, and those `http` sent or got, masked.
     fn hide(&self, text: &str) -> String {
-        self.secrets.iter().fold(text.to_owned(), |text, vars| vars.redact(&text))
+        self.masked(&self.secrets.iter().fold(text.to_owned(), |text, vars| vars.redact(&text)))
     }
 
     /// `value` with a secret's value in its text masked, before it's
     /// written (so a secret that JSON would escape is masked too).
     fn mask(&self, value: &Value) -> Value {
-        if self.secrets.is_empty() {
+        if self.secrets.is_empty() && self.learned.is_empty() {
             return value.clone();
         }
         match value {
@@ -344,6 +357,51 @@ impl Scope {
             }
             other => other.clone(),
         }
+    }
+
+    /// `text` with the secrets `http` sent or got as `***`, for the report.
+    pub fn masked(&self, text: &str) -> String {
+        self.learned.iter().fold(text.to_owned(), |text, secret| text.replace(secret.as_str(), "***"))
+    }
+
+    /// Keeps `secret` from the report, as written, quoted the way a report
+    /// shows text, and URL-encoded. Anything shorter than 4 characters is
+    /// too short to mask without mangling the rest.
+    fn learn(&mut self, secret: &str) {
+        if secret.chars().count() < 4 {
+            return;
+        }
+        let quoted = format!("{secret:?}");
+        for form in [secret.to_owned(), quoted[1..quoted.len() - 1].to_owned(), http::encode(secret)] {
+            if !self.learned.contains(&form) {
+                self.learned.push(form);
+            }
+        }
+        // The longest first, so a secret inside another masks after it.
+        self.learned.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    }
+
+    /// Learns the text under each secret name in a record or list, at any
+    /// depth: `{ token: "…" }`, `[{ password: "…" }]`.
+    fn learn_fields(&mut self, value: &Value) {
+        match value {
+            Value::Record(fields) => {
+                for (name, value) in fields {
+                    match value {
+                        Value::Text(text) if http::secret_name(name) => self.learn(text),
+                        value => self.learn_fields(value),
+                    }
+                }
+            }
+            Value::List(items) => items.iter().for_each(|item| self.learn_fields(item)),
+            _ => {}
+        }
+    }
+
+    /// Trusts these certificates in place of the webpki roots.
+    #[cfg(test)]
+    fn trust(&mut self, roots: Vec<Certificate<'static>>) {
+        self.roots = roots;
     }
 
     /// Works out a value. `tree` reads the app's tree now.
@@ -662,6 +720,67 @@ impl<'s, 't> Env<'s, 't> {
                     Fake::Text(length) => invent::text(*length, below),
                     Fake::Digits(length) => invent::digits(*length, below),
                 })
+            }
+            Expr::Http { method, url, headers, body, timeout } => {
+                let said = format!("http {} {url:?}", method.name().to_ascii_lowercase());
+                for secret in http::url_secrets(url) {
+                    self.scope.learn(&secret);
+                }
+                let mut sent = Vec::new();
+                for (name, value) in headers {
+                    let value = self.value(value)?.as_argument();
+                    if http::secret_name(name) {
+                        http::secret_parts(name, &value).iter().for_each(|secret| self.scope.learn(secret));
+                    }
+                    sent.push((name.clone(), value));
+                }
+                let body = match body {
+                    Some(value) => {
+                        let value = self.value(value)?;
+                        self.scope.learn_fields(&value);
+                        if !sent.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
+                            let json = matches!(value, Value::List(_) | Value::Record(_));
+                            let kind = if json { "application/json" } else { "text/plain; charset=utf-8" };
+                            sent.push(("Content-Type".to_owned(), kind.to_owned()));
+                        }
+                        Some(value.as_argument().into_bytes())
+                    }
+                    None => None,
+                };
+                let request = http::Request {
+                    method: *method,
+                    url,
+                    headers: sent,
+                    body,
+                    timeout: timeout.map_or(http::HTTP_TIMEOUT, |ms| Duration::from_millis(ms as u64)),
+                    roots: &self.scope.roots,
+                };
+                let reply = http::send(request).map_err(|problem| wrong(format!("{said}: {problem}")))?;
+                for (name, value) in &reply.headers {
+                    if http::secret_name(name) {
+                        http::secret_parts(name, value).iter().for_each(|secret| self.scope.learn(secret));
+                    }
+                }
+                let body = if !reply.is_json() {
+                    Value::Text(String::from_utf8_lossy(&reply.body).into_owned())
+                } else if reply.body.iter().all(u8::is_ascii_whitespace) {
+                    Value::Null
+                } else {
+                    let json = serde_json::from_slice(&reply.body)
+                        .map_err(|error| wrong(format!("{said}: its reply says it's JSON, but it isn't: {error}")))?;
+                    from_json(json)
+                };
+                self.scope.learn_fields(&body);
+                Value::Record(vec![
+                    ("status".into(), Value::Number(f64::from(reply.status))),
+                    (
+                        "headers".into(),
+                        Value::Record(
+                            reply.headers.into_iter().map(|(name, value)| (name, Value::Text(value))).collect(),
+                        ),
+                    ),
+                    ("body".into(), body),
+                ])
             }
         })
     }

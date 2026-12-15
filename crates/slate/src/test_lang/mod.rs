@@ -1332,7 +1332,8 @@ impl<'a> Reader<'a> {
         let Some(holes) = self.holes.take(line, &|name| ctx.names.has(name)) else {
             return;
         };
-        // A `shell` command's own `timeout 2m` is its option, not the line's.
+        // A `shell` command's or an `http` request's own `timeout 2m` is its
+        // option, not the line's.
         let timeout = match if has_shell(&code) { Ok(None) } else { cursor.timeout_suffix() } {
             Ok(timeout) => timeout,
             Err(error) => {
@@ -1960,8 +1961,12 @@ mod import_tests;
 #[cfg(test)]
 mod tests;
 
-/// Whether a line holds a `shell json|csv|text|result` value.
+/// Whether a line holds a `shell json|csv|text|result` value or an `http
+/// get|post|put|patch|delete` request.
 fn has_shell(code: &str) -> bool {
     let words: Vec<&str> = code.split_whitespace().collect();
-    words.windows(2).any(|pair| pair[0] == "shell" && matches!(pair[1], "json" | "csv" | "text" | "result"))
+    words.windows(2).any(|pair| {
+        (pair[0] == "shell" && matches!(pair[1], "json" | "csv" | "text" | "result"))
+            || (pair[0] == "http" && matches!(pair[1], "get" | "post" | "put" | "patch" | "delete"))
+    })
 }

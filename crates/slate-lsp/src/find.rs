@@ -87,6 +87,14 @@ const WORDS: &[&str] = &[
     "save",
     "file",
     "env",
+    "http",
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "headers",
+    "body",
     "contains",
     "starts",
     "matches",
@@ -292,6 +300,14 @@ mod tests {
         assert_eq!(found("  if #banner is visible within 2s {", "banner").unwrap(), "#banner = #banner");
         assert_eq!(found("  } else if count(row in #rows) > 2 {", "#rows").unwrap(), "row in #rows = row in #rows");
         assert_eq!(found("  } else {", "else"), None);
+    }
+
+    #[test]
+    fn a_request_s_words_are_not_selectors() {
+        let line = r#"  let r = http post "https://api.test" headers { Accept: "x" } body user timeout 5s"#;
+        for word in ["post", "api.test", "headers", "Accept", "body"] {
+            assert_eq!(found(line, word), None, "{word}");
+        }
     }
 
     #[test]

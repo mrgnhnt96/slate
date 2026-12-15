@@ -17,8 +17,15 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 tempfile = "3"
 toml = "1"
-# Plain HTTP to a loopback port: no TLS, no gzip.
-ureq = { version = "3", default-features = false }
+# HTTP to the app's loopback port, and a test's `http` requests: https with
+# rustls and the webpki roots, its crypto from ring (ureq's own `rustls`
+# feature brings aws-lc-rs, a C build). No gzip.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+# A certificate for the local TLS server the https tests talk to.
+rcgen = "0.14"
 
 [lints]
 workspace = true

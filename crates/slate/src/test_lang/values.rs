@@ -16,6 +16,8 @@
 //! let rows = file csv "fixtures/users.csv"   also json and text, from the test file's folder
 //! let key = env("API_KEY", "none")       a variable of the run's environment, with a default
 //! log rows | count                       into the report; save rows to "rows.json" (.csv, .txt)
+//! let r = http post "${base}/users" headers { "X-Key": key } body { name: "Ann" } timeout 5s
+//!                                        {status, headers, body}; also get, put, patch, delete
 //! let user = random users                one of a list; random between 1 and 6
 //! let due = now + 3d | format "yyyy-MM-dd"   a date-time, plus or minus a span (ms s m h d w)
 //! let id = uuid                          random email, random name, random text 12, random digits 6
@@ -113,6 +115,18 @@ pub enum Expr {
     /// `env("NAME")`, or `env("NAME", default)`: a variable of the run's
     /// environment, the default when it isn't set.
     Env(String, Option<Box<Expr>>),
+    /// `http get "url"`, with `headers { "Name": value }`, `body value` and
+    /// `timeout 30s` after it: the reply's `{ status, headers, body }`.
+    Http {
+        method: Method,
+        url: String,
+        /// Each header's name, as written, and its value.
+        headers: Vec<(String, Expr)>,
+        /// What it sends: text as it is, records and lists as JSON.
+        body: Option<Box<Expr>>,
+        /// Its own time limit, in milliseconds (at most [`SHELL_MAX_MS`]).
+        timeout: Option<i64>,
+    },
 }
 
 /// Made-up text a test can ask for.
@@ -160,8 +174,32 @@ pub enum Format {
     Result,
 }
 
-/// The longest a `shell` command may be given: 10 minutes.
+/// The longest a `shell` command or an `http` request may be given: 10
+/// minutes.
 pub const SHELL_MAX_MS: i64 = 600_000;
+
+/// An `http` request's method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl Method {
+    /// As HTTP has it: `GET`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Patch => "PATCH",
+            Method::Delete => "DELETE",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -322,7 +360,7 @@ pub fn check_save_name(name: &str) -> Result<(), String> {
 /// Names that read as something else.
 const RESERVED: &[&str] = &[
     "it", "true", "false", "text", "number", "count", "node", "find", "shell", "random", "null", "now", "uuid", "date",
-    "file", "env",
+    "file", "env", "http",
 ];
 
 /// Whether a name is the language's own, so no variable can have it.
@@ -393,7 +431,9 @@ pub(super) fn starts_value(cursor: &mut Cursor, names: &Names) -> bool {
     let next = cursor.peek_word();
     let value = match next {
         Some(word) if names.has(word) => true,
-        Some("true" | "false" | "null" | "find" | "shell" | "random" | "now" | "uuid" | "date" | "file") => true,
+        Some("true" | "false" | "null" | "find" | "shell" | "random" | "now" | "uuid" | "date" | "file" | "http") => {
+            true
+        }
         Some("env") => {
             cursor.eat("env");
             let call = cursor.eat_mark("(");
@@ -617,6 +657,27 @@ fn primary(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
             }
             return Ok(Expr::Random(Box::new(unary(cursor, place)?)));
         }
+        "http" => {
+            let method_at = cursor.here();
+            let method = match cursor.word("get, post, put, patch or delete, like http get \"https://example.com\"")? {
+                "get" => Method::Get,
+                "post" => Method::Post,
+                "put" => Method::Put,
+                "patch" => Method::Patch,
+                "delete" => Method::Delete,
+                other => {
+                    return Err(cursor
+                        .error_at(method_at, format!("a request is get, post, put, patch or delete, not {other}")));
+                }
+            };
+            let url_at = cursor.here();
+            let url = cursor.string("the URL in quotes, like http get \"https://example.com/users\"")?;
+            let filled = url.contains(super::fill::TOKEN) || url.contains("${");
+            if !filled && !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(cursor.error_at(url_at, format!("a URL starts with http:// or https://, not {url:?}")));
+            }
+            return http_options(cursor, place, method, url);
+        }
         _ => {}
     }
     if place.names.has(word) {
@@ -688,20 +749,93 @@ fn shell_options(cursor: &mut Cursor, place: Place, format: Format, command: Str
                 if timeout.is_some() {
                     return Err(twice(cursor));
                 }
-                let number_at = cursor.here();
-                let number = cursor.number("a time, like timeout 2m")?;
-                let Some(scale) = cursor.unit_after(SPANS) else {
-                    return Err(cursor.error_at(number_at, "a timeout needs its unit, like 30s or 2m"));
-                };
-                let ms = number * scale as f64;
-                if !(ms >= 1. && ms <= SHELL_MAX_MS as f64) {
-                    return Err(cursor.error_at(number_at, "a timeout is 1ms to 10m"));
-                }
-                timeout = Some(ms.round() as i64);
+                timeout = Some(time_limit(cursor)?);
             }
         }
     }
     Ok(Expr::Shell { format, command, env: env.unwrap_or_default(), input, timeout })
+}
+
+/// A command's or a request's `timeout 2m`, after `timeout`: 1ms to 10m, in
+/// milliseconds.
+fn time_limit(cursor: &mut Cursor) -> Result<i64, Error> {
+    let number_at = cursor.here();
+    let number = cursor.number("a time, like timeout 2m")?;
+    let Some(scale) = cursor.unit_after(SPANS) else {
+        return Err(cursor.error_at(number_at, "a timeout needs its unit, like 30s or 2m"));
+    };
+    let ms = number * scale as f64;
+    if !(ms >= 1. && ms <= SHELL_MAX_MS as f64) {
+        return Err(cursor.error_at(number_at, "a timeout is 1ms to 10m"));
+    }
+    Ok(ms.round() as i64)
+}
+
+/// What follows an `http` request's URL: `headers { "Name": value }`, `body
+/// value` and `timeout 30s`, each at most once, in any order.
+fn http_options(cursor: &mut Cursor, place: Place, method: Method, url: String) -> Result<Expr, Error> {
+    let (mut headers, mut body, mut timeout) = (None, None, None);
+    loop {
+        let at = cursor.here();
+        let Some(word) = cursor.peek_word().filter(|word| matches!(*word, "headers" | "body" | "timeout")) else {
+            break;
+        };
+        cursor.eat(word);
+        let twice = |cursor: &Cursor| cursor.error_at(at, format!("http takes {word} once"));
+        match word {
+            "headers" => {
+                if headers.is_some() {
+                    return Err(twice(cursor));
+                }
+                headers = Some(header_fields(cursor, place)?);
+            }
+            "body" => {
+                if body.is_some() {
+                    return Err(twice(cursor));
+                }
+                body = Some(Box::new(unary(cursor, place)?));
+            }
+            _ => {
+                if timeout.is_some() {
+                    return Err(twice(cursor));
+                }
+                timeout = Some(time_limit(cursor)?);
+            }
+        }
+    }
+    Ok(Expr::Http { method, url, headers: headers.unwrap_or_default(), body, timeout })
+}
+
+/// `{ "Content-Type": "text/plain", Accept: value }`: a header's name is a
+/// word, or in quotes when it has a `-`; each once, whatever its case.
+fn header_fields(cursor: &mut Cursor, place: Place) -> Result<Vec<(String, Expr)>, Error> {
+    cursor.expect_mark("{")?;
+    let mut seen: Vec<String> = Vec::new();
+    list_of(cursor, "}", |cursor| {
+        let at = cursor.here();
+        let name = if cursor.peek_mark("\"") {
+            cursor.string("a header's name, like { \"Content-Type\": \"text/plain\" }")?
+        } else {
+            cursor.word("a header's name, like { Accept: \"text/plain\" } or { \"X-Api-Key\": key }")?.to_owned()
+        };
+        let filled = name.contains(super::fill::TOKEN) || name.contains("${");
+        if !filled && (name.is_empty() || !name.bytes().all(header_name_byte)) {
+            return Err(
+                cursor.error_at(at, format!("{name:?} isn't a header's name: letters, digits and - like X-Api-Key"))
+            );
+        }
+        if seen.iter().any(|other| other.eq_ignore_ascii_case(&name)) {
+            return Err(cursor.error_at(at, format!("headers has {name} twice")));
+        }
+        seen.push(name.clone());
+        cursor.expect_mark(":")?;
+        Ok((name, expr(cursor, place)?))
+    })
+}
+
+/// Whether a byte may be in a header's name (RFC 9110's token).
+pub fn header_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
 fn record(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
@@ -886,6 +1020,9 @@ impl Expr {
             Expr::Pipe(value, stages) => value.reads_tree() || stages.iter().any(Stage::reads_tree),
             Expr::File { .. } => false,
             Expr::Env(_, default) => default.as_deref().is_some_and(Expr::reads_tree),
+            Expr::Http { headers, body, .. } => {
+                headers.iter().any(|(_, value)| value.reads_tree()) || body.as_deref().is_some_and(Expr::reads_tree)
+            }
         }
     }
 }
@@ -1252,5 +1389,45 @@ mod tests {
         for name in ["a", "a.png", ".json", ".hidden.json", "dir/a.json", "a:b.json"] {
             assert!(check_save_name(name).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn reads_http_requests_and_their_options_in_any_order() {
+        let Expr::Http { method, url, headers, body, timeout } = read(
+            r#"http post "https://api.test/users" timeout 5s body user headers { "X-Api-Key": key, Accept: "*/*" }"#,
+            &["user", "key"],
+        )
+        .unwrap() else {
+            panic!("a request");
+        };
+        assert_eq!((method, url.as_str(), timeout), (Method::Post, "https://api.test/users", Some(5000)));
+        assert_eq!(headers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["X-Api-Key", "Accept"]);
+        assert_eq!(body, Some(var("user")));
+        for (word, method) in
+            [("get", Method::Get), ("put", Method::Put), ("patch", Method::Patch), ("delete", Method::Delete)]
+        {
+            let Expr::Http { method: read_as, .. } = read(&format!("http {word} \"http://x\""), &[]).unwrap() else {
+                panic!("a request");
+            };
+            assert_eq!(read_as, method);
+        }
+        // A request is a value: its fields, a pipeline.
+        assert!(matches!(read(r#"http get "http://x" | count"#, &[]).unwrap(), Expr::Pipe(..)));
+    }
+
+    #[test]
+    fn a_wrong_http_request_says_what_is_wrong() {
+        let wrong = |text: &str| read(text, &["key"]).unwrap_err().message;
+        assert!(wrong(r#"http fetch "http://x""#).contains("get, post, put, patch or delete, not fetch"));
+        assert!(wrong(r#"http get "api.test/x""#).contains("starts with http:// or https://"));
+        assert!(wrong("http get").contains("URL in quotes"));
+        assert!(wrong(r#"http get "http://x" body 1 body 2"#).contains("http takes body once"));
+        assert!(wrong(r#"http get "http://x" timeout 11m"#).contains("10m"));
+        assert!(wrong(r#"http get "http://x" timeout 5"#).contains("unit"));
+        assert!(wrong(r#"http get "http://x" headers { "a b": key }"#).contains("isn't a header's name"));
+        assert!(wrong(r#"http get "http://x" headers { Accept: key, "accept": key }"#).contains("twice"));
+        // A URL with a run variable left in it is read as it is.
+        assert!(read(r#"http get "${base}/x""#, &[]).is_ok());
+        assert!(reserved("http"));
     }
 }

@@ -75,6 +75,9 @@ fn value_word(text: &str, byte: usize) -> Option<(String, (usize, usize))> {
     if matches!(word, "log" | "save") && text[..start].trim().is_empty() {
         return Some(((if word == "log" { stages::LOG } else { stages::SAVE }).to_owned(), (start, end)));
     }
+    if word == "http" && ["get", "post", "put", "patch", "delete"].iter().any(|method| after.starts_with(method)) {
+        return Some((stages::HTTP.to_owned(), (start, end)));
+    }
     // A stage is the word right after a `|`.
     let before = text[..start].trim_end();
     (before.ends_with('|') && !before.ends_with("||"))
@@ -104,8 +107,8 @@ pub fn hole(source: &str, line: usize, byte: usize, run: &[RunVar], kept: &[Kept
             };
             format!(
                 "**value** `{written}`\n\nFilled in as the line plays, from {from}: in text as it is, in a selector's \
-                 quotes escaped, in a shell command quoted for sh, and in a shot's, tree's or recording's name with \
-                 anything but letters, digits, `-`, `_`, `.` and spaces made `-`."
+                 quotes escaped, in a shell command quoted for sh, in a URL's path and query percent-encoded, and in a \
+                 shot's, tree's or recording's name with anything but letters, digits, `-`, `_`, `.` and spaces made `-`."
             )
         }
     };
@@ -236,6 +239,10 @@ mod tests {
         assert_eq!(&source.lines().nth(1).unwrap()[range.0..range.1], "join");
         assert!(hover(source, 1, at("??"), &mut app()).unwrap().0.contains("missing field"));
         assert!(hover(source, 1, at("null"), &mut app()).unwrap().0.contains("no value"));
+        let source = "test \"t\" {\n  let r = http post \"https://api.test\" body {a: 1}\n}\n";
+        let (said, range) = hover(source, 1, 12, &mut app()).unwrap();
+        assert!(said.starts_with("**http get|post"), "{said}");
+        assert_eq!(&source.lines().nth(1).unwrap()[range.0..range.1], "http");
     }
 
     #[test]

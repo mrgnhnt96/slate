@@ -100,6 +100,15 @@ const VALUES: &[(&str, &str, &str)] = &[
     ("file text", "file text \"${1:path}\"", "a file beside the test, as text"),
     ("env", "env(\"${1:NAME}\")", "a variable of the run's environment; env(\"NAME\", default) when it may be missing"),
     ("shell result", "shell result \"${1:command}\"", "{ code, stdout, stderr }; a failing exit isn't an error"),
+    (
+        "http get",
+        "http get \"${1:https://}\"",
+        "{ status, headers, body }; then headers { Name: value }, body value, timeout 30s",
+    ),
+    ("http post", "http post \"${1:https://}\" body ${2:value}", "sends a record or list as JSON, text as it is"),
+    ("http put", "http put \"${1:https://}\" body ${2:value}", "sends a record or list as JSON, text as it is"),
+    ("http patch", "http patch \"${1:https://}\" body ${2:value}", "sends a record or list as JSON, text as it is"),
+    ("http delete", "http delete \"${1:https://}\"", "{ status, headers, body }; a non-2xx status isn't an error"),
 ];
 
 /// Roles most apps have, beside those in the running app's tree.

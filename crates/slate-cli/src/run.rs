@@ -1162,11 +1162,13 @@ impl<W: Write> Player<'_, '_, W> {
 
     /// A step for `line` that failed before anything played: a call's
     /// arguments or a for's list that didn't work out.
-    fn failed(&mut self, line: &Line, problem: Problem) -> Fail {
+    fn failed(&mut self, line: &Line, mut problem: Problem) -> Fail {
         let index = self.report.steps.len() + 1;
         let mut step = self.step_report(index, self.described(&line.item), line, problem.status());
+        problem.redact(&|text| self.scope.masked(text));
         step.problem = Some(problem.clone());
         step.resolved = self.names.clone();
+        step.redact(&|text| self.scope.masked(text));
         self.reporter.step(&self.test.name, &step);
         self.report.steps.push(step);
         Fail::new(problem, Some(index))
@@ -1539,13 +1541,16 @@ impl<W: Write> Player<'_, '_, W> {
                 step.saved = saved.iter().map(|(kind, path)| Saved::new(*kind, out, path)).collect();
                 None
             }
-            Err(problem) => {
+            Err(mut problem) => {
+                // What an `http` request sent or got that's secret stays out.
+                problem.redact(&|text| self.scope.masked(text));
                 step.saved = kept.iter().map(|(kind, path)| Saved::new(*kind, out, path)).collect();
                 step.status = problem.status();
                 step.problem = Some(problem.clone());
                 Some(problem)
             }
         };
+        step.redact(&|text| self.scope.masked(text));
         self.reporter.step(&self.test.name, &step);
         if let Some(walk) = &options.walk {
             walk.see(client, &format!("after {}:{} {}", self.file(), line.line, step.step));
@@ -2396,6 +2401,28 @@ mod tests {
         assert_eq!(problem.kind, Kind::Failure);
         assert_eq!((problem.expected.as_deref(), problem.actual.as_deref()), (Some("== 3"), Some("2")));
         assert!(told.contains("→ 2"), "{told}");
+    }
+
+    #[test]
+    fn what_an_http_request_sends_or_gets_that_is_secret_stays_out_of_the_report() {
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /info" => Reply::json(200, fake::info(&["type"])),
+            "POST /login" => Reply::json(200, json!({"token": "tok-1234567", "user": "ann"})),
+            _ => Reply::json(200, json!({})),
+        });
+        let text = format!(
+            "test \"t\" {{\n  let r = http post \"http://127.0.0.1:{}/login\" body {{password: \"hunter22\"}}\n  \
+             expect r.body.token == r.body.user\n}}\n",
+            fake.port
+        );
+        let test = crate::lang::tests(Path::new("t.slate"), &text, &mut unexpanded).unwrap().remove(0);
+        let (report, _out, told) = played(&fake, &test, Shots::Never);
+        assert!(report.steps[0].step.contains(r#"token: "***""#), "{:?}", report.steps[0].step);
+        assert!(report.steps[0].step.contains(r#"user: "ann""#), "{:?}", report.steps[0].step);
+        let problem = report.problem.unwrap();
+        assert_eq!(problem.actual.as_deref(), Some(r#""***""#));
+        let all = format!("{told}{:?}", report.steps);
+        assert!(!all.contains("tok-1234567") && !all.contains("hunter22"), "{all}");
     }
 
     #[test]
