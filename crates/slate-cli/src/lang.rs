@@ -163,6 +163,7 @@ pub fn tests(path: &Path, text: &str, expand: Expand) -> Result<Vec<Test>, Strin
                 row: None,
                 name: test.name,
                 tags: test.tags,
+                needs: test.needs,
                 file: file.clone(),
                 path: path.to_owned(),
                 lines: lines(test.lines),

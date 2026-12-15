@@ -26,6 +26,7 @@ use crate::config::{self, Set, Vars};
 use crate::debug::{Breakpoint, Command, Debugger};
 use crate::doctor::Walk;
 use crate::drive::Launch;
+use crate::env::{self, Environment, Provided, Record};
 use crate::lang;
 use crate::launch::{self, Instances, Want};
 use crate::record::{self, Encoding, Recorder, Video};
@@ -177,6 +178,9 @@ pub struct Test {
     pub name: String,
     /// A test block's tags, for `--tags` and `--exclude-tags`.
     pub tags: Vec<String>,
+    /// A test block's needs: what the run's `--env` must provide for it to
+    /// play (`env.rs`).
+    pub needs: Vec<String>,
     /// The file as given.
     pub file: String,
     pub path: PathBuf,
@@ -378,6 +382,7 @@ fn read_with(path: &Path, expand: Expand) -> Result<Vec<Test>, Unread> {
     Ok(vec![Test {
         name,
         tags: Vec::new(),
+        needs: Vec::new(),
         file,
         path: path.to_owned(),
         lines,
@@ -1819,6 +1824,14 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<Walk>>) -> Result<Code, Exi
         }
     }
     let settings = config::settings(explicit, folders, &flags).map_err(Exit::config)?;
+    // The environment's record, checked before anything plays.
+    let setup = settings.env.as_ref().map(|env| EnvRun::check(env, args.parallel, args.to.as_deref())).transpose()?;
+    let provided = setup.as_ref().map_or_else(Provided::nothing, EnvRun::provided);
+    let needs: Vec<(&str, &[String])> = tests.iter().map(|test| (test.name.as_str(), test.needs.as_slice())).collect();
+    let plan = env::plan(&needs, &provided);
+    let total = tests.len();
+    let mut slots: Vec<Option<Test>> = tests.into_iter().map(Some).collect();
+    let tests: Vec<Test> = plan.play.iter().filter_map(|index| slots[*index].take()).collect();
     let shots: Shots = choice(&settings.shots, "shots")?;
     let video: Video = choice(&settings.video, "video")?;
     let record = settings.record.value;
@@ -1866,6 +1879,9 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<Walk>>) -> Result<Code, Exi
     };
     std::fs::create_dir_all(&args.out)
         .map_err(|error| Exit::config(format!("making {}: {error}", args.out.display())))?;
+    if let Some(setup) = &setup {
+        setup.record.write(&args.out.join(env::OUT_NAME)).map_err(Exit::config)?;
+    }
     let update_baselines = args.update_baselines;
     let options =
         Options { shots, record, encoding, ffmpeg, update_baselines, debug, walk, seed, secrets: secrets.clone() };
@@ -1877,9 +1893,26 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<Walk>>) -> Result<Code, Exi
     let started = (SystemTime::now(), Instant::now());
     // Where the run is told while nothing else is telling it.
     let live = || if aside { Output::Aside } else { Output::Live };
-    reporter(live()).run_start(tests.len(), &args.out, seed);
-    let mut reports = play_all(&workers, &tests, &args.out, &options, &reporter, live);
+    reporter(live()).run_start(total, &args.out, seed);
+    // Those the run's needs skip are told first, and go in the run in their places.
+    let mut ordered: Vec<Option<TestReport>> = vec![None; total];
+    for (index, why) in &plan.skipped {
+        let test = slots[*index].as_ref().expect("a skipped test stays in its slot");
+        ordered[*index] = Some(skipped(test, &format!("skipped: {why}"), &mut reporter(live())));
+    }
+    let played = play_all(&workers, &tests, &args.out, &options, &reporter, live);
     drop(leases);
+    for (index, report) in plan.play.iter().zip(played) {
+        ordered[*index] = Some(report);
+    }
+    let mut reports: Vec<TestReport> = ordered.into_iter().flatten().collect();
+    if let (Some(setup), Some(fresh)) = (&setup, plan.fresh)
+        && let Some(report) = reports.get(fresh)
+        && report.status != Status::Skipped
+        && let Err(problem) = setup.use_fresh_install(&report.name, &args.out)
+    {
+        eprintln!("slate: warning: the fresh install wasn't marked used: {problem}");
+    }
     if !secrets.is_empty() {
         for report in &mut reports {
             report.redact(&redact);
@@ -1985,17 +2018,94 @@ fn play_all<'a>(
     reports.into_inner().unwrap_or_else(|poison| poison.into_inner()).into_iter().flatten().collect()
 }
 
-/// A test the debugger stopped the run before.
-fn not_played<W: Write>(test: &Test, reporter: &mut Reporter<'_, W>) -> TestReport {
+/// A test that isn't played, told with `warning` saying why.
+fn skipped<W: Write>(test: &Test, warning: &str, reporter: &mut Reporter<'_, W>) -> TestReport {
     let mut report = test.report();
     report.status = Status::Skipped;
-    report.warnings.push("not played: the debugger stopped the run".into());
+    report.warnings.push(warning.to_owned());
     reporter.test_start(&report);
     for step in &report.steps {
         reporter.step(&test.name, step);
     }
     reporter.test_end(&report);
     report
+}
+
+/// A run's `--env`: its record, checked against it before the first test.
+struct EnvRun {
+    env: Environment,
+    record: Record,
+    /// Where the record is kept.
+    path: PathBuf,
+}
+
+impl EnvRun {
+    /// The environment's record, once the run's connection is the
+    /// environment's device and app and the record agrees with the
+    /// environment: anything else stops the run (exit 4) before anything
+    /// plays.
+    fn check(env: &Environment, parallel: Option<u16>, to: Option<&str>) -> Result<Self, Exit> {
+        let name = &env.name;
+        if parallel.is_some_and(|count| count > 1) {
+            return Err(Exit::config(format!("--env {name} runs on one device: leave --parallel out")));
+        }
+        let Some(to) = to else {
+            return Err(Exit::config(format!(
+                "--env {name}: slate drive doesn't connect to an environment's device itself yet: \
+                 slate connect to {} and {}, then give --to",
+                env.device.value, env.app.value
+            )));
+        };
+        let dir = crate::connect::connections_dir().map_err(Exit::config)?;
+        let connection = crate::connect::Connection::load(&dir, to).map_err(Exit::connect)?;
+        env::matches(env, &connection.link)
+            .map_err(|problem| Exit::config(format!("--env {name} --to {to}: {problem}")))?;
+        let path = env.record_path(&launch::home().map_err(Exit::config)?);
+        Self::with(env, Record::read(&path).map_err(Exit::config)?, path)
+    }
+
+    /// The environment's `record`, read from `path`, once it agrees.
+    fn with(env: &Environment, record: Option<Record>, path: PathBuf) -> Result<Self, Exit> {
+        let name = &env.name;
+        let record = record.ok_or_else(|| {
+            Exit::config(format!(
+                "env {name}: no record of its setup on {} for {} ({}): setting the device up isn't built yet",
+                env.device.value,
+                env.app.value,
+                path.display()
+            ))
+        })?;
+        let differences = record.differences(env, &env.device.value);
+        if !differences.is_empty() {
+            return Err(Exit::config(env::stop_message(name, &record, &differences)));
+        }
+        Ok(Self { env: env.clone(), record, path })
+    }
+
+    fn provided(&self) -> Provided {
+        Provided {
+            env: Some(self.env.name.clone()),
+            provides: self.env.provides.value.clone(),
+            fresh: self.record.fresh(),
+        }
+    }
+
+    /// The fresh install was used up by `test`: said in the record and its
+    /// copy in the run folder.
+    fn use_fresh_install(&self, test: &str, out: &Path) -> Result<(), String> {
+        let mut record = self.record.clone();
+        let Some(fresh) = &mut record.fresh_install else {
+            return Ok(());
+        };
+        fresh.used_by = Some(test.to_owned());
+        record.write(&self.path)?;
+        record.write(&out.join(env::OUT_NAME))
+    }
+}
+
+/// A test the debugger stopped the run before.
+fn not_played<W: Write>(test: &Test, reporter: &mut Reporter<'_, W>) -> TestReport {
+    skipped(test, "not played: the debugger stopped the run", reporter)
 }
 
 /// Where a test is told: straight to stdout, or held until it's done so
@@ -2129,6 +2239,7 @@ mod tests {
         Test {
             name: "t".into(),
             tags: Vec::new(),
+            needs: Vec::new(),
             file: "t.json".into(),
             path: "t.json".into(),
             lines: parse(text).unwrap(),
@@ -2669,6 +2780,7 @@ mod tests {
         let test = Test {
             name: "s".into(),
             tags: Vec::new(),
+            needs: Vec::new(),
             file: "s.json".into(),
             path: "s.json".into(),
             lines,
@@ -2686,6 +2798,8 @@ mod tests {
 
 mod rows;
 
+#[cfg(test)]
+mod env_tests;
 #[cfg(test)]
 mod fill_tests;
 #[cfg(test)]

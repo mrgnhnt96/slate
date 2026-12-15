@@ -10,6 +10,7 @@ mod connect;
 mod debug;
 mod doctor;
 mod drive;
+mod env;
 #[cfg(test)]
 mod fake;
 mod lang;
@@ -349,6 +350,10 @@ pub struct DriveArgs {
     #[arg(long = "exclude-tags", visible_alias = "skip-tag", value_name = "TAG", value_parser = tag,
           value_delimiter = ',')]
     pub skip_tag: Vec<String>,
+    /// Set the device up as this [env.<name>] of slate.toml says before the first test, and stop when it
+    /// isn't; tests that need what it doesn't provide (needs in a .slate file) are skipped.
+    #[arg(long, value_name = "NAME")]
+    pub env: Option<String>,
     /// Play only the tests whose name has this in it, any case; give it again for any of several.
     #[arg(short = 't', long = "test", value_name = "NAME")]
     pub test: Vec<String>,
@@ -373,6 +378,7 @@ impl DriveArgs {
             record: self.record.then_some(true),
             video: self.video.and_then(|video| name(video.to_possible_value())),
             parallel: self.parallel.map(usize::from),
+            env: self.env.clone(),
             ..self.project.flags()
         }
     }
@@ -476,6 +482,18 @@ mod tests {
         assert_eq!(args.size, Some(Size { width: 800., height: 500. }));
         assert_eq!((args.wait, args.timeout), (None, None));
         assert_eq!(args.app, ["app", "-v"]);
+    }
+
+    #[test]
+    fn drive_takes_an_environment() {
+        let args = parse_drive(&["drive", "--steps", "s.slate", "--out", "o", "--env", "first-launch", "--to", "sim"])
+            .unwrap();
+        assert_eq!(args.flags().env.as_deref(), Some("first-launch"));
+        assert_eq!(parse_drive(&["drive", "--steps", "s.slate", "--out", "o"]).unwrap().flags().env, None);
+        match command(&["config", "--env", "first-launch"]).unwrap() {
+            Command::Config(args) => assert_eq!(args.env.as_deref(), Some("first-launch")),
+            other => panic!("not a config: {other:?}"),
+        }
     }
 
     #[test]

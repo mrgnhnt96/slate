@@ -670,6 +670,9 @@ pub struct ProjectArgs {
 pub struct ConfigArgs {
     #[command(flatten)]
     pub project: ProjectArgs,
+    /// Print this [env.<name>] too, and the file each of its keys came from.
+    #[arg(long, value_name = "NAME")]
+    pub env: Option<String>,
     /// Test files, whose folders' slate.toml count too.
     pub tests: Vec<PathBuf>,
 }
@@ -721,7 +724,8 @@ impl ProjectArgs {
 
 /// `slate config`.
 pub fn config_command(args: &ConfigArgs) -> Result<(), String> {
-    let settings = crate::config::settings(args.project.config.as_deref(), &args.tests, &args.project.flags())?;
+    let flags = crate::config::Flags { env: args.env.clone(), ..args.project.flags() };
+    let settings = crate::config::settings(args.project.config.as_deref(), &args.tests, &flags)?;
     println!("{}", crate::config::describe(&settings));
     Ok(())
 }

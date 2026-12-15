@@ -40,12 +40,20 @@
 //! description = "The test account's password"
 //! secret = true        # never printed
 //! env = "TEST_PASSWORD" # the environment variable that fills it (SLATE_VAR_PASSWORD when left out)
+//!
+//! [env.android-denied] # a named test environment, for --env (env.rs)
+//! device = { android = "emulator-5554" }
+//! app = "com.example.app"
+//! permissions = { camera = "denied" }
 //! ```
 //!
 //! ```toml
 //! # slate.local.toml, kept out of git
 //! [vars]
 //! password = "hunter2"
+//!
+//! [env.android-denied] # its keys win over slate.toml's for that environment
+//! device = { android = "R58M123" }
 //! ```
 
 use std::collections::BTreeMap;
@@ -54,6 +62,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use slate::Size;
+
+use crate::env::{EnvFile, Environment, Table};
 
 /// The file's name.
 pub const FILE_NAME: &str = "slate.toml";
@@ -88,6 +98,9 @@ pub struct File {
     pub run: RunFile,
     #[serde(default)]
     pub vars: BTreeMap<String, VarFile>,
+    /// Named test environments, `[env.<name>]`.
+    #[serde(default)]
+    pub env: BTreeMap<String, EnvFile>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -181,6 +194,9 @@ impl File {
         for name in self.vars.keys() {
             check_var_name(name)?;
         }
+        for (name, env) in &self.env {
+            env.check(name)?;
+        }
         Ok(())
     }
 }
@@ -221,11 +237,13 @@ impl Layer {
     }
 }
 
-/// `slate.local.toml`: one person's values for the project's variables.
+/// `slate.local.toml`: one person's values for the project's variables,
+/// and keys of its environments (their devices and builds).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Local {
     pub path: PathBuf,
     pub vars: BTreeMap<String, String>,
+    pub env: BTreeMap<String, EnvFile>,
 }
 
 #[derive(Deserialize)]
@@ -233,13 +251,18 @@ pub struct Local {
 struct LocalFile {
     #[serde(default)]
     vars: BTreeMap<String, String>,
+    #[serde(default)]
+    env: BTreeMap<String, EnvFile>,
 }
 
 impl Local {
     pub fn parse(path: &Path, text: &str) -> Result<Self, String> {
-        let file: LocalFile =
-            toml::from_str(text).map_err(|error| format!("{}: {}", path.display(), error.to_string().trim_end()))?;
-        Ok(Self { path: path.to_owned(), vars: file.vars })
+        let at = |problem: &str| format!("{}: {}", path.display(), problem.trim_end());
+        let file: LocalFile = toml::from_str(text).map_err(|error| at(&error.to_string()))?;
+        for (name, env) in &file.env {
+            env.check(name).map_err(|problem| at(&problem))?;
+        }
+        Ok(Self { path: path.to_owned(), vars: file.vars, env: file.env })
     }
 
     /// The local file in `dir`, when there is one. One git doesn't ignore
@@ -317,6 +340,8 @@ pub struct Flags {
     pub parallel: Option<usize>,
     /// `--var name=value`.
     pub vars: Vec<(String, String)>,
+    /// `--env name`: the test environment the run sets up.
+    pub env: Option<String>,
 }
 
 /// Where a setting came from, for `slate config`.
@@ -380,6 +405,8 @@ pub struct Settings {
     pub video: Set<String>,
     pub parallel: Set<usize>,
     pub vars: Vars,
+    /// The environment `--env` names.
+    pub env: Option<Environment>,
     /// The files read, project file first.
     pub files: Vec<PathBuf>,
 }
@@ -431,8 +458,41 @@ impl Sources<'_> {
             video: self.pick(flags.video.clone(), |file| file.run.video.clone(), "auto".into()),
             parallel,
             vars: self.vars(&flags.vars)?,
+            env: self.environment(flags.env.as_deref())?,
             files: self.layers().map(|layer| layer.path.clone()).collect(),
         })
+    }
+
+    /// The environment called `name`: the project file's table, the local
+    /// file's keys winning. The local file fills only environments the
+    /// project file declares, and only the project file declares them.
+    fn environment(&self, name: Option<&str>) -> Result<Option<Environment>, String> {
+        for layer in self.test.into_iter().chain(self.folder) {
+            if !layer.file.env.is_empty() {
+                return Err(format!(
+                    "{}: environments go in the project's {FILE_NAME}, not beside the tests",
+                    layer.path.display()
+                ));
+            }
+        }
+        let declared = self.project.map(|project| &project.file.env);
+        if let Some(local) = self.local
+            && let Some(stray) = local.env.keys().find(|name| !declared.is_some_and(|env| env.contains_key(*name)))
+        {
+            return Err(format!("{}: [env.{stray}]: no such environment in {FILE_NAME}", local.path.display()));
+        }
+        let Some(name) = name else {
+            return Ok(None);
+        };
+        let (Some(project), Some(table)) = (self.project, declared.and_then(|env| env.get(name))) else {
+            let known: Vec<&str> = declared.into_iter().flat_map(|env| env.keys().map(String::as_str)).collect();
+            return Err(format!(
+                "--env {name}: no such environment in {FILE_NAME} (it has {})",
+                if known.is_empty() { "none".into() } else { known.join(", ") }
+            ));
+        };
+        let local = self.local.and_then(|local| Some(Table { path: &local.path, env: local.env.get(name)? }));
+        Environment::resolve(name, Table { path: &project.path, env: table }, local).map(Some)
     }
 
     fn app(&self, flags: &Flags) -> Result<Option<Set<AppSettings>>, String> {
@@ -547,7 +607,7 @@ fn program_in(path: &str, dir: &Path) -> String {
 }
 
 /// `path` from the root, with `.` and `..` folded away.
-fn absolute(path: &Path) -> PathBuf {
+pub fn absolute(path: &Path) -> PathBuf {
     use std::path::Component;
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     let mut out = PathBuf::new();
@@ -812,6 +872,9 @@ pub fn describe(settings: &Settings) -> String {
     line("record", settings.record.value.to_string(), &settings.record.from);
     line("video", settings.video.value.clone(), &settings.video.from);
     line("parallel", settings.parallel.value.to_string(), &settings.parallel.from);
+    if let Some(env) = &settings.env {
+        lines.push(env.describe());
+    }
     for (name, var) in &settings.vars.0 {
         let value = match &var.value {
             None => format!("(no value; set ${})", var.env),
@@ -1025,6 +1088,58 @@ mod tests {
             sources.resolve(&Flags::default()).unwrap_err().starts_with("/p/slate.local.toml: usr: no such variable")
         );
         assert!(Local::parse(Path::new("l.toml"), "user = \"x\"").unwrap_err().contains("l.toml"));
+    }
+
+    #[test]
+    fn an_environment_comes_from_the_project_file_and_the_local_file_fills_it() {
+        let project = layer(
+            "/p/slate.toml",
+            "[env.first-launch]\ndevice = { simulator = \"iPhone 16\" }\napp = \"com.x\"\n\
+             permissions = { camera = \"not-asked\" }\n[env.denied]\napp = \"com.x\"",
+        );
+        let local = Local::parse(
+            Path::new("/p/slate.local.toml"),
+            "[env.first-launch]\ndevice = { simulator = \"MINE\" }\n[env.denied]\ndevice = { android = \"emu-1\" }",
+        )
+        .unwrap();
+        let sources = |local| Sources { test: None, project: Some(&project), folder: None, local, env: &no_env };
+        let env = |sources: Sources, name: &str| sources.resolve(&Flags { env: Some(name.into()), ..Flags::default() });
+        assert_eq!(sources(Some(&local)).resolve(&Flags::default()).unwrap().env, None, "none without --env");
+        let first = env(sources(Some(&local)), "first-launch").unwrap().env.unwrap();
+        assert_eq!(first.device.value, crate::env::Device::Simulator("MINE".into()));
+        assert_eq!(first.device.from, Source::File("/p/slate.local.toml".into()));
+        assert_eq!(first.app.from, Source::File("/p/slate.toml".into()));
+        let denied = env(sources(Some(&local)), "denied").unwrap().env.unwrap();
+        assert_eq!(denied.device.value, crate::env::Device::Android("emu-1".into()));
+        // Without the local file, denied has no device, and only a run that uses it says so.
+        assert!(env(sources(None), "denied").unwrap_err().contains("device is required"));
+        assert!(env(sources(None), "first-launch").is_ok());
+        assert!(
+            env(sources(None), "nope")
+                .unwrap_err()
+                .contains("--env nope: no such environment in slate.toml (it has denied, first-launch)")
+        );
+        assert!(describe(&env(sources(Some(&local)), "first-launch").unwrap()).contains("env first-launch"));
+
+        let stray = Local::parse(Path::new("/p/slate.local.toml"), "[env.mine]\napp = \"com.x\"").unwrap();
+        assert!(
+            sources(Some(&stray)).resolve(&Flags::default()).unwrap_err()
+                == "/p/slate.local.toml: [env.mine]: no such environment in slate.toml"
+        );
+        let folder = layer("/p/t/slate.toml", "[env.near]\napp = \"com.x\"");
+        let beside = Sources { test: None, project: Some(&project), folder: Some(&folder), local: None, env: &no_env };
+        assert!(beside.resolve(&Flags::default()).unwrap_err().contains("environments go in the project's slate.toml"));
+        // A table is checked when its file is read.
+        assert!(
+            File::parse("[env.a]\npermissions = { camera = \"provisional\" }")
+                .unwrap_err()
+                .contains("notifications only")
+        );
+        assert!(
+            Local::parse(Path::new("l.toml"), "[env.a]\npermissions = { cam = \"granted\" }")
+                .unwrap_err()
+                .starts_with("l.toml: env.a.permissions")
+        );
     }
 
     #[test]
