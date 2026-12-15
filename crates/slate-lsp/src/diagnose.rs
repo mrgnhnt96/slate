@@ -74,6 +74,12 @@ impl Loader for Files<'_> {
     fn run_vars(&mut self, name: &str) -> RunVars {
         vars::names(Some(Path::new(name)))
     }
+
+    fn entries(&mut self, from: &str, folder: &str) -> Vec<String> {
+        let folder = Path::new(from).parent().unwrap_or(Path::new("")).join(folder);
+        let Ok(entries) = std::fs::read_dir(clean(&folder)) else { return Vec::new() };
+        entries.filter_map(|entry| Some(entry.ok()?.file_name().to_str()?.to_owned())).collect()
+    }
 }
 
 /// A file that isn't saved anywhere: it can't import, and any `${name}`
@@ -240,6 +246,20 @@ mod tests {
         assert!(found[0].message.contains("helpers.slate:2:3: `wiggle` isn't a step"), "{found:?}");
         let found = super::diagnose("import \"gone.slate\"\n", Some(&path), &none);
         assert!(found[0].message.starts_with("reading "), "{found:?}");
+    }
+
+    #[test]
+    fn an_import_naming_a_run_variable_reads_each_file_that_fits() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("slate.toml"), "[vars.app]\n").unwrap();
+        std::fs::create_dir(dir.path().join("apps")).unwrap();
+        std::fs::write(dir.path().join("apps/hello.slate"), "alias add = #clicker\n").unwrap();
+        std::fs::write(dir.path().join("apps/flutter.slate"), "alias add\n").unwrap();
+        let path = dir.path().join("counter.slate");
+        let source = "import \"apps/${app}.slate\"\ntest \"t\" {\n  tap add\n}\n";
+        let found = super::diagnose(source, Some(&path), &HashMap::new());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.starts_with("with app=flutter: "), "{found:?}");
     }
 
     #[test]

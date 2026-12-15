@@ -272,21 +272,24 @@ impl Test {
 }
 
 /// Fills a steps file's run variables in, and says which a `.slate` file
-/// may name.
+/// may name. A file a test file imports, and the global file, take the
+/// test file's run variables: those its slate.toml and `--var` give.
 pub trait Expander {
-    /// The text of the file at `path` with its `${…}` filled in.
-    fn expand(&mut self, path: &Path, text: &str) -> Result<String, String>;
+    /// The text of the file at `path` with its `${…}` filled in with the run
+    /// variables of the test file at `test`: `path` itself, or a file that
+    /// imports it.
+    fn expand(&mut self, test: &Path, path: &Path, text: &str) -> Result<String, String>;
 
-    /// The run variables the `.slate` file at `path` may name: any, unless
-    /// it's known which.
-    fn run_vars(&mut self, path: &Path) -> RunVars {
-        let _ = path;
+    /// The run variables the test file at `test`, and each file it imports,
+    /// may name: any, unless it's known which.
+    fn run_vars(&mut self, test: &Path) -> RunVars {
+        let _ = test;
         RunVars::Any
     }
 }
 
 impl<F: FnMut(&Path, &str) -> Result<String, String>> Expander for F {
-    fn expand(&mut self, path: &Path, text: &str) -> Result<String, String> {
+    fn expand(&mut self, _: &Path, path: &Path, text: &str) -> Result<String, String> {
         self(path, text)
     }
 }
@@ -315,8 +318,8 @@ struct RunFill<'a> {
 }
 
 impl Expander for RunFill<'_> {
-    fn expand(&mut self, path: &Path, text: &str) -> Result<String, String> {
-        let vars = config::vars_for(self.explicit, path, self.flags)?;
+    fn expand(&mut self, test: &Path, path: &Path, text: &str) -> Result<String, String> {
+        let vars = config::vars_for(self.explicit, test, self.flags)?;
         let expanded = if lang::is_test_file(path) { vars.expand_slate(text)? } else { vars.expand_json(text, &[])? };
         if vars.has_secrets() {
             self.secrets.push(vars);
@@ -324,8 +327,8 @@ impl Expander for RunFill<'_> {
         Ok(expanded)
     }
 
-    fn run_vars(&mut self, path: &Path) -> RunVars {
-        run_vars(self.explicit, path, self.flags)
+    fn run_vars(&mut self, test: &Path) -> RunVars {
+        run_vars(self.explicit, test, self.flags)
     }
 }
 
@@ -334,12 +337,12 @@ impl Expander for RunFill<'_> {
 struct Unfilled;
 
 impl Expander for Unfilled {
-    fn expand(&mut self, _: &Path, text: &str) -> Result<String, String> {
+    fn expand(&mut self, _: &Path, _: &Path, text: &str) -> Result<String, String> {
         Ok(text.to_owned())
     }
 
-    fn run_vars(&mut self, path: &Path) -> RunVars {
-        run_vars(None, path, &config::Flags::default())
+    fn run_vars(&mut self, test: &Path) -> RunVars {
+        run_vars(None, test, &config::Flags::default())
     }
 }
 
@@ -365,7 +368,7 @@ fn read_with(path: &Path, expand: Expand) -> Result<Vec<Test>, Unread> {
     let text =
         std::fs::read_to_string(path).map_err(|error| Unread::Parse(format!("reading {}: {error}", path.display())))?;
     let file = path.display().to_string();
-    let expanded = expand.expand(path, &text).map_err(|problem| Unread::Expand(format!("{file}: {problem}")))?;
+    let expanded = expand.expand(path, path, &text).map_err(|problem| Unread::Expand(format!("{file}: {problem}")))?;
     if lang::is_test_file(path) {
         return lang::tests(path, &expanded, expand).map_err(Unread::Parse);
     }
@@ -2595,6 +2598,36 @@ mod tests {
         let problem = read_all(&[dir.path().join("a.slate"), dir.path().join("b.slate")]).unwrap_err();
         assert_eq!(problem.code, Code::Parse);
         assert!(problem.message.contains("b.slate:2:6: expected a selector"), "{}", problem.message);
+    }
+
+    #[test]
+    fn files_a_test_file_imports_take_its_run_variables() {
+        // Run from a folder with no slate.toml: the test file's own folder
+        // declares app, and the file it imports from a folder below has none.
+        let dir = tempfile::tempdir().unwrap();
+        let both = dir.path().join("both");
+        std::fs::create_dir_all(both.join("apps")).unwrap();
+        std::fs::write(both.join("slate.toml"), "[vars.app]\n[vars.who]\n").unwrap();
+        std::fs::write(both.join("apps/hello.slate"), "alias add = #${who}\n").unwrap();
+        std::fs::write(both.join("apps/flutter.slate"), "alias add = #add\n").unwrap();
+        let path = both.join("counter.slate");
+        std::fs::write(&path, "import \"apps/${app}.slate\"\ntest \"t\" {\n  tap add\n}\n").unwrap();
+        let vars = |pairs: &[(&str, &str)]| config::Flags {
+            vars: pairs.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect(),
+            ..Default::default()
+        };
+        let flags = vars(&[("app", "hello"), ("who", "clicker")]);
+        let mut fill = RunFill { explicit: None, flags: &flags, secrets: Vec::new() };
+        let test = read_all_with(std::slice::from_ref(&path), &mut fill).unwrap().remove(0);
+        assert!(format!("{:?}", test.lines[0].item).contains("clicker"), "{:?}", test.lines[0]);
+
+        // slate check reads each file the import can name.
+        let read = super::read(&path).unwrap();
+        assert_eq!(read.len(), 1);
+        std::fs::write(both.join("apps/flutter.slate"), "alias add\n").unwrap();
+        let said = super::read(&path).unwrap_err();
+        assert!(said.contains("1:8: with app=flutter: "), "{said}");
+        assert!(!said.contains("hello.slate"), "{said}");
     }
 
     #[test]

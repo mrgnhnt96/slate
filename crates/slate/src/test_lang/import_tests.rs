@@ -131,3 +131,52 @@ fn the_global_file_is_imported_first() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].starts_with("1:1: the global file global.slate: global.slate:2:1: expected a test"), "{said:?}");
 }
+
+/// Files by path, `${…}` in an import's path any run variable.
+struct Unfilled(Vec<(&'static str, &'static str)>);
+
+impl Loader for Unfilled {
+    fn load(&mut self, from: &str, path: &str) -> Result<Source, String> {
+        Files(self.0.clone()).load(from, path)
+    }
+
+    fn run_vars(&mut self, _: &str) -> RunVars {
+        RunVars::Any
+    }
+
+    fn entries(&mut self, _: &str, folder: &str) -> Vec<String> {
+        let inside = format!("{folder}/");
+        self.0.iter().filter_map(|(name, _)| name.strip_prefix(&inside).map(str::to_owned)).collect()
+    }
+}
+
+#[test]
+fn a_run_variable_in_an_import_s_path_reads_the_file_with_each_file_that_fits() {
+    let text = "import \"apps/${app}.slate\"\ntest \"t\" {\n  tap add\n  wiggle\n}\n";
+    let apps = vec![("apps/hello.slate", "alias add = #clicker\n"), ("apps/flutter.slate", "alias add = #add\n")];
+    let said = messages(parse_with("t.slate", text, None, &mut Unfilled(apps.clone())).unwrap_err());
+    // A problem every read has is told once, as it is.
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("4:3: `wiggle` isn't a step"), "{said:?}");
+
+    // One only some have says which.
+    let mut apps = apps;
+    apps[0].1 = "alias add\n";
+    let text = "import \"apps/${app}.slate\"\ntest \"t\" {\n  tap add\n}\n";
+    let said = messages(parse_with("t.slate", text, None, &mut Unfilled(apps.clone())).unwrap_err());
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("1:8: with app=hello: apps/hello.slate:1:"), "{said:?}");
+
+    // A second import with the variable takes the same value.
+    let text = "import \"apps/${app}.slate\"\nimport \"more/${app}.slate\"\ntest \"t\" {\n  tap add\n}\n";
+    let files = vec![
+        ("apps/hello.slate", "alias add = #clicker\n"),
+        ("apps/flutter.slate", "alias add = #add\n"),
+        ("more/hello.slate", ""),
+    ];
+    let said = messages(parse_with("t.slate", text, None, &mut Unfilled(files)).unwrap_err());
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("2:8: with app=flutter: no file more/flutter.slate"), "{said:?}");
+    let said = messages(parse_with("t.slate", "import \"x/${app}.slate\"\n", None, &mut Unfilled(vec![])).unwrap_err());
+    assert!(said[0].starts_with("1:8: no file fits x/${app}.slate"), "{said:?}");
+}
