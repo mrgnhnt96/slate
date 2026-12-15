@@ -68,7 +68,7 @@ test "asks for the camera on first scan" @scan needs fresh-install, camera-unask
 
 A need is letters, digits, `-` and `_`, as a tag is. `--tags` and `--exclude-tags` pick the tests first; needs then skip some of those. A steps file (`.json`) has no needs.
 
-Slate doesn't work out a need from the permissions: `camera-unasked` above is a name the project picked, and the environment provides it because its author listed it. One need is Slate's own, `fresh-install`: the app was installed afresh by this environment's setup and no test that needs `fresh-install` has run since. An environment that lists it in `provides` must have `reinstall = "if-needed"`, or the file is an error. Setup installs the app afresh when the [record](#the-record) holds no unused fresh install. A test that needs `fresh-install` runs before every other test of the run, and once it has run, the fresh install is used up: a second test that needs it in the same run is skipped (`skipped: needs fresh-install, used up by "asks for the camera on first scan"`), and the next run's setup installs afresh again.
+Slate doesn't work out a need from the permissions: `camera-unasked` above is a name the project picked, and the environment provides it because its author listed it. One need is Slate's own, `fresh-install`: the app was installed afresh by this environment's setup and no test that needs `fresh-install` has run since. An environment that lists it in `provides` must have `reinstall = "if-needed"` and a device that can [reinstall](#reinstalling) (not the Mac, and a real iPhone only with `build`), or the file is an error. Setup installs the app afresh when the [record](#the-record) holds no unused fresh install. A test that needs `fresh-install` runs before every other test of the run, and once it has run, the fresh install is used up: a second test that needs it in the same run is skipped (`skipped: needs fresh-install, used up by "asks for the camera on first scan"`), and the next run's setup installs afresh again.
 
 ## Permissions
 
@@ -163,13 +163,42 @@ A reinstall deletes the app and installs it again, which takes every permission 
 
 | Platform | Delete | Install |
 | --- | --- | --- |
-| Android | `adb uninstall <package>` | `adb install <apk>` |
+| Android | `adb uninstall <package>` | `adb install <apk>` (`adb install-multiple` for split APKs), then `adb shell pm clear <package>` |
 | iOS simulator | `xcrun simctl uninstall <udid> <bundle id>` | `xcrun simctl install <udid> <app>` |
 | Real iPhone | `xcrun devicectl device uninstall app --device <udid> <bundle id>` | `xcrun devicectl device install app --device <udid> <app or ipa>` |
 
-- With no `build`, setup installs the app the device has. On the simulator, uninstalling deletes the `.app`, so setup copies it out first (`xcrun simctl get_app_container <udid> <bundle id> app`). A real iPhone gives no copy of an installed app back, so a reinstall there needs `build`, and without one the permission is [not applied](#the-record): `a reinstall on a real iPhone needs build`.
-- After a reinstall, setup reads every permission again rather than take `not-asked` as given. Android can restore an app's data and its permission answers from a backup when it's installed again; setup runs `adb shell pm clear <package>` after installing, and moves whatever is still answered as [above](#reaching-a-state).
-- The iOS keychain outlives a reinstall. Setup doesn't reset it, since resetting the simulator's keychain wipes every app's items, and the record says the keychain was kept.
+Setup never reinstalls:
+
+- when `reinstall` is `never`, the default. The permission is [not applied](#the-record): `simctl privacy has no camera service to reset it, and reinstall is never`.
+- when nothing was installed and the record and the device already match: a second run whose state matches deletes nothing.
+- for a state a reset or the app's own request reaches. Android never needs one for a permission (`pm` reaches every state), only for `fresh-install`.
+- on the Mac, which installs nothing (`the Mac installs nothing to reinstall`), or on a real iPhone with no `build` (below).
+
+With no `build`, setup installs the app the device has, copied out before anything is deleted into `$SLATE_HOME/environments/<device>/<app id>.reinstall/`:
+
+- Android: each APK `adb shell pm path <package>` names, with `adb pull`.
+- iOS simulator: the `.app` (uninstalling deletes it), from `xcrun simctl get_app_container <udid> <bundle id> app`, with `ditto`.
+- A real iPhone gives no copy of an installed app back, so a reinstall there needs `build`. Without one the permission is not applied (`a reinstall on a real iPhone needs build`).
+
+Setup checks the copy is there before it uninstalls, and stops without deleting anything when it isn't. It removes the copy once the app is installed again. When installing again fails, the copy stays, and the error says where.
+
+After a reinstall:
+
+- Android can restore an app's data and its permission answers from a backup when it's installed again, so setup runs `adb shell pm clear <package>` after installing.
+- Setup launches the app with the connection's token: on a real iPhone with `xcrun devicectl device process launch` on the port `slate connect` gave it. A connection saved before Slate kept that port is refused before anything is deleted: connect again.
+- Setup reads every permission again rather than take `not-asked` as given, and moves whatever is still answered as [above](#reaching-a-state). One still out of reach is not applied: `…, even after a reinstall`.
+
+A reinstall deletes the app's data too. [`[seed]`](../README.md#a-project-file-app-instances-and-parallel-runs) fills only a Mac app instance's `${data}` folder, and the Mac never reinstalls, so setup has no seed to copy back on a device: data a test needs after a reinstall comes from the test.
+
+The iOS keychain outlives an uninstall: whatever the app saved there is still there after a reinstall, on the simulator and on a real iPhone. Setup doesn't reset it, since resetting the simulator's keychain wipes every app's items, and the record says the keychain was kept. A test that needs the app signed out has to sign out itself.
+
+Setup says when it reinstalls, and why, before deleting anything:
+
+```text
+slate: env first-launch: reinstalling com.example.app on { simulator = "iPhone 16" }: camera wanted not-asked: simctl privacy has no camera service to reset it
+```
+
+The record keeps the reason in `fresh_install.reason`, and each permission the reinstall reached has `how` set to `reinstall`. `slate env up` prints it as `reinstalled: <reason>`.
 
 ## Builds and devices
 
@@ -187,7 +216,7 @@ A reinstall deletes the app and installs it again, which takes every permission 
 2. Reach the device. Install `build` when it's [needed](#builds-and-devices).
 3. Launch the app and read `GET /permissions` (and, on Android, `dumpsys package`; on the Mac, nothing is read: see [The Mac](#the-mac)). Any permission the app doesn't declare stops the run here, [naming the key](#which-key-the-app-declares), before anything is changed.
 4. Work out, for each permission, what reaches its state: nothing, the OS's tool, the app's request or a reinstall.
-5. Stop the app. Make the OS tools' changes and, when one is needed and allowed, the one reinstall. Read the state again after a reinstall.
+5. Stop the app. When a [reinstall](#reinstalling) is needed and allowed, do the one reinstall first, launch the app and read the state again. Then make the OS tools' changes.
 6. Launch the app. Have it ask for each permission that goes forward from `not-asked`, one at a time, and answer each prompt.
 7. Read the state again (not on the Mac) and write [the record](#the-record).
 8. Compare the environment with the record. Any difference stops the run before the first test.
@@ -206,7 +235,11 @@ The record is what setup did: every permission's wanted state, the state it reac
   "app": { "id": "com.example.app", "version": "1.2.0", "build": "15" },
   "build": { "path": "/p/build/ios/iphonesimulator/Runner.app", "sha256": "9f2c…" },
   "written": "2026-12-15T14:02:11Z",
-  "fresh_install": { "installed": "2026-12-15T14:01:40Z", "used_by": null },
+  "fresh_install": {
+    "installed": "2026-12-15T14:01:40Z",
+    "reason": "camera wanted not-asked: simctl privacy has no camera service to reset it",
+    "used_by": null
+  },
   "keychain": "kept",
   "permissions": {
     "camera": { "wanted": "not-asked", "state": "not-asked", "how": "reinstall" },
@@ -227,6 +260,7 @@ slate: env iphone: not applied, so no test ran:
 
 - Before the first test, the run compares the environment with the record: the device, the app and its build, every permission's wanted state, and `not_applied`. It reads the state once more where it can (not on the Mac) and compares that too, since the app may have changed something while it started. Any difference stops the run (exit 4, as for a config that isn't right), and nothing plays.
 - The record holds the environment it was written for. Setup on the next run reads it to know whether an unused fresh install is there, and moves nothing that already matches.
+- `fresh_install` is the last [reinstall](#reinstalling): when, and why (each permission only a reinstall reached, or `fresh-install: setup hasn't made one` / `fresh-install: <test> used the last one`). `keychain` is `kept` after a reinstall on iOS.
 - When a test that needs `fresh-install` has run, the run writes its name to `fresh_install.used_by`. A record whose fresh install is used up provides `fresh-install` no more.
 
 ## The Mac

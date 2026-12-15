@@ -40,7 +40,16 @@ pub enum Link {
     /// `adb forward tcp:<port> localabstract:slate_<package>`.
     Android { serial: Option<String>, package: String, launched: bool },
     /// `iproxy <port>:<device port> -u <udid>`, running as `iproxy_pid`.
-    Ios { udid: String, bundle: String, iproxy_pid: u32, app_pid: Option<u32> },
+    /// `device_port` is the app's port on the phone, which a relaunch gives
+    /// it again; connections saved before it was kept have none.
+    Ios {
+        udid: String,
+        bundle: String,
+        iproxy_pid: u32,
+        app_pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_port: Option<u16>,
+    },
     /// A simulator shares the Mac's loopback.
     Simulator { device: String, bundle: String, launched: bool },
     /// A Mac app, `app_pid` when `slate connect` launched it.
@@ -309,7 +318,10 @@ pub fn link(args: &ConnectArgs, token: &str, tools: &mut dyn Tools, logs: &Path)
             &[],
             &logs.join(format!("iproxy-{port}.log")),
         )?;
-        return Ok(connection(port, Link::Ios { udid, bundle: bundle.clone(), iproxy_pid, app_pid: None }));
+        return Ok(connection(
+            port,
+            Link::Ios { udid, bundle: bundle.clone(), iproxy_pid, app_pid: None, device_port: Some(device_port) },
+        ));
     }
     if args.app.is_empty() {
         let port = args.port.ok_or("--mac without an app to launch attaches to one: give its --port and --token")?;
@@ -641,7 +653,8 @@ mod tests {
             )
         );
         assert_eq!(script.calls[1], format!("start iproxy {}:7528 -u U1", connection.port));
-        if let Link::Ios { app_pid, .. } = &mut connection.link {
+        if let Link::Ios { app_pid, device_port, .. } = &mut connection.link {
+            assert_eq!(*device_port, Some(7528), "kept for a relaunch");
             *app_pid = Some(4182);
         }
         unlink(&connection, false, &mut script);

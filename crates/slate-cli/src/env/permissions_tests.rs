@@ -213,10 +213,13 @@ fn the_mac_resets_to_not_asked_and_applies_nothing_else() {
 #[test]
 fn a_permission_only_a_reinstall_reaches_says_whether_it_may() {
     assert_eq!(
-        reinstall_reason("a real iPhone has no tool to reset it", Reinstall::Never),
+        reinstall_reason("a real iPhone has no tool to reset it", &env("{ ios = \"U\" }", "{}", "never")),
         "a real iPhone has no tool to reset it, and reinstall is never"
     );
-    assert_eq!(reinstall_reason("x", Reinstall::IfNeeded), "x, and slate doesn't reinstall yet");
+    let iphone = env("{ ios = \"U\" }", "{}", "if-needed");
+    assert_eq!(reinstall_reason("x", &iphone), "x, and a reinstall on a real iPhone needs build");
+    let simulator = env("{ simulator = \"iPhone 16\" }", "{}", "if-needed");
+    assert_eq!(reinstall_reason("x", &simulator), "x, even after a reinstall");
 }
 
 fn lines(commands: Vec<Command>) -> Vec<String> {
@@ -410,7 +413,7 @@ fn android_setup_resets_with_pm_relaunches_asks_and_records_what_it_reached() {
     let target = Target::of(&link, "com.example.app", &mut tools).unwrap();
     assert_eq!(target, android(34));
     let previous = Record {
-        fresh_install: Some(FreshInstall { installed: "2026-12-15T14:01:40Z".into(), used_by: None }),
+        fresh_install: Some(FreshInstall { installed: "2026-12-15T14:01:40Z".into(), reason: None, used_by: None }),
         ..base(&env)
     };
     let mut setup = Setup {

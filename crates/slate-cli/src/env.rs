@@ -29,6 +29,7 @@ use crate::connect::Link;
 
 pub mod build;
 pub mod permissions;
+pub mod reinstall;
 
 /// Slate's own need: the app was installed afresh by setup, and no test
 /// that needs it has run since.
@@ -424,6 +425,11 @@ impl Environment {
                 "env {name}: it provides {FRESH_INSTALL}, which takes a reinstall: add reinstall = \"if-needed\""
             ));
         }
+        if self.provides.value.iter().any(|need| need == FRESH_INSTALL)
+            && let Some(cannot) = reinstall::cannot(self)
+        {
+            return Err(format!("env {name}: it provides {FRESH_INSTALL}, which takes a reinstall, and {cannot}"));
+        }
         Ok(())
     }
 
@@ -573,6 +579,10 @@ pub struct RecordBuild {
 pub struct FreshInstall {
     /// When, RFC 3339.
     pub installed: String,
+    /// Why setup reinstalled: each permission only a reinstall reached, or
+    /// `fresh-install`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// The test that needed it and ran, using it up.
     pub used_by: Option<String>,
 }
@@ -825,6 +835,14 @@ mod tests {
         assert!(said(&format!("{device}permissions = {{ camera = \"limited\" }}")).contains("photos only"));
         assert!(said(&format!("{device}permissions = {{ photos = \"limited\" }}")).contains("iOS only"));
         assert!(said(&format!("{device}provides = [\"fresh-install\"]")).contains("reinstall = \"if-needed\""));
+        let fresh = "provides = [\"fresh-install\"]\nreinstall = \"if-needed\"\napp = \"x\"\n";
+        assert!(
+            said(&format!("{fresh}device = {{ ios = \"U\" }}")).ends_with("a reinstall on a real iPhone needs build")
+        );
+        assert!(said(&format!("{fresh}device = {{ mac = true }}")).ends_with("the Mac installs nothing to reinstall"));
+        assert!(resolve("e", &format!("{fresh}device = {{ ios = \"U\" }}\nbuild = \"b.ipa\""), None).is_ok());
+        assert!(resolve("e", &format!("{fresh}device = {{ simulator = \"S\" }}"), None).is_ok(), "copied out");
+        assert!(resolve("e", &format!("{fresh}device = {{ android = \"s\" }}"), None).is_ok(), "pulled");
         assert!(said(&format!("{device}provides = [\"a b\"]")).contains("letters, digits"));
         assert!(resolve("a.b", device, None).unwrap_err().contains("[env.a.b]"));
         assert!(toml::from_str::<EnvFile>("color = 1").unwrap_err().to_string().contains("color"));
@@ -878,7 +896,11 @@ mod tests {
             app: RecordApp { id: env.app.value.clone(), version: Some("1.2.0".into()), build: Some("15".into()) },
             build: None,
             written: "2026-12-15T14:02:11Z".into(),
-            fresh_install: Some(FreshInstall { installed: "2026-12-15T14:01:40Z".into(), used_by: None }),
+            fresh_install: Some(FreshInstall {
+                installed: "2026-12-15T14:01:40Z".into(),
+                reason: Some("camera wanted not-asked: simctl privacy has no camera service to reset it".into()),
+                used_by: None,
+            }),
             keychain: Some("kept".into()),
             permissions: env
                 .permissions
@@ -899,7 +921,11 @@ mod tests {
           "device": { "simulator": "10C58C88" },
           "app": { "id": "com.example.app", "version": "1.2.0", "build": "15" },
           "written": "2026-12-15T14:02:11Z",
-          "fresh_install": { "installed": "2026-12-15T14:01:40Z", "used_by": null },
+          "fresh_install": {
+            "installed": "2026-12-15T14:01:40Z",
+            "reason": "camera wanted not-asked: simctl privacy has no camera service to reset it",
+            "used_by": null
+          },
           "keychain": "kept",
           "permissions": {
             "camera": { "wanted": "not-asked", "state": "not-asked", "how": "reinstall" },
@@ -911,6 +937,7 @@ mod tests {
         assert_eq!(read.device, Device::Simulator("10C58C88".into()));
         assert_eq!(read.permissions[&Permission::Photos].wanted, State::Limited);
         assert_eq!(read.fresh(), Fresh::Unused);
+        assert!(read.fresh_install.as_ref().unwrap().reason.as_ref().unwrap().starts_with("camera wanted"));
         let dir = tempfile::tempdir().unwrap();
         let path = record_path(dir.path(), &Device::Mac, "com.x/y");
         assert!(path.ends_with("environments/mac/com.x_y.json"), "{}", path.display());
