@@ -8,6 +8,11 @@
 //! `not-asked` (or, on Android, on to `denied`), then the app's own request
 //! with Slate answering the OS's prompt. What only a reinstall reaches is
 //! [`Route::Reinstall`], not applied until Slate reinstalls.
+//!
+//! Before any of it, a permission the environment wants that the app
+//! doesn't declare stops setup, naming the key to add
+//! (`docs/environments.md#which-key-the-app-declares`). Slate never writes
+//! the app's `Info.plist`, manifest or bundle.
 
 use std::collections::BTreeMap;
 use std::thread;
@@ -128,6 +133,48 @@ pub fn app_states(answer: &Value) -> Result<BTreeMap<Permission, String>, String
         states.insert(permission, state.to_owned());
     }
     Ok(states)
+}
+
+/// A permission the environment wants that the app doesn't declare, and
+/// what the app looked for: the `Info.plist` usage key or the manifest
+/// permission for the device's OS version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Undeclared {
+    pub permission: Permission,
+    pub key: String,
+}
+
+/// Each permission in `wanted` that `GET /permissions` says the app doesn't
+/// declare. An entry with no `declared` (a `slate_flutter` from before it
+/// said) is taken as declared: the app refuses the request itself.
+pub fn undeclared(answer: &Value, wanted: &BTreeMap<Permission, State>) -> Vec<Undeclared> {
+    wanted
+        .keys()
+        .filter_map(|permission| {
+            let entry = &answer["permissions"][permission.name()];
+            let key = entry["key"].as_str()?;
+            (entry["declared"] == json!(false)).then(|| Undeclared { permission: *permission, key: key.to_owned() })
+        })
+        .collect()
+}
+
+/// Why setup stops when the app doesn't declare what `env` wants on
+/// `target`: one line for each permission, naming what the developer adds.
+/// Slate never adds it.
+pub fn undeclared_message(env: &str, target: &Target, undeclared: &[Undeclared]) -> String {
+    undeclared
+        .iter()
+        .map(|Undeclared { permission, key }| {
+            let add = match target {
+                Target::Android { .. } => {
+                    format!("<uses-permission android:name=\"{key}\" /> to AndroidManifest.xml")
+                }
+                _ => format!("{key} to ios/Runner/Info.plist"),
+            };
+            format!("env {env}: the app doesn't declare {permission}; add {add}")
+        })
+        .collect::<Vec<_>>()
+        .join("\nslate: ")
 }
 
 /// The permissions in `adb shell dumpsys package <package>`, from lines such
@@ -411,7 +458,9 @@ pub struct Setup<'a> {
 
 impl Setup<'_> {
     /// What the app has: `GET /permissions`, and on Android
-    /// `dumpsys package`. Nothing on the Mac.
+    /// `dumpsys package`. Nothing on the Mac. Stops (exit 4) when the app
+    /// doesn't declare a permission the environment wants, before any OS
+    /// command runs or the app is asked anything.
     pub fn read(&mut self) -> Result<Read, Exit> {
         if let Target::Mac { .. } = self.target {
             return Ok(Read::default());
@@ -424,6 +473,10 @@ impl Setup<'_> {
             Failure::Unreachable(why) => Exit::connect(format!("reading the app's permissions: {why}")),
         })?;
         let app = app_states(&answer).map_err(Exit::config)?;
+        let missing = undeclared(&answer, &self.env.permissions.value);
+        if !missing.is_empty() {
+            return Err(Exit::config(undeclared_message(&self.env.name, &self.target, &missing)));
+        }
         let mut read = Read::default();
         if let Target::Android { serial, package, api } = &self.target {
             let dumped = self

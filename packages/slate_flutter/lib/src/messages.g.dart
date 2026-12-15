@@ -192,7 +192,14 @@ class ViewOrigin {
 /// One permission as the OS has it, before the Dart side turns it into a
 /// state: see `lib/src/permissions.dart`.
 class PermissionReading {
-  PermissionReading({required this.name, required this.status, required this.exists, this.rationale});
+  PermissionReading({
+    required this.name,
+    required this.status,
+    required this.exists,
+    required this.declared,
+    this.key,
+    this.rationale,
+  });
 
   /// Slate's name for it, such as `camera`.
   String name;
@@ -207,12 +214,23 @@ class PermissionReading {
   /// so the app has it from install. iOS: always true.
   bool exists;
 
+  /// Whether the app as built declares [key]: iOS, its `Info.plist` has the
+  /// usage key; Android, its merged manifest requests the permission. True
+  /// when there's no [key] to declare.
+  bool declared;
+
+  /// What the app declares for it on this OS version: the iOS `Info.plist`
+  /// usage key, such as `NSCameraUsageDescription`, or the Android manifest
+  /// permission, such as `android.permission.CAMERA`. Null when there's
+  /// none: iOS notifications, or Android below the API level it starts at.
+  String? key;
+
   /// Android: `shouldShowRequestPermissionRationale`, null without an
   /// activity. iOS: null.
   bool? rationale;
 
   List<Object?> _toList() {
-    return <Object?>[name, status, exists, rationale];
+    return <Object?>[name, status, exists, declared, key, rationale];
   }
 
   Object encode() {
@@ -225,7 +243,9 @@ class PermissionReading {
       name: result[0]! as String,
       status: result[1]! as int,
       exists: result[2]! as bool,
-      rationale: result[3] as bool?,
+      declared: result[3]! as bool,
+      key: result[4] as String?,
+      rationale: result[5] as bool?,
     );
   }
 
@@ -241,6 +261,8 @@ class PermissionReading {
     return _deepEquals(name, other.name) &&
         _deepEquals(status, other.status) &&
         _deepEquals(exists, other.exists) &&
+        _deepEquals(declared, other.declared) &&
+        _deepEquals(key, other.key) &&
         _deepEquals(rationale, other.rationale);
   }
 
@@ -250,7 +272,7 @@ class PermissionReading {
 
   @override
   String toString() {
-    return 'PermissionReading(name: $name, status: $status, exists: $exists, rationale: $rationale)';
+    return 'PermissionReading(name: $name, status: $status, exists: $exists, declared: $declared, key: $key, rationale: $rationale)';
   }
 }
 
@@ -411,7 +433,8 @@ class SlateHostApi {
   /// has, or at once when the OS shows no prompt: a permission already
   /// answered, Android below the API level it starts at, or iOS
   /// notifications with [provisional]. Fails with code `failed` when the
-  /// app can't ask, such as with no activity on Android.
+  /// app can't ask, such as with no activity on Android, or when the app
+  /// doesn't declare it: then without asking the OS.
   Future<PermissionReading> requestPermission(String name, bool provisional) async {
     final pigeonVar_channelName =
         'dev.flutter.pigeon.slate_flutter.SlateHostApi.requestPermission$pigeonVar_messageChannelSuffix';

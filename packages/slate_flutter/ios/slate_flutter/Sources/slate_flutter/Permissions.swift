@@ -73,7 +73,20 @@ enum Permissions {
   static let unloaded: Int64 = -1
 
   static func reading(_ name: String) -> PermissionReading {
-    PermissionReading(name: name, status: status(name), exists: true)
+    reading(name, status: status(name))
+  }
+
+  /// [name]'s reading with [status], and whether the app declares its key.
+  static func reading(_ name: String, status: Int64) -> PermissionReading {
+    let key = usageKey(name)
+    return PermissionReading(name: name, status: status, exists: true, declared: declares(key), key: key)
+  }
+
+  /// Whether the app's own Info.plist, as built, has [key]. No key is
+  /// nothing to declare.
+  static func declares(_ key: String?) -> Bool {
+    guard let key else { return true }
+    return Bundle.main.object(forInfoDictionaryKey: key) != nil
   }
 
   /// The raw authorization status of [name], or -1 when its framework
@@ -111,7 +124,7 @@ enum Permissions {
         completion(
           names.map { name in
             name == "notifications"
-              ? PermissionReading(name: name, status: Int64(settings.authorizationStatus.rawValue), exists: true)
+              ? reading(name, status: Int64(settings.authorizationStatus.rawValue))
               : reading(name)
           })
       }
@@ -137,12 +150,11 @@ enum Permissions {
 
   /// Makes the app's own request for [name] and calls [done] on the main
   /// thread once it's answered. iOS stops an app that asks without the
-  /// Info.plist key, so that's refused here first.
+  /// Info.plist key, so a permission the app doesn't declare is refused
+  /// here, before iOS is asked anything.
   static func request(_ name: String, provisional: Bool, done: @escaping (Result<Void, Error>) -> Void) {
-    if let key = usageKey(name), Bundle.main.object(forInfoDictionaryKey: key) == nil {
-      done(.failure(PigeonError(
-        code: "failed", message: "the app's Info.plist has no \(key), and iOS stops an app that asks for \(name) without it",
-        details: nil)))
+    if let key = usageKey(name), !declares(key) {
+      done(.failure(PigeonError(code: "failed", message: undeclared(name, key: key), details: nil)))
       return
     }
     let answered = { DispatchQueue.main.async { done(.success(())) } }
@@ -191,6 +203,12 @@ enum Permissions {
     default:
       done(.failure(PigeonError(code: "failed", message: "no permission is \(name)", details: nil)))
     }
+  }
+
+  /// Why a request for [name] is refused when the app doesn't declare
+  /// [key]: what the developer adds. Slate never adds it.
+  static func undeclared(_ name: String, key: String) -> String {
+    "the app doesn't declare \(name); add \(key) to its Info.plist"
   }
 
   // MARK: Loading

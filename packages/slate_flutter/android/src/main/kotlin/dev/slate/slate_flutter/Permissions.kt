@@ -33,8 +33,20 @@ internal fun androidPermissions(name: String, sdk: Int = Build.VERSION.SDK_INT):
     }
 
 /**
+ * Whether [requested], the permissions the app's merged manifest asks for, has [key], the
+ * permission [androidPermissions] reads first. No key, below the API level a permission starts
+ * at, is nothing to declare.
+ */
+internal fun declares(requested: Collection<String>, key: String?): Boolean = key == null || key in requested
+
+/** Why a request for [name] is refused when the app doesn't declare [key]: what the developer adds. */
+internal fun undeclared(name: String, key: String): String =
+    "the app doesn't declare $name; add <uses-permission android:name=\"$key\" /> to AndroidManifest.xml"
+
+/**
  * Reads the app's permissions and makes its own requests for them, through the activity. The
- * plugin's manifest declares none of them, so adding it adds no permission to the app.
+ * plugin's manifest declares none of them, so adding it adds no permission to the app: a
+ * permission the app's own manifest doesn't ask for is read as undeclared and never requested.
  */
 internal class Permissions(private val context: () -> Context?) : PluginRegistry.RequestPermissionsResultListener {
     /** The activity requests go through, and that says whether to show a rationale. */
@@ -43,25 +55,53 @@ internal class Permissions(private val context: () -> Context?) : PluginRegistry
     /** Requests the user hasn't answered yet, by permission name. */
     private val waiting = mutableMapOf<String, MutableList<(Result<PermissionReading>) -> Unit>>()
 
+    /** The permissions the app's merged manifest asks for, read once: they don't change while it runs. */
+    private var requested: Set<String>? = null
+
     fun read(name: String): PermissionReading {
-        val permission = androidPermissions(name)?.first() ?: return PermissionReading(name, 1L, exists = false)
+        val permission =
+            androidPermissions(name)?.first() ?: return PermissionReading(name, 1L, exists = false, declared = true)
         val context = activity ?: context() ?: throw FlutterError("detached", "The plugin isn't attached to an engine", null)
         val granted = context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
         return PermissionReading(
             name = name,
             status = if (granted) 1L else 0L,
             exists = true,
+            declared = declares(requested(context), permission),
+            key = permission,
             rationale = activity?.shouldShowRequestPermissionRationale(permission),
         )
     }
 
+    private fun requested(context: Context): Set<String> =
+        requested ?: run {
+            val packages = context.packageManager
+            val info =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    packages.getPackageInfo(
+                        context.packageName,
+                        PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()),
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    packages.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
+                }
+            (info.requestedPermissions?.toSet() ?: emptySet()).also { requested = it }
+        }
+
     /**
      * Asks for [name] the way the app would, and answers once the user has. A permission already
-     * granted, or one this API level has no prompt for, answers at once.
+     * granted, or one this API level has no prompt for, answers at once. One the app's manifest
+     * doesn't ask for is refused without asking Android.
      */
     fun request(name: String, callback: (Result<PermissionReading>) -> Unit) {
         val permissions = androidPermissions(name)
         val now = read(name)
+        val key = now.key
+        if (!now.declared && key != null) {
+            callback(Result.failure(FlutterError("failed", undeclared(name, key), null)))
+            return
+        }
         if (permissions == null || now.status == 1L) {
             callback(Result.success(now))
             return

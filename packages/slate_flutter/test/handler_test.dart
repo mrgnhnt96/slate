@@ -129,14 +129,14 @@ void main() {
       final read = await send('GET', '/permissions');
       expect(read.status, 200);
       final states = (read.json! as Map)['permissions'] as Map;
-      expect(states['camera'], {'state': 'not-asked'});
-      expect(states['notifications'], {'state': 'provisional'});
+      expect(states['camera'], {'declared': true, 'key': null, 'state': 'not-asked'});
+      expect(states['notifications'], {'declared': true, 'key': null, 'state': 'provisional'});
 
       final asked = await send('POST', '/permissions', json: {'request': 'camera'});
       expect(asked.status, 200);
       expect(asked.json, {
         'permissions': {
-          'camera': {'state': 'granted'},
+          'camera': {'declared': true, 'key': null, 'state': 'granted'},
         },
       });
 
@@ -213,10 +213,11 @@ class _Real extends HttpOverrides {}
 class _Host extends SlateHostApi {
   @override
   Future<List<PermissionReading>> permissions(List<String> names) async => [
-    for (final name in names) PermissionReading(name: name, status: name == 'notifications' ? 3 : 0, exists: true),
+    for (final name in names)
+      PermissionReading(name: name, status: name == 'notifications' ? 3 : 0, exists: true, declared: true),
   ];
 
   @override
   Future<PermissionReading> requestPermission(String name, bool provisional) async =>
-      PermissionReading(name: name, status: 3, exists: true);
+      PermissionReading(name: name, status: 3, exists: true, declared: true);
 }

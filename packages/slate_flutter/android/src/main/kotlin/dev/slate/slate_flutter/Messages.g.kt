@@ -317,6 +317,19 @@ data class PermissionReading (
    */
   val exists: Boolean,
   /**
+   * Whether the app as built declares [key]: iOS, its `Info.plist` has the
+   * usage key; Android, its merged manifest requests the permission. True
+   * when there's no [key] to declare.
+   */
+  val declared: Boolean,
+  /**
+   * What the app declares for it on this OS version: the iOS `Info.plist`
+   * usage key, such as `NSCameraUsageDescription`, or the Android manifest
+   * permission, such as `android.permission.CAMERA`. Null when there's
+   * none: iOS notifications, or Android below the API level it starts at.
+   */
+  val key: String? = null,
+  /**
    * Android: `shouldShowRequestPermissionRationale`, null without an
    * activity. iOS: null.
    */
@@ -328,8 +341,10 @@ data class PermissionReading (
       val name = pigeonVar_list[0] as String
       val status = pigeonVar_list[1] as Long
       val exists = pigeonVar_list[2] as Boolean
-      val rationale = pigeonVar_list[3] as Boolean?
-      return PermissionReading(name, status, exists, rationale)
+      val declared = pigeonVar_list[3] as Boolean
+      val key = pigeonVar_list[4] as String?
+      val rationale = pigeonVar_list[5] as Boolean?
+      return PermissionReading(name, status, exists, declared, key, rationale)
     }
   }
   fun toList(): List<Any?> {
@@ -337,6 +352,8 @@ data class PermissionReading (
       name,
       status,
       exists,
+      declared,
+      key,
       rationale,
     )
   }
@@ -348,7 +365,7 @@ data class PermissionReading (
       return true
     }
     val other = other as PermissionReading
-    return MessagesPigeonUtils.deepEquals(this.name, other.name) && MessagesPigeonUtils.deepEquals(this.status, other.status) && MessagesPigeonUtils.deepEquals(this.exists, other.exists) && MessagesPigeonUtils.deepEquals(this.rationale, other.rationale)
+    return MessagesPigeonUtils.deepEquals(this.name, other.name) && MessagesPigeonUtils.deepEquals(this.status, other.status) && MessagesPigeonUtils.deepEquals(this.exists, other.exists) && MessagesPigeonUtils.deepEquals(this.declared, other.declared) && MessagesPigeonUtils.deepEquals(this.key, other.key) && MessagesPigeonUtils.deepEquals(this.rationale, other.rationale)
   }
 
   override fun hashCode(): Int {
@@ -356,11 +373,13 @@ data class PermissionReading (
     result = 31 * result + MessagesPigeonUtils.deepHash(this.name)
     result = 31 * result + MessagesPigeonUtils.deepHash(this.status)
     result = 31 * result + MessagesPigeonUtils.deepHash(this.exists)
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.declared)
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.key)
     result = 31 * result + MessagesPigeonUtils.deepHash(this.rationale)
     return result
   }
   override fun toString(): String {
-    return "PermissionReading(name=$name, status=$status, exists=$exists, rationale=$rationale)"
+    return "PermissionReading(name=$name, status=$status, exists=$exists, declared=$declared, key=$key, rationale=$rationale)"
   }
 }
 private open class MessagesPigeonCodec : StandardMessageCodec() {
@@ -438,7 +457,8 @@ interface SlateHostApi {
    * has, or at once when the OS shows no prompt: a permission already
    * answered, Android below the API level it starts at, or iOS
    * notifications with [provisional]. Fails with code `failed` when the
-   * app can't ask, such as with no activity on Android.
+   * app can't ask, such as with no activity on Android, or when the app
+   * doesn't declare it: then without asking the OS.
    */
   fun requestPermission(name: String, provisional: Boolean, callback: (Result<PermissionReading>) -> Unit)
 

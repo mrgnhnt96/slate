@@ -6,22 +6,34 @@ import 'package:slate_flutter/src/errors.dart';
 import 'package:slate_flutter/src/messages.g.dart';
 import 'package:slate_flutter/src/permissions.dart';
 
-PermissionReading reading(String name, int status, {bool exists = true, bool? rationale}) =>
-    PermissionReading(name: name, status: status, exists: exists, rationale: rationale);
+/// The key each permission declares in these tests.
+String? keyOf(String name) => name == 'notifications' ? null : 'Key.$name';
+
+PermissionReading reading(String name, int status, {bool exists = true, bool declared = true, bool? rationale}) =>
+    PermissionReading(
+      name: name,
+      status: status,
+      exists: exists,
+      declared: declared,
+      key: keyOf(name),
+      rationale: rationale,
+    );
 
 /// A platform side that answers from [statuses] and holds each request
-/// until the test answers it.
+/// until the test answers it. The app declares every permission but those
+/// in [undeclared].
 class FakeHost extends SlateHostApi {
-  FakeHost(this.statuses);
+  FakeHost(this.statuses, {this.undeclared = const {}});
 
   final Map<String, int> statuses;
+  final Set<String> undeclared;
   final List<(String, bool)> asked = [];
   final Map<String, Completer<PermissionReading>> open = {};
   PlatformException? refuse;
 
   @override
   Future<List<PermissionReading>> permissions(List<String> names) async => [
-    for (final name in names) reading(name, statuses[name] ?? 0),
+    for (final name in names) reading(name, statuses[name] ?? 0, declared: !undeclared.contains(name)),
   ];
 
   @override
@@ -98,16 +110,28 @@ void main() {
       final answer = await permissions.read();
       final states = (answer['permissions']! as Map<String, Object?>).cast<String, Map<String, Object?>>();
       expect(states.keys, permissionNames);
-      expect(states['camera'], {'state': 'granted'});
-      expect(states['notifications'], {'state': 'provisional'});
-      expect(states['photos'], {'state': 'limited'});
-      expect(states['location'], {'state': 'not-asked'});
+      expect(states['camera'], {'declared': true, 'key': 'Key.camera', 'state': 'granted'});
+      expect(states['notifications'], {'declared': true, 'key': null, 'state': 'provisional'});
+      expect(states['photos'], {'declared': true, 'key': 'Key.photos', 'state': 'limited'});
+      expect(states['location'], {'declared': true, 'key': 'Key.location', 'state': 'not-asked'});
+    });
+
+    test('says which permissions the app doesn\'t declare, and the key it looked for', () async {
+      final host = FakeHost({}, undeclared: {'photos'});
+      final states = (await SlatePermissions(host, platform: 'ios').read())['permissions']! as Map;
+      expect(states['photos'], {'declared': false, 'key': 'Key.photos', 'state': 'not-asked'});
+      expect(states['camera'], containsPair('declared', true));
     });
 
     test('gives Android\'s rationale with its state', () async {
       final host = _RationaleHost();
       final answer = await SlatePermissions(host, platform: 'android').read();
-      expect((answer['permissions']! as Map)['camera'], {'state': 'not-granted', 'rationale': true});
+      expect((answer['permissions']! as Map)['camera'], {
+        'declared': true,
+        'key': 'Key.camera',
+        'state': 'not-granted',
+        'rationale': true,
+      });
     });
 
     test('is unsupported on a platform without permissions', () async {
@@ -125,9 +149,38 @@ void main() {
       host.answer('camera', 3);
       expect(await asking, {
         'permissions': {
-          'camera': {'state': 'granted'},
+          'camera': {'declared': true, 'key': 'Key.camera', 'state': 'granted'},
         },
       });
+    });
+
+    test('refuses a permission the app doesn\'t declare, naming its key, without asking the OS', () async {
+      final ios = FakeHost({}, undeclared: {'camera'});
+      await expectLater(
+        SlatePermissions(ios, platform: 'ios').request({'request': 'camera'}),
+        refused(422, 'failed', 'the app doesn\'t declare camera; add Key.camera to its Info.plist'),
+      );
+      expect(ios.asked, isEmpty);
+
+      final android = FakeHost({}, undeclared: {'location'});
+      await expectLater(
+        SlatePermissions(android, platform: 'android').request({'request': 'location'}),
+        refused(
+          422,
+          'failed',
+          'the app doesn\'t declare location; add <uses-permission android:name="Key.location" /> to AndroidManifest.xml',
+        ),
+      );
+      expect(android.asked, isEmpty);
+    });
+
+    test('a permission with no key to declare is asked for', () async {
+      final host = _NoKeyHost();
+      final asking = SlatePermissions(host, platform: 'ios').request({'request': 'notifications'});
+      await pumpEventQueue();
+      expect(host.asked, [('notifications', false)]);
+      host.answer('notifications', 2);
+      expect(((await asking)['permissions']! as Map)['notifications'], containsPair('state', 'granted'));
     });
 
     test('asks for provisional notifications on iOS', () async {
@@ -136,7 +189,7 @@ void main() {
       await pumpEventQueue();
       expect(host.asked, [('notifications', true)]);
       host.answer('notifications', 3);
-      expect(((await asking)['permissions']! as Map)['notifications'], {'state': 'provisional'});
+      expect(((await asking)['permissions']! as Map)['notifications'], containsPair('state', 'provisional'));
     });
 
     test('a second request while the first is open waits on it rather than asking again', () async {
@@ -218,6 +271,17 @@ void main() {
       });
     });
   });
+}
+
+/// An app that reads every permission as undeclared with no key, as iOS
+/// notifications and Android below a permission's API level are.
+class _NoKeyHost extends FakeHost {
+  _NoKeyHost() : super({});
+
+  @override
+  Future<List<PermissionReading>> permissions(List<String> names) async => [
+    for (final name in names) PermissionReading(name: name, status: 0, exists: true, declared: false),
+  ];
 }
 
 class _RationaleHost extends FakeHost {
