@@ -93,7 +93,8 @@ enum Command {
     /// Quit the app instances slate launched and left running.
     Cleanup(launch::CleanupArgs),
     /// List the processes slate started for the OS's touches (idb, adb, the
-    /// idb_companion idb starts for a simulator), or stop them all.
+    /// idb_companion idb starts for a simulator, slate's injector on an
+    /// Android device), or stop them all.
     ///
     /// Example: slate procs --clean
     Procs(procs::ProcsArgs),

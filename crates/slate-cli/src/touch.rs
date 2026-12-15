@@ -5,9 +5,10 @@
 //! gesture down without running it (see [`falls_back`]).
 //!
 //! The backend for a connection comes with its [`Client`]: an Android phone
-//! or emulator over `adb shell input` ([`Android`]), an iOS simulator over
-//! `idb ui` ([`Simulator`]), and a real iPhone on iOS 27 or later over
-//! CoreDevice's HID service ([`Iphone`]).
+//! or emulator through slate's injector, one process on the device for the
+//! run ([`Android`]), an iOS simulator over `idb ui` ([`Simulator`]), and a
+//! real iPhone on iOS 27 or later over CoreDevice's HID service
+//! ([`Iphone`]).
 //!
 //! The OS's own screen can be read too, for what the app's tree never has:
 //! `tap os "Allow"` finds a permission prompt's button by its label
@@ -24,7 +25,10 @@ use crate::client::{Client, Failure};
 use crate::connect::Tools;
 use crate::report::Problem;
 
+mod android;
 mod iphone;
+
+pub use android::Android;
 pub use iphone::Iphone;
 
 /// A drag `like a finger` with no duration takes this long, in milliseconds.
@@ -48,10 +52,6 @@ pub enum Units {
     /// Points, which are a Flutter view's logical pixels: iOS.
     Points,
 }
-
-/// Where the Android screen is read to: `uiautomator dump` writes a file,
-/// and its own `/dev/tty` doesn't come back over `adb shell`.
-const DUMP: &str = "/data/local/tmp/slate-ui.xml";
 
 /// Something the OS shows, by its label, where it is in the backend's
 /// [`Units`]: a button of a permission prompt, as much as a view of the app.
@@ -84,169 +84,6 @@ pub trait Touch: Send + Sync {
     /// What the OS shows on the screen now, each with a label, read from
     /// the OS's own accessibility: every app's, the system's dialogs too.
     fn elements(&self) -> Result<Vec<Element>, String>;
-}
-
-/// An Android device over `adb -s <serial> shell input`, in physical pixels.
-pub struct Android {
-    serial: Option<String>,
-    tools: Mutex<Box<dyn Tools + Send>>,
-}
-
-impl Android {
-    pub fn new(serial: Option<String>, tools: Box<dyn Tools + Send>) -> Self {
-        Self { serial, tools: Mutex::new(tools) }
-    }
-
-    fn shell(&self, command: &[String]) -> Result<String, String> {
-        let mut args = Vec::new();
-        if let Some(serial) = &self.serial {
-            args.extend(["-s".to_owned(), serial.clone()]);
-        }
-        args.push("shell".to_owned());
-        args.extend(command.iter().cloned());
-        let mut tools = self.tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        tools.run("adb", &args, &[])
-    }
-
-    fn input(&self, words: &[String]) -> Result<(), String> {
-        let mut command = vec!["input".to_owned()];
-        command.extend(words.iter().cloned());
-        self.shell(&command).map(drop)
-    }
-}
-
-impl Touch for Android {
-    fn name(&self) -> String {
-        match &self.serial {
-            Some(serial) => format!("adb -s {serial}"),
-            None => "adb".into(),
-        }
-    }
-
-    fn units(&self) -> Units {
-        Units::Pixels
-    }
-
-    fn screen(&self) -> Result<(u32, u32), String> {
-        let displays = self.shell(&["dumpsys".into(), "window".into(), "displays".into()])?;
-        current_size(&displays).ok_or_else(|| "dumpsys window displays didn't give the screen's size (cur=WxH)".into())
-    }
-
-    fn tap(&self, x: i32, y: i32, count: u32) -> Result<(), String> {
-        // One shell for all the taps: a shell each would leave them too far
-        // apart to count as a double tap.
-        let tap = format!("input tap {x} {y}");
-        self.shell(&[vec![tap; count.max(1) as usize].join(" && ")]).map(drop)
-    }
-
-    fn swipe(&self, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<(), String> {
-        let words = [from.0, from.1, to.0, to.1].map(|n| n.to_string());
-        let mut command = vec!["swipe".to_owned()];
-        command.extend(words);
-        command.push(ms.to_string());
-        self.input(&command)
-    }
-
-    fn key(&self, key: &str) -> Result<(), String> {
-        self.input(&["keyevent".into(), key.into()])
-    }
-
-    fn back(&self) -> Result<(), String> {
-        self.key("KEYCODE_BACK")
-    }
-
-    fn home(&self) -> Result<(), String> {
-        self.key("KEYCODE_HOME")
-    }
-
-    fn elements(&self) -> Result<Vec<Element>, String> {
-        let dump = format!("uiautomator dump {DUMP} > /dev/null && cat {DUMP}");
-        let xml = self.shell(&[dump])?;
-        if !xml.contains("<hierarchy") {
-            return Err(format!("uiautomator dump didn't read the screen: {}", xml.trim()));
-        }
-        Ok(android_elements(&xml))
-    }
-}
-
-/// The labelled nodes of a `uiautomator dump`: each node's text, and its
-/// content description, with its bounds (`[x1,y1][x2,y2]`) in pixels.
-fn android_elements(xml: &str) -> Vec<Element> {
-    let mut elements = Vec::new();
-    for tag in xml.split("<node ").skip(1) {
-        let tag = tag.split_once('>').map_or(tag, |(tag, _)| tag);
-        let Some(frame) = attribute(tag, "bounds").as_deref().and_then(bounds) else {
-            continue;
-        };
-        if frame.width <= 0. || frame.height <= 0. {
-            continue;
-        }
-        let mut labels: Vec<String> = ["text", "content-desc"].iter().filter_map(|name| attribute(tag, name)).collect();
-        labels.dedup();
-        elements
-            .extend(labels.into_iter().filter(|label| !label.trim().is_empty()).map(|label| Element { label, frame }));
-    }
-    elements
-}
-
-/// An attribute's value in a tag's text, its entities read.
-fn attribute(tag: &str, name: &str) -> Option<String> {
-    let start = tag.find(&format!(" {name}=\""))? + name.len() + 3;
-    let value = &tag[start..start + tag[start..].find('"')?];
-    Some(unescape(value))
-}
-
-/// XML's entities, `&amp;` and `&#10;` and the rest, as their characters.
-fn unescape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let Some(end) = rest.find(';') else { break };
-        let entity = &rest[1..end];
-        let read = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ => entity
-                .strip_prefix("#x")
-                .map(|hex| u32::from_str_radix(hex, 16))
-                .or_else(|| entity.strip_prefix('#').map(str::parse))
-                .and_then(Result::ok)
-                .and_then(char::from_u32),
-        };
-        match read {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// `[x1,y1][x2,y2]` as a frame.
-fn bounds(text: &str) -> Option<Frame> {
-    let numbers: Vec<f32> =
-        text.split(['[', ']', ',']).filter(|part| !part.is_empty()).map(str::parse).collect::<Result<_, _>>().ok()?;
-    let [x1, y1, x2, y2] = numbers[..] else { return None };
-    Some(Frame { x: x1, y: y1, width: x2 - x1, height: y2 - y1 })
-}
-
-/// The `cur=1080x2340` size from `dumpsys window displays`: the screen as
-/// it's turned now.
-fn current_size(displays: &str) -> Option<(u32, u32)> {
-    let size = displays.split_whitespace().find_map(|word| word.strip_prefix("cur="))?;
-    let (width, height) = size.split_once('x')?;
-    Some((width.parse().ok()?, height.parse().ok()?))
 }
 
 /// An iOS simulator over `idb ui <command> --udid <udid>`, in points. iOS
@@ -648,7 +485,7 @@ pub mod fake {
             Ok(String::new())
         }
         fn start(&mut self, _: &str, _: &[String], _: &[(String, String)], _: &Path) -> Result<u32, String> {
-            unreachable!("touches only run adb")
+            Err("the fake adb starts nothing".into())
         }
         fn stop(&mut self, _: u32) {}
     }
@@ -663,10 +500,11 @@ pub mod fake {
 <node index="4" text="Hidden" resource-id="" class="android.view.View" content-desc="" bounds="[0,0][0,0]" />
 </node></hierarchy>"#;
 
-    /// An Android device on `emulator-5554`, and what it was sent.
+    /// An Android device on `emulator-5554` over `adb shell input`, and
+    /// what it was sent.
     pub fn android() -> (Android, Adb) {
         let adb = Adb::default();
-        (Android::new(Some("emulator-5554".into()), Box::new(adb.clone())), adb)
+        (Android::input_only(Some("emulator-5554".into()), Box::new(adb.clone())), adb)
     }
 
     /// The calls since the last time, and only the touches: not `dumpsys`.
@@ -742,38 +580,11 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
-    use super::fake::{Adb, android, calls, simulator, ui};
+    use super::android::DUMP;
+    use super::fake::{android, calls, simulator, ui};
     use super::*;
     use crate::fake::{Fake, Reply};
     use serde_json::json;
-
-    #[test]
-    fn android_sends_adb_input() {
-        let (android, adb) = android();
-        assert_eq!(android.screen().unwrap(), (1080, 2340));
-        android.tap(10, 20, 2).unwrap();
-        android.swipe((5, 6), (5, 6), 800).unwrap();
-        android.back().unwrap();
-        android.home().unwrap();
-        assert_eq!(
-            calls(&adb),
-            [
-                "adb -s emulator-5554 shell dumpsys window displays",
-                "adb -s emulator-5554 shell input tap 10 20 && input tap 10 20",
-                "adb -s emulator-5554 shell input swipe 5 6 5 6 800",
-                "adb -s emulator-5554 shell input keyevent KEYCODE_BACK",
-                "adb -s emulator-5554 shell input keyevent KEYCODE_HOME",
-            ]
-        );
-        assert_eq!(android.name(), "adb -s emulator-5554");
-        assert_eq!(Android::new(None, Box::new(Adb::default())).name(), "adb");
-    }
-
-    #[test]
-    fn reads_the_current_size_not_the_initial_one() {
-        assert_eq!(current_size("init=1080x2340 cur=2340x1080 app=2340x1017"), Some((2340, 1080)));
-        assert_eq!(current_size("Display: mDisplayId=0"), None);
-    }
 
     fn answer() -> TreeAnswer {
         let node = |reference: u64, id: &str, x: f32, y: f32| {
@@ -954,26 +765,6 @@ mod tests {
             play(&client, &simulator, &step(json.clone())).unwrap();
             assert_eq!(ui(&idb), [sent], "{json}");
         }
-    }
-
-    #[test]
-    fn reads_androids_screen_from_uiautomator() {
-        let (android, adb) = android();
-        let elements = android.elements().unwrap();
-        let labels: Vec<&str> = elements.iter().map(|element| element.label.as_str()).collect();
-        assert_eq!(
-            labels,
-            ["Allow <b>Example</b> to take pictures and record video?", "Deny", "ALLOW", "Don't ask again"],
-            "entities read, empty and zero-sized nodes left out"
-        );
-        assert_eq!(elements[2].frame, Frame { x: 780., y: 1250., width: 195., height: 126. });
-        assert_eq!(
-            calls(&adb),
-            [format!("adb -s emulator-5554 shell uiautomator dump {DUMP} > /dev/null && cat {DUMP}")]
-        );
-        assert_eq!(unescape("a &amp;&#65;&#x42; &nope; & b"), "a &AB &nope; & b");
-        assert_eq!(bounds("[1,2][30,40]"), Some(Frame { x: 1., y: 2., width: 29., height: 38. }));
-        assert_eq!(bounds("[1,2]"), None);
     }
 
     #[test]
