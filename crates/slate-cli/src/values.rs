@@ -359,6 +359,12 @@ impl Scope {
         }
     }
 
+    /// How the report shows `value`, in at most `most` characters: masked
+    /// before it's cut, as a secret cut in two no longer matches.
+    fn show(&self, value: &Value, most: usize) -> String {
+        self.mask(value).show_to(most)
+    }
+
     /// `text` with the secrets `http` sent or got as `***`, for the report.
     pub fn masked(&self, text: &str) -> String {
         self.learned.iter().fold(text.to_owned(), |text, secret| text.replace(secret.as_str(), "***"))
@@ -453,7 +459,7 @@ impl Scope {
         match statement {
             Statement::Let { name, value } => {
                 let value = Env::new(self, tree).value(value)?;
-                let shown = value.show();
+                let shown = self.show(&value, SHOWN);
                 self.vars.insert(name.clone(), value);
                 Ok(Done::Shown(Some(shown)))
             }
@@ -481,7 +487,7 @@ impl Scope {
             Statement::Type(value) => {
                 let value = Env::new(self, tree).value(value)?;
                 let text = value.text()?;
-                Ok(Done::Play(Box::new(Step::Type(text)), value.show()))
+                Ok(Done::Play(Box::new(Step::Type(text)), self.show(&value, SHOWN)))
             }
             Statement::Set { node, value } => {
                 let value = Env::new(self, tree).value(value)?;
@@ -489,11 +495,12 @@ impl Scope {
                     Value::Number(number) => NodeValue::Number(*number),
                     other => NodeValue::Text(other.text()?),
                 };
-                Ok(Done::Play(Box::new(Step::SetValue(SetValue { node: node.clone(), value: set })), value.show()))
+                let shown = self.show(&value, SHOWN);
+                Ok(Done::Play(Box::new(Step::SetValue(SetValue { node: node.clone(), value: set })), shown))
             }
             Statement::Log(value) => {
                 let value = Env::new(self, tree).value(value)?;
-                Ok(Done::Shown(Some(value.show_to(LOGGED))))
+                Ok(Done::Shown(Some(self.show(&value, LOGGED))))
             }
             Statement::Save { value, name } => {
                 let value = Env::new(self, tree).value(value)?;
@@ -1034,6 +1041,11 @@ impl<'s, 't> Env<'s, 't> {
         Ok(self.verdict(&left, cond)?.is_none())
     }
 
+    /// How the report shows `value`: masked, then cut.
+    fn show(&self, value: &Value) -> String {
+        self.scope.show(value, SHOWN)
+    }
+
     /// Checks `cond`: a failure saying what was there when it doesn't hold.
     fn holds(&mut self, cond: &Cond, code: &str) -> Result<(), Problem> {
         let left = self.value(&cond.left)?;
@@ -1045,7 +1057,7 @@ impl<'s, 't> Env<'s, 't> {
                     kind: Kind::Failure,
                     message: format!("{what}: {reason}"),
                     expected,
-                    actual: Some(left.show()),
+                    actual: Some(self.show(&left)),
                 })
             }
         }
@@ -1053,7 +1065,7 @@ impl<'s, 't> Env<'s, 't> {
 
     /// None when `cond` holds for `left`; else why not, and what was wanted.
     fn verdict(&mut self, left: &Value, cond: &Cond) -> Result<Option<(String, Option<String>)>, Problem> {
-        let shown = left.show();
+        let shown = self.show(left);
         let (holds, reason, expected) = match &cond.test {
             None => match left {
                 Value::Bool(value) => (*value, format!("{shown} is false"), Some("true".into())),
@@ -1084,14 +1096,14 @@ impl<'s, 't> Env<'s, 't> {
                 };
                 (
                     holds,
-                    format!("{shown} {words} {}", right.show()),
-                    Some(format!("{} {}", compare.mark(), right.show())),
+                    format!("{shown} {words} {}", self.show(&right)),
+                    Some(format!("{} {}", compare.mark(), self.show(&right))),
                 )
             }
             Some(Test::Between(low, high)) => {
                 let (low, high) = (self.value(low)?, self.value(high)?);
                 let holds = order(left, &low).map_err(wrong)?.is_ge() && order(left, &high).map_err(wrong)?.is_le();
-                let wanted = format!("between {} and {}", low.show(), high.show());
+                let wanted = format!("between {} and {}", self.show(&low), self.show(&high));
                 (holds, format!("{shown} isn't {wanted}"), Some(wanted))
             }
             Some(Test::Contains(item)) => {
@@ -1101,15 +1113,19 @@ impl<'s, 't> Env<'s, 't> {
                     Value::Record(fields) => fields.iter().any(|(name, _)| Value::Text(name.clone()) == item),
                     other => other.text()?.contains(&item.text()?),
                 };
-                (holds, format!("{shown} doesn't contain {}", item.show()), Some(format!("contains {}", item.show())))
+                (
+                    holds,
+                    format!("{shown} doesn't contain {}", self.show(&item)),
+                    Some(format!("contains {}", self.show(&item))),
+                )
             }
             Some(Test::StartsWith(start)) => {
                 let start = self.value(start)?;
                 let holds = left.text()?.starts_with(&start.text()?);
                 (
                     holds,
-                    format!("{shown} doesn't start with {}", start.show()),
-                    Some(format!("starts with {}", start.show())),
+                    format!("{shown} doesn't start with {}", self.show(&start)),
+                    Some(format!("starts with {}", self.show(&start))),
                 )
             }
             Some(Test::Matches(pattern)) => {
