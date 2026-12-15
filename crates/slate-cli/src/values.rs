@@ -918,7 +918,7 @@ fn slice(value: &Value, from: &Value, to: &Value) -> Result<Value, Problem> {
     Ok(Value::List(items[first..=last].to_vec()))
 }
 
-const NODE_FIELDS: &str = "role, id, label, value, text, hint, checked, selected, expanded, enabled, focused, hidden";
+const NODE_FIELDS: &str = "role, id, label, value, text, hint, checked, selected, expanded, enabled, focused, hidden, frame, x, y, width, height, center";
 
 fn node_field(node: &Node, name: &str) -> Result<Value, Problem> {
     let text = |value: &Option<String>| Value::Text(value.clone().unwrap_or_default());
@@ -935,6 +935,20 @@ fn node_field(node: &Node, name: &str) -> Result<Value, Problem> {
         "enabled" => Value::Bool(node.enabled),
         "focused" => Value::Bool(node.focused),
         "hidden" => Value::Bool(node.hidden),
+        "frame" => Value::Record(vec![
+            ("x".into(), Value::Number(node.frame.x.into())),
+            ("y".into(), Value::Number(node.frame.y.into())),
+            ("width".into(), Value::Number(node.frame.width.into())),
+            ("height".into(), Value::Number(node.frame.height.into())),
+        ]),
+        "x" => Value::Number(node.frame.x.into()),
+        "y" => Value::Number(node.frame.y.into()),
+        "width" => Value::Number(node.frame.width.into()),
+        "height" => Value::Number(node.frame.height.into()),
+        "center" => Value::Record(vec![
+            ("x".into(), Value::Number((node.frame.x + node.frame.width / 2.).into())),
+            ("y".into(), Value::Number((node.frame.y + node.frame.height / 2.).into())),
+        ]),
         _ => return Err(wrong(format!("a node has no {name}: it has {NODE_FIELDS}"))),
     })
 }
@@ -1304,6 +1318,37 @@ let by = users[i].name"#,
 
     fn problem(lines: &str) -> Problem {
         play(lines, &inbox()).expect_err("it should fail")
+    }
+
+    /// A tree as the Flutter server sends it: no mac_role, fractional frames.
+    fn flutter_tree() -> Tree {
+        serde_json::from_str(
+            r##"{"nodes": [{"role": "Window", "label": "Demo", "enabled": true, "focused": false,
+                "frame": {"x": 0, "y": 0, "width": 368, "height": 640}, "children": [
+                {"role": "Button", "id": "go", "label": "Go", "hint": "Tap to go", "enabled": true, "focused": false,
+                 "frame": {"x": 10.5, "y": 199.5, "width": 100, "height": 40}}]}]}"##,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reads_a_nodes_frame() {
+        let said = play(
+            "let n = node(#go)\nlet f = n.frame\nlet w = n.width\nlet h = n.height\nlet x = n.x\nlet y = n.y\n\
+             let c = n.center\nlet cx = n.center.x\nlet win = node(window).width\nexpect n.width == 100\n\
+             expect n.y > 199\nlet ws = (find #go).width\nlet fs = find #go { w: .width, mid: .center.x }",
+            &flutter_tree(),
+        )
+        .unwrap_or_else(|problem| panic!("{}", problem.message));
+        let said: Vec<String> = said.into_iter().flatten().collect();
+        assert_eq!(said[1], "{x: 10.5, y: 199.5, width: 100, height: 40}");
+        assert_eq!(&said[2..6], ["100", "40", "10.5", "199.5"]);
+        assert_eq!(said[6], "{x: 60.5, y: 219.5}");
+        assert_eq!(&said[7..9], ["60.5", "368"]);
+        assert_eq!(said[9], "[100]");
+        assert_eq!(said[10], "[{w: 100, mid: 60.5}]");
+        let bad = play("let n = node(#go)\nlet z = n.depth", &flutter_tree()).expect_err("no such field");
+        assert!(bad.message.contains("frame, x, y, width, height, center"), "{}", bad.message);
     }
 
     #[test]
