@@ -313,6 +313,7 @@ fn drive_args(args: &IdsArgs, thrown_away: &Path) -> DriveArgs {
         parallel: None,
         fresh: false,
         to: args.to.clone(),
+        env: None,
         format: Format::Text,
         shots: None,
         record: false,

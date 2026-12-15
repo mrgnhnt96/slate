@@ -85,6 +85,35 @@ test "second"{
 }
 
 #[test]
+fn a_test_says_its_needs_after_its_tags() {
+    let file = parse(
+        "test \"asks for the camera\" @scan needs fresh-install, camera-unasked {\n  wait 1s\n}\n\
+         test \"one\" needs net {\n}\n\
+         test \"row ${n}\" needs net for n in 1..2 {\n}\n",
+    )
+    .unwrap_or_else(|errors| panic!("{}", errors[0].pointed()));
+    let [first, second, third] = &file.tests[..] else { panic!("{:?}", file.tests) };
+    assert_eq!(first.tags, ["scan"]);
+    assert_eq!(first.needs, ["fresh-install", "camera-unasked"]);
+    assert_eq!((second.tags.len(), second.needs.as_slice()), (0, ["net".to_owned()].as_slice()));
+    assert_eq!(third.needs, ["net"]);
+    assert!(third.rows.is_some());
+    assert!(file.tests.iter().all(|test| test.lines.len() <= 1));
+    let plain = parse("test \"t\" @smoke {\n}\n").unwrap();
+    assert!(plain.tests[0].needs.is_empty());
+}
+
+#[test]
+fn a_test_s_needs_are_names_split_by_commas() {
+    let said = |text: &str| errors(text)[0].message.clone();
+    assert!(said("test \"t\" needs {\n}\n").contains("a need is letters"));
+    assert!(said("test \"t\" needs a, {\n}\n").contains("a need is letters"));
+    assert!(said("test \"t\" needs a b {\n}\n").contains("then { at the end of the line"));
+    assert!(said("test \"t\" needs a @smoke {\n}\n").contains("tags go before its needs"));
+    assert!(said("test \"t\" needs a, a {\n}\n").contains("needs a twice"));
+}
+
+#[test]
 fn reads_the_app_block() {
     let file = parse(
         r#"app kaepora {
