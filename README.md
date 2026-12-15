@@ -930,6 +930,7 @@ cargo test -p slate-cli --test shoot -- --ignored   # opens a hidden window
 cargo test -p slate-cli --test web -- --ignored     # the web view example; one test needs Screen Recording
 scripts/prove-servers.sh    # apps' own servers: an Android device, the booted simulator, a GPUI release build
 scripts/prove-os-taps.sh    # touches the OS sends, on an Android device and the booted simulator
+scripts/bench-os-taps.sh    # times those touches; results in docs/os-taps-speed.md
 crates/slate/examples/scripting/prove.sh --simulator <udid>   # the test language's scripting, on hello and slate_flutter
 ```
 
