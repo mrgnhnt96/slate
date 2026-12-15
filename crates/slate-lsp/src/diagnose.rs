@@ -1,15 +1,16 @@
 //! Problems in a file, as `slate check` finds them: the parser's, each
 //! underlined from its column to the end of its line's code. A file it
 //! imports is read from the folder it's in, and the project's global file
-//! (`global.slate` beside the nearest slate.toml) with it.
+//! (`global.slate` beside the nearest slate.toml) with it. A `${…}` may
+//! name the run variables of the slate.toml files above the file.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
-use slate::test_lang::{Loader, Source};
+use slate::test_lang::{Loader, RunVars, Source};
 
-use crate::text;
+use crate::{text, vars};
 
 /// The file beside a project's slate.toml that every test file imports.
 const GLOBAL_FILE: &str = "global.slate";
@@ -25,7 +26,7 @@ pub fn diagnose(source: &str, path: Option<&Path>, open: &HashMap<PathBuf, Strin
             let global = global(&path).and_then(|global| files.read(&global).ok());
             slate::test_lang::parse_with(&path.display().to_string(), source, global, &mut files)
         }
-        None => slate::test_lang::parse(source),
+        None => slate::test_lang::parse_with("", source, None, &mut Unsaved),
     };
     let Err(errors) = read else {
         return Vec::new();
@@ -68,6 +69,24 @@ impl Loader for Files<'_> {
     fn load(&mut self, from: &str, path: &str) -> Result<Source, String> {
         let folder = Path::new(from).parent().unwrap_or(Path::new(""));
         self.read(&clean(&folder.join(path)))
+    }
+
+    fn run_vars(&mut self, name: &str) -> RunVars {
+        vars::names(Some(Path::new(name)))
+    }
+}
+
+/// A file that isn't saved anywhere: it can't import, and any `${name}`
+/// may be a run variable of the project it'll go in.
+struct Unsaved;
+
+impl Loader for Unsaved {
+    fn load(&mut self, _: &str, _: &str) -> Result<Source, String> {
+        Err("this file isn't saved, so it can't import another".into())
+    }
+
+    fn run_vars(&mut self, _: &str) -> RunVars {
+        vars::names(None)
     }
 }
 
@@ -187,6 +206,23 @@ mod tests {
         assert!(found[0].message.contains("helpers.slate:2:3: `wiggle` isn't a step"), "{found:?}");
         let found = super::diagnose("import \"gone.slate\"\n", Some(&path), &none);
         assert!(found[0].message.starts_with("reading "), "{found:?}");
+    }
+
+    #[test]
+    fn a_value_in_text_is_checked_against_the_file_s_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("slate.toml"), "[vars.user]\ndescription = \"Who\"\n").unwrap();
+        let path = dir.path().join("t.slate");
+        let source =
+            "test \"t\" {\n  let n = 2\n  type \"${user} ${port} ${n}\"\n  tap #row-${n}\n  type \"${who}\"\n}\n";
+        let found = super::diagnose(source, Some(&path), &HashMap::new());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].range.start, Position::new(4, 8), "the $ of ${{who}}");
+        assert!(found[0].message.contains("`who` isn't known here"), "{found:?}");
+        let found = super::diagnose("test \"t\" {\n  let user = 1\n}\n", Some(&path), &HashMap::new());
+        assert!(found[0].message.contains("a run variable"), "{found:?}");
+        // Unsaved, its slate.toml is anyone's guess.
+        assert!(diagnose("test \"t\" {\n  type \"${user}\"\n}\n").is_empty());
     }
 
     #[test]
