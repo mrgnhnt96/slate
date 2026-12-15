@@ -79,7 +79,9 @@ pub fn keep_dir(record: &Path) -> PathBuf {
 }
 
 /// Sets the permissions up as [`Setup::up`] does, reinstalling first when
-/// [`reason`] gives one, and gives the record. Nothing is done when nothing
+/// [`reason`] gives one, and gives the record. When the build step
+/// `installed` the env's build, which stops the app, the app is launched
+/// again before anything is read. Nothing else is done when nothing
 /// was `installed`, the record already agrees with the env, any fresh
 /// install it wants is still unused, and the device reads as the record
 /// says.
@@ -91,6 +93,10 @@ pub fn permissions(
     keep: &Path,
 ) -> Result<Record, Exit> {
     let env = setup.env;
+    if installed {
+        // Installing the build over the app stops it.
+        setup.launch()?;
+    }
     if !installed
         && record.differences(env, &env.device.value).is_empty()
         && fresh_wanted(env, &record).is_none()
