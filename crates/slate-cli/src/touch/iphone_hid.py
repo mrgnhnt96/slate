@@ -57,6 +57,7 @@
 # and the tunnel, so nothing is left on the phone.
 
 import asyncio
+import collections
 import contextlib
 import json
 import os
@@ -159,6 +160,8 @@ AX_GOODBYE_SECONDS = 1
 # A tree deeper than this, or with more elements, is cut short.
 AX_DEPTH = 60
 AX_ELEMENTS = 2000
+# Requests sent before their answers are waited for.
+AX_IN_FLIGHT = 64
 # AXPTranslatorRequest's request types.
 REQUEST_FRONTMOST_APP = 4
 REQUEST_ATTRIBUTES = 5
@@ -280,12 +283,13 @@ class AXControl(DTXControlService):
 
 
 class AXSession:
-    """One remoteAXService connection: a request at a time, its answer
-    picked out of what the translator sends."""
+    """One remoteAXService connection. Its answers name no request, but
+    they come back in the order asked, so they're matched to the requests
+    waiting in line by their place in it."""
 
     def __init__(self, conn):
         self.conn = conn
-        self.waiting = None
+        self.line = collections.deque()
 
     @classmethod
     async def open(cls, rsd):
@@ -329,39 +333,62 @@ class AXSession:
             return
         if isinstance(answer.result, dict) and "treeDump" in answer.result:
             return
-        if self.waiting is not None and not self.waiting.done():
-            self.waiting.set_result(answer)
+        if self.line:
+            self.line.popleft().set_result(answer)
 
-    async def ask(self, kind, element=None, attributes=None):
-        self.waiting = asyncio.get_running_loop().create_future()
-        request = archive_request(kind, element, attributes)
-        await self.conn._ctrl_channel.invoke("processDataFromHost:", request, expects_reply=False)
-        answer = await asyncio.wait_for(self.waiting, AX_REQUEST_SECONDS)
-        if answer.request != kind:
-            raise RuntimeError(f"the translator answered request {answer.request}, not {kind}")
-        if answer.error:
-            raise RuntimeError(f"the translator failed request {kind}: error {answer.error}")
-        return answer.result
+    async def ask(self, kind, elements, attributes=None):
+        """Sends one request per element without waiting between them,
+        then their answers, in the same order."""
+        loop = asyncio.get_running_loop()
+        answers = [loop.create_future() for _ in elements]
+        self.line.extend(answers)
+        try:
+            for element in elements:
+                request = archive_request(kind, element, attributes)
+                await self.conn._ctrl_channel.invoke("processDataFromHost:", request, expects_reply=False)
+            answers = await asyncio.wait_for(asyncio.gather(*answers), AX_REQUEST_SECONDS)
+        finally:
+            # A request left unanswered would shift every later answer.
+            self.line.clear()
+        for answer in answers:
+            if answer.request != kind:
+                raise RuntimeError(f"the translator answered request {answer.request}, not {kind}")
+            if answer.error:
+                raise RuntimeError(f"the translator failed request {kind}: error {answer.error}")
+        return [answer.result for answer in answers]
 
     async def elements(self):
-        """Every element of the frontmost app with a label and a frame."""
-        app = await self.ask(REQUEST_FRONTMOST_APP)
+        """Every element of the frontmost app with a label and a frame, in
+        the order VoiceOver reads them. The tree is asked for a level at a
+        time, the level's requests all sent before the first answer is
+        waited for, then walked in reading order."""
+        [app] = await self.ask(REQUEST_FRONTMOST_APP, [None])
         if not isinstance(app, AXObject):
             raise RuntimeError("the phone gave no frontmost app")
-        found, seen, todo = [], set(), [(app, 0)]
-        while todo and len(seen) < AX_ELEMENTS:
-            element, depth = todo.pop()
-            if (element.pid, element.id) in seen or depth > AX_DEPTH:
+        read, level = {}, [app]
+        for _ in range(AX_DEPTH + 1):
+            fresh = {(e.pid, e.id): e for e in level if (e.pid, e.id) not in read}
+            fresh = list(fresh.items())[: AX_ELEMENTS - len(read)]
+            if not fresh:
+                break
+            level = []
+            for start in range(0, len(fresh), AX_IN_FLIGHT):
+                batch = fresh[start : start + AX_IN_FLIGHT]
+                answers = await self.ask(REQUEST_ATTRIBUTES, [e for _, e in batch], WALKED)
+                for (key, _), attributes in zip(batch, answers):
+                    read[key] = attributes if isinstance(attributes, dict) else {}
+                    level += children(read[key])
+        found, seen, todo = [], set(), [app]
+        while todo:
+            element = todo.pop()
+            key = (element.pid, element.id)
+            if key in seen or key not in read:
                 continue
-            seen.add((element.pid, element.id))
-            attributes = await self.ask(REQUEST_ATTRIBUTES, element, WALKED)
-            if not isinstance(attributes, dict):
-                continue
-            label, frame = attributes.get(ATTR_LABEL), attributes.get(ATTR_FRAME)
+            seen.add(key)
+            label, frame = read[key].get(ATTR_LABEL), read[key].get(ATTR_FRAME)
             if isinstance(label, str) and label.strip() and isinstance(frame, list) and len(frame) == 4:
                 found.append({"label": label, "frame": frame})
-            children = attributes.get(ATTR_NAVIGATION_ORDER) or attributes.get(ATTR_CHILDREN) or []
-            todo.extend((child, depth + 1) for child in reversed(children) if isinstance(child, AXObject))
+            todo += reversed(children(read[key]))
         return found
 
     async def goodbye(self):
@@ -375,6 +402,12 @@ class AXSession:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(self.conn.aclose(), AX_GOODBYE_SECONDS)
         return heard
+
+
+def children(attributes):
+    """An element's children, in reading order when it gives one."""
+    children = attributes.get(ATTR_NAVIGATION_ORDER) or attributes.get(ATTR_CHILDREN) or []
+    return [child for child in children if isinstance(child, AXObject)]
 
 
 async def ax_daemons(dvt):
@@ -499,6 +532,9 @@ class Phone:
 
     async def elements(self):
         self.ax_used = time.monotonic()
+        if self.ax is not None and self.ax.conn._closed:
+            log("the accessibility connection was closed by the phone")
+            await self.close_ax()
         if self.ax is None:
             await self.end_orphan()
             self.ax = await AXSession.open(self.rsd)
@@ -519,11 +555,16 @@ class Phone:
             self.ax_used = time.monotonic()
 
     async def close_ax(self):
-        """Says goodbye to axauditd; the marker stays when it didn't hear."""
+        """Says goodbye to axauditd, and when it didn't hear ends the
+        axauditd the session was open on."""
         ax, self.ax = self.ax, None
-        if ax is not None and await ax.goodbye():
+        if ax is None:
+            return
+        if await ax.goodbye():
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(self.marker)
+        else:
+            await self.end_orphan()
 
     async def play(self, request):
         op = request.get("op")
@@ -601,9 +642,6 @@ class Server:
             if not self.clients and now - self.used > self.idle:
                 log(f"unused for {self.idle:.0f}s: stopping")
                 self.stop.set()
-            if self.phone.ax is not None and self.phone.ax.conn._closed and not getattr(self, "_seen_closed", False):  # DEBUG-TEMP
-                self._seen_closed = True; log("DEBUG ax connection found closed")  # DEBUG-TEMP
-            if False: pass
             elif self.phone.ax is not None and now - self.phone.ax_used > AX_IDLE_SECONDS and not self.turn.locked():
                 async with self.turn:
                     await self.phone.close_ax()
@@ -656,7 +694,4 @@ async def serve(udid, path, idle):
 
 
 if __name__ == "__main__":
-    import logging  # DEBUG-TEMP
-    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s %(levelname)s %(message)s", datefmt="%H:%M:%S")  # DEBUG-TEMP
-    logging.getLogger("pymobiledevice3.dtx").setLevel(logging.INFO)  # DEBUG-TEMP
     asyncio.run(serve(sys.argv[1], sys.argv[2], float(sys.argv[3])))
