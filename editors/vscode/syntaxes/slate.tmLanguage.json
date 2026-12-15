@@ -298,7 +298,7 @@
           "name": "keyword.other.selector.slate"
         },
         {
-          "match": "\\b(into|to|from|at|with|for|within|by|over|on|until|as|tolerance|allow|mask|times|up|down|top|bottom|left|right|between|and|or|not|is|contains|starts|matches|empty|shell|file|text|json|csv|result|input|env|gif|mp4|desc|date|format|email|digits)\\b",
+          "match": "\\b(into|to|from|at|with|for|within|by|over|on|until|as|tolerance|allow|mask|times|up|down|top|bottom|left|right|between|and|or|not|is|contains|starts|matches|empty|shell|file|text|json|csv|result|input|env|http|get|post|put|patch|delete|headers|body|gif|mp4|desc|date|format|email|digits)\\b",
           "name": "keyword.other.slate"
         },
         {

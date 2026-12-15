@@ -129,6 +129,17 @@ test('colours file, env, log and save', async () => {
   has(/^to: .*keyword/);
 });
 
+test('colours http requests', async () => {
+  const said = tokens(
+    await grammar(),
+    'let r = http post "https://api.test/u/${id}" headers { "X-Key": key } body user timeout 5s',
+  );
+  for (const word of ['http', 'post', 'headers', 'body']) {
+    assert.ok(said.some((line) => new RegExp(`^${word}: .*keyword`).test(line)), said.join('\n'));
+  }
+  assert.ok(said.some((line) => /^id: .*interpolation.*variable/.test(line)), said.join('\n'));
+});
+
 test('colours values in text, selectors and commands', async () => {
   const said = tokens(
     await grammar(),
