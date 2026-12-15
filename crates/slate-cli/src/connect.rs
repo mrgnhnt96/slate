@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use slate::protocol::{ENV_ENABLED, ENV_SIZE};
-use slate::wire::{ENV_PORT, ENV_TOKEN, FIRST_PORT, Info, PROTOCOL, android_socket, token_is_valid};
+use slate::wire::{ENV_PORT, ENV_TOKEN, FIRST_PORT, Info, LAST_PORT, PROTOCOL, android_socket, token_is_valid};
 
 use crate::ConnectArgs;
 use crate::client::{Client, Failure};
@@ -262,6 +262,9 @@ pub fn link(args: &ConnectArgs, token: &str, tools: &mut dyn Tools, logs: &Path)
         let port = match (args.port, launch) {
             (Some(port), _) => port,
             (None, true) => free_port()?,
+            // Not known yet: `run` finds the port of the server that takes the
+            // token, since a simulator shares the Mac's loopback with other
+            // simulators' apps.
             (None, false) => FIRST_PORT,
         };
         if launch {
@@ -361,6 +364,50 @@ pub fn wait_for_info(client: &Client, timeout: Duration) -> Result<Info, String>
     }
 }
 
+/// How long one port gets to answer while [`find_server`] looks.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The port among `ports` whose server takes `token`, for an app that's
+/// serving already on the Mac's loopback. Without `SLATE_PORT` an app binds
+/// the first free port of 7528-7537, so apps on several simulators each have
+/// a different one, and only the app's own token tells which is which.
+/// Looks again every 200 ms until `timeout`, in case the app is still
+/// starting.
+pub fn find_server(ports: &[u16], token: &str, timeout: Duration) -> Result<u16, String> {
+    let start = Instant::now();
+    loop {
+        let mut refused = Vec::new();
+        for &port in ports {
+            match Client::with_timeout(port, token, PROBE_TIMEOUT).info() {
+                Ok(_) => return Ok(port),
+                Err(Failure::Server { code, .. }) if code == "unauthorized" => refused.push(port.to_string()),
+                Err(_) => {}
+            }
+        }
+        if start.elapsed() >= timeout {
+            let range = match ports {
+                [only] => format!("port {only}"),
+                [first, .., last] => format!("ports {first}-{last}"),
+                [] => "no ports".to_owned(),
+            };
+            return Err(if refused.is_empty() {
+                format!(
+                    "no app's server answered on {range} in {:.1}s: is the app running and serving?",
+                    timeout.as_secs_f32()
+                )
+            } else {
+                format!(
+                    "no server on {range} takes that token ({} {} turned it down): pass the token the app was \
+                     launched with, or the one a debug build printed in its \"slate: serving on\" line, or its --port",
+                    if refused.len() == 1 { "port" } else { "ports" },
+                    refused.join(", ")
+                )
+            });
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// Undoes a connection: removes the port forward, stops `iproxy`, and stops
 /// the app when `slate connect` launched it, unless `keep_app`.
 pub fn unlink(connection: &Connection, keep_app: bool, tools: &mut dyn Tools) -> Vec<String> {
@@ -424,6 +471,12 @@ pub fn run(args: &ConnectArgs) -> Result<(), String> {
     let logs = dir.join("logs");
     std::fs::create_dir_all(&logs).map_err(|error| format!("making {}: {error}", logs.display()))?;
     let mut connection = link(args, &token, &mut System, &logs)?;
+    if let Link::Simulator { launched: false, .. } = connection.link
+        && args.port.is_none()
+    {
+        let ports: Vec<u16> = (FIRST_PORT..=LAST_PORT).collect();
+        connection.port = find_server(&ports, &token, Duration::from_millis(args.timeout))?;
+    }
     let info = match wait_for_info(&connection.client(), Duration::from_millis(args.timeout)) {
         Ok(info) => info,
         Err(problem) => {
@@ -677,6 +730,25 @@ mod tests {
         let info = wait_for_info(&client, Duration::from_secs(10)).unwrap();
         assert_eq!(info.pid, 4182);
         late.join().unwrap();
+    }
+
+    #[test]
+    fn finds_the_server_that_takes_the_token_among_several() {
+        let other = Fake::start(|_| Reply::error(401, "unauthorized", "no"));
+        let ours = Fake::start(|_| Reply::json(200, crate::fake::info(&[])));
+        let silent = free_port().unwrap();
+        let port = find_server(&[silent, other.port, ours.port], TOKEN, Duration::from_secs(5)).unwrap();
+        assert_eq!(port, ours.port);
+    }
+
+    #[test]
+    fn finding_no_server_says_why() {
+        let other = Fake::start(|_| Reply::error(401, "unauthorized", "no"));
+        let problem = find_server(&[other.port], TOKEN, Duration::from_millis(300)).unwrap_err();
+        assert!(problem.contains(&format!("port {} turned it down", other.port)), "{problem}");
+        let silent = free_port().unwrap();
+        let problem = find_server(&[silent], TOKEN, Duration::from_millis(300)).unwrap_err();
+        assert!(problem.contains("no app's server answered"), "{problem}");
     }
 
     #[test]

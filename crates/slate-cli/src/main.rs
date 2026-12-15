@@ -196,7 +196,8 @@ pub struct ConnectArgs {
     #[arg(long)]
     pub mac: bool,
     /// The server's port: on the Mac for a Mac app or simulator, on the phone for --ios (7528 when left out).
-    /// Picked free when slate launches a Mac app or simulator app.
+    /// Picked free when slate launches a Mac app or simulator app; found among 7528-7537 by the token when
+    /// attaching to a simulator app.
     #[arg(long)]
     pub port: Option<u16>,
     /// The token to use: the one a debug build printed in its "slate: serving on" line when attaching.

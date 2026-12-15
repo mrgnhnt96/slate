@@ -596,7 +596,7 @@ slate connect --ios com.example.app --udid <udid> --as dev   # xcrun devicectl l
 slate connect --mac --as mac -- target/release/my-app        # hidden under SLATE=1; --shown to show it
 ```
 
-To reach an app that's serving already, such as a debug build that printed `slate: serving on 127.0.0.1:7528 with token …`, add `--attach --token <token>` (and `--port` for a Mac app). Then:
+To reach an app that's serving already, such as a debug build that printed `slate: serving on 127.0.0.1:7528 with token …`, add `--attach --token <token>` (and `--port` for a Mac app). On a simulator slate finds the app's port itself: it asks each of 7528-7537, where an app with no `SLATE_PORT` serves, and keeps the one that takes the token, so apps serving on several simulators at once don't get mixed up. Then:
 
 ```sh
 slate tree --to phone                                   # the tree as JSON; --out to save it

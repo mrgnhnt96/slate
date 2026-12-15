@@ -21,7 +21,7 @@ On Android the server accepts a connection only when the peer's uid, read with `
 
 ### Ports
 
-On iOS and macOS the port is `SLATE_PORT` when the app was launched with one, and the server binds that port or nothing. Without it the server tries `7528`, then each port up to `7537`, and binds the first that's free, so several debug apps on one Mac each get one. `slate` tells them apart with [`GET /info`](#get-info). `slate` passes `SLATE_PORT` whenever it launches an app itself, picking a free port on the Mac for a simulator or Mac app.
+On iOS and macOS the port is `SLATE_PORT` when the app was launched with one, and the server binds that port or nothing. Without it the server tries `7528`, then each port up to `7537`, and binds the first that's free, so several debug apps on one Mac each get one. `slate` tells them apart with [`GET /info`](#get-info): attaching to a simulator app without `--port`, it asks each port in turn and keeps the one whose server takes its token. `slate` passes `SLATE_PORT` whenever it launches an app itself, picking a free port on the Mac for a simulator or Mac app.
 
 ### What the server prints
 
