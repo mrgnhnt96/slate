@@ -499,7 +499,7 @@ slate drive --to sim --steps crates/slate/examples/both/counter.slate \
 
 `slate check` and the editor read the file before `${app}` has a value, so they read it once with each file `apps/${app}.slate` can name (each `${…}` in an import's path stands for any name there), and a problem only one of them has says which: `with app=flutter: …`.
 
-For the Flutter example in release, install it first with `scripts/ios-sim-release.sh --simulator <udid>` (Flutter builds no release apps for the simulator); the same `connect` then reaches the release build, launched with a token.
+For the Flutter example in release, install it first with `scripts/ios-sim-release.sh --simulator <udid>` (Flutter builds no release apps for the simulator; `--project <dir>` or `--app <Runner.app>` converts another Flutter app); the same `connect` then reaches the release build, launched with a token.
 
 Before and after blocks play lines around tests. A file has at most one of each kind, at the top level:
 
