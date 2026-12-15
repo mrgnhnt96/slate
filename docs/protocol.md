@@ -441,10 +441,20 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7528/permissions
 ```
 
 ```json
-{ "permissions": { "camera": { "state": "not-asked" }, "notifications": { "state": "provisional" }, "photos": { "state": "limited" } } }
+{
+  "permissions": {
+    "camera": { "declared": true, "key": "NSCameraUsageDescription", "state": "not-asked" },
+    "notifications": { "declared": true, "key": null, "state": "provisional" },
+    "photos": { "declared": false, "key": "NSPhotoLibraryUsageDescription", "state": "not-asked" }
+  }
+}
 ```
 
-Every name is there, in the order `camera`, `microphone`, `photos`, `location`, `notifications`, `contacts`, `calendar`, `bluetooth`. `state` is one of:
+Every name is there, in the order `camera`, `microphone`, `photos`, `location`, `notifications`, `contacts`, `calendar`, `bluetooth`. Each entry has:
+
+- `key`: what the app declares for the permission on this OS version, the [table in environments.md](environments.md#permissions) gives it. On iOS, the `Info.plist` usage key, such as `NSCameraUsageDescription`; on Android, the manifest permission, such as `android.permission.CAMERA` (`READ_MEDIA_IMAGES` or `READ_EXTERNAL_STORAGE` for `photos` by version). `null` when there's nothing to declare: `notifications` on iOS, and on Android a permission the version has no prompt for.
+- `declared`: whether the app as built declares `key`, read at run time: on iOS, from its own `Info.plist`; on Android, from the `requestedPermissions` of its merged manifest. `true` when `key` is `null`.
+- `state`, one of:
 
 | State | iOS | Android |
 | --- | --- | --- |
@@ -486,7 +496,7 @@ The answer has the same shape as [`GET /permissions`](#get-permissions), with on
 - While the prompt is up the request holds the [queue](#requests), so other requests wait behind it. Answer the prompt from the computer with an OS touch ([How `slate drive` uses it](#how-slate-drive-uses-it)).
 - A request for a permission whose prompt is already up from an earlier request that timed out doesn't ask again; it waits on the same prompt.
 - On Android, `location` asks for fine and coarse location together, since Android 12 ignores a request for fine alone, and `photos` asks for `READ_MEDIA_IMAGES` from Android 13 and `READ_EXTERNAL_STORAGE` before it. The request goes through the app's activity; an app without one gets `422 failed`.
-- On iOS a request whose usage key is missing from the app's `Info.plist` gets `422 failed` naming the key, rather than being sent: iOS stops an app that asks without it.
+- A permission the app doesn't [declare](#get-permissions) gets `422 failed` naming what to add, and the OS is never asked: iOS stops an app that asks without the usage key, and Android answers denied without a prompt. The message is `the app doesn't declare camera; add NSCameraUsageDescription to its Info.plist` on iOS, and `the app doesn't declare camera; add <uses-permission android:name="android.permission.CAMERA" /> to AndroidManifest.xml` on Android.
 - On a platform other than Android or iOS, both endpoints answer `501 unsupported`.
 
 ## Errors

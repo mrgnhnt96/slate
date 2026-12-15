@@ -642,3 +642,119 @@ fn the_mac_resets_with_tccutil_and_takes_its_word() {
     assert_eq!(record.not_applied[0].state, "not read");
     assert_eq!(record.not_applied[0].reason, "the Mac reaches not-asked only, through tccutil");
 }
+
+#[test]
+fn finds_each_wanted_permission_the_app_doesnt_declare() {
+    let answer = json!({"permissions": {
+        "camera": {"declared": false, "key": "NSCameraUsageDescription", "state": "not-asked"},
+        "photos": {"declared": true, "key": "NSPhotoLibraryUsageDescription", "state": "not-asked"},
+        "notifications": {"declared": true, "key": null, "state": "not-asked"},
+        "contacts": {"declared": false, "key": "NSContactsUsageDescription", "state": "not-asked"},
+        "location": {"state": "not-asked"}
+    }});
+    let wants = wanted(&[(Camera, Granted), (Photos, Denied), (Notifications, Provisional), (Location, Granted)]);
+    assert_eq!(
+        undeclared(&answer, &wants),
+        [Undeclared { permission: Camera, key: "NSCameraUsageDescription".into() }],
+        "contacts isn't wanted, and location's answer, from an older slate_flutter, says nothing of it"
+    );
+}
+
+#[test]
+fn names_the_key_to_add_for_each_undeclared_permission() {
+    let missing = [
+        Undeclared { permission: Camera, key: "NSCameraUsageDescription".into() },
+        Undeclared { permission: Photos, key: "NSPhotoLibraryUsageDescription".into() },
+    ];
+    assert_eq!(
+        undeclared_message("first-launch", &simulator(), &missing),
+        "env first-launch: the app doesn't declare camera; add NSCameraUsageDescription to ios/Runner/Info.plist\n\
+         slate: env first-launch: the app doesn't declare photos; add NSPhotoLibraryUsageDescription to \
+         ios/Runner/Info.plist"
+    );
+    assert_eq!(
+        undeclared_message(
+            "android-denied",
+            &android(34),
+            &[Undeclared { permission: Notifications, key: "android.permission.POST_NOTIFICATIONS".into() }]
+        ),
+        "env android-denied: the app doesn't declare notifications; add <uses-permission \
+         android:name=\"android.permission.POST_NOTIFICATIONS\" /> to AndroidManifest.xml"
+    );
+}
+
+/// An app that declares neither camera nor microphone, and answers
+/// nothing but its permissions: a request would fail the test.
+fn undeclaring_app(camera: &'static str, microphone: &'static str) -> Fake {
+    Fake::start(move |request| match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/permissions") => Reply::json(
+            200,
+            json!({"permissions": {
+                "camera": {"declared": false, "key": camera, "state": "not-granted"},
+                "microphone": {"declared": false, "key": microphone, "state": "not-granted"},
+                "contacts": {"declared": true, "key": "android.permission.READ_CONTACTS", "state": "granted"}
+            }}),
+        ),
+        _ => unreachable!("nothing but a read before the refusal: {}", request.line()),
+    })
+}
+
+#[test]
+fn an_undeclared_permission_stops_android_setup_before_any_command() {
+    let env = env(
+        "{ android = \"emulator-5554\" }",
+        "{ camera = \"granted\", microphone = \"denied\", contacts = \"not-asked\" }",
+        "if-needed",
+    );
+    let app = undeclaring_app("android.permission.CAMERA", "android.permission.RECORD_AUDIO");
+    let (touch, adb) = touches::android();
+    let client = Client::new(app.port, TOKEN).with_touch(Arc::new(touch));
+    let mut tools = Device::with(&[("READ_CONTACTS", true, "USER_SET")]);
+    let calls = tools.calls.clone();
+    let mut setup = Setup {
+        env: &env,
+        target: android(34),
+        client: &client,
+        tools: &mut tools,
+        token: TOKEN,
+        port: app.port,
+        settle: Duration::ZERO,
+    };
+    let stop = setup.up(base(&env)).unwrap_err();
+    assert_eq!(stop.code, Code::Config);
+    assert_eq!(
+        stop.message,
+        "env setup: the app doesn't declare camera; add <uses-permission android:name=\"android.permission.CAMERA\" \
+         /> to AndroidManifest.xml\nslate: env setup: the app doesn't declare microphone; add <uses-permission \
+         android:name=\"android.permission.RECORD_AUDIO\" /> to AndroidManifest.xml"
+    );
+    assert_eq!(setup.unchanged(&base(&env)).unwrap_err().message, stop.message, "a matching record doesn't skip it");
+    assert!(calls.lock().unwrap().is_empty(), "no dumpsys, pm, stop or launch: {:?}", calls.lock().unwrap());
+    assert!(touches::inputs(&adb).is_empty(), "no prompt answered");
+    assert_eq!(app.lines(), ["GET /permissions", "GET /permissions"], "the app is never asked");
+}
+
+#[test]
+fn an_undeclared_permission_stops_simulator_setup_before_any_command() {
+    let env = env("{ simulator = \"iPhone 16\" }", "{ camera = \"not-asked\" }", "if-needed");
+    let app = undeclaring_app("NSCameraUsageDescription", "NSMicrophoneUsageDescription");
+    let client = Client::new(app.port, TOKEN);
+    let mut tools = Device::default();
+    let calls = tools.calls.clone();
+    let mut setup = Setup {
+        env: &env,
+        target: simulator(),
+        client: &client,
+        tools: &mut tools,
+        token: TOKEN,
+        port: app.port,
+        settle: Duration::ZERO,
+    };
+    let stop = setup.up(base(&env)).unwrap_err();
+    assert_eq!(
+        stop.message,
+        "env setup: the app doesn't declare camera; add NSCameraUsageDescription to ios/Runner/Info.plist",
+        "microphone isn't wanted, so it isn't named"
+    );
+    assert!(calls.lock().unwrap().is_empty(), "no simctl: {:?}", calls.lock().unwrap());
+}

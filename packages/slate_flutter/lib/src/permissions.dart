@@ -64,6 +64,12 @@ String permissionState(String platform, PermissionReading reading) {
   return _iosStates[reading.name]?[reading.status] ?? 'unavailable';
 }
 
+/// Why a request for [name] is refused on [platform] when the app doesn't
+/// declare [key]: what the developer adds. Slate never adds it.
+String undeclared(String platform, String name, String key) => platform == 'android'
+    ? 'the app doesn\'t declare $name; add <uses-permission android:name="$key" /> to AndroidManifest.xml'
+    : 'the app doesn\'t declare $name; add $key to its Info.plist';
+
 /// Reads the app's permissions and makes its own requests for them: what
 /// `GET /permissions` and `POST /permissions` do, without the HTTP.
 class SlatePermissions {
@@ -89,7 +95,9 @@ class SlatePermissions {
 
   /// Makes the app's own OS request for the permission [body] names and
   /// answers its state once the prompt is answered, or `408 timeout` when
-  /// it isn't in time.
+  /// it isn't in time. A permission the app doesn't declare is `422 failed`,
+  /// naming the key to add, and the OS is never asked: iOS would stop the
+  /// app, and Android would answer denied without a prompt.
   Future<Map<String, Object?>> request(Object? body) async {
     _check();
     final fields = bodyFields(
@@ -111,7 +119,7 @@ class SlatePermissions {
       throw const SlateError.badRequest('provisional: only iOS notifications are provisional');
     }
     final timeout = bodyTimeout(fields['timeout'], fallback: requestTimeout);
-    final asking = _asking[name] ??= _call(() => _host.requestPermission(name, provisional)).whenComplete(() {
+    final asking = _asking[name] ??= _ask(name, provisional).whenComplete(() {
       // A block, not an arrow: the removed future is this one, and
       // whenComplete would wait on it.
       _asking.remove(name);
@@ -126,6 +134,15 @@ class SlatePermissions {
     };
   }
 
+  /// Asks the OS for [name] when the app declares it.
+  Future<PermissionReading> _ask(String name, bool provisional) async {
+    final [now] = await _call(() => _host.permissions([name]));
+    if (now case PermissionReading(declared: false, key: final key?)) {
+      throw SlateError(422, 'failed', undeclared(platform, name, key));
+    }
+    return _call(() => _host.requestPermission(name, provisional));
+  }
+
   void _check() {
     if (platform != 'ios' && platform != 'android') {
       throw SlateError.unsupported('$platform has no permissions this server reads');
@@ -133,6 +150,8 @@ class SlatePermissions {
   }
 
   Map<String, Object?> _entry(PermissionReading reading) => {
+    'declared': reading.declared,
+    'key': reading.key,
     'state': permissionState(platform, reading),
     if (platform == 'android' && reading.rationale != null) 'rationale': reading.rationale,
   };

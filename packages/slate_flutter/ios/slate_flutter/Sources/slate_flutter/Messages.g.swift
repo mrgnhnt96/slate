@@ -298,6 +298,15 @@ struct PermissionReading: Hashable, CustomStringConvertible {
   /// Android: false when this API level has no runtime permission for it,
   /// so the app has it from install. iOS: always true.
   var exists: Bool
+  /// Whether the app as built declares [key]: iOS, its `Info.plist` has the
+  /// usage key; Android, its merged manifest requests the permission. True
+  /// when there's no [key] to declare.
+  var declared: Bool
+  /// What the app declares for it on this OS version: the iOS `Info.plist`
+  /// usage key, such as `NSCameraUsageDescription`, or the Android manifest
+  /// permission, such as `android.permission.CAMERA`. Null when there's
+  /// none: iOS notifications, or Android below the API level it starts at.
+  var key: String? = nil
   /// Android: `shouldShowRequestPermissionRationale`, null without an
   /// activity. iOS: null.
   var rationale: Bool? = nil
@@ -308,12 +317,16 @@ struct PermissionReading: Hashable, CustomStringConvertible {
     let name = pigeonVar_list[0] as! String
     let status = pigeonVar_list[1] as! Int64
     let exists = pigeonVar_list[2] as! Bool
-    let rationale: Bool? = nilOrValue(pigeonVar_list[3])
+    let declared = pigeonVar_list[3] as! Bool
+    let key: String? = nilOrValue(pigeonVar_list[4])
+    let rationale: Bool? = nilOrValue(pigeonVar_list[5])
 
     return PermissionReading(
       name: name,
       status: status,
       exists: exists,
+      declared: declared,
+      key: key,
       rationale: rationale
     )
   }
@@ -322,6 +335,8 @@ struct PermissionReading: Hashable, CustomStringConvertible {
       name,
       status,
       exists,
+      declared,
+      key,
       rationale,
     ]
   }
@@ -329,7 +344,7 @@ struct PermissionReading: Hashable, CustomStringConvertible {
     if Swift.type(of: lhs) != Swift.type(of: rhs) {
       return false
     }
-    return MessagesPigeonInternal.deepEquals(lhs.name, rhs.name) && MessagesPigeonInternal.deepEquals(lhs.status, rhs.status) && MessagesPigeonInternal.deepEquals(lhs.exists, rhs.exists) && MessagesPigeonInternal.deepEquals(lhs.rationale, rhs.rationale)
+    return MessagesPigeonInternal.deepEquals(lhs.name, rhs.name) && MessagesPigeonInternal.deepEquals(lhs.status, rhs.status) && MessagesPigeonInternal.deepEquals(lhs.exists, rhs.exists) && MessagesPigeonInternal.deepEquals(lhs.declared, rhs.declared) && MessagesPigeonInternal.deepEquals(lhs.key, rhs.key) && MessagesPigeonInternal.deepEquals(lhs.rationale, rhs.rationale)
   }
 
   func hash(into hasher: inout Hasher) {
@@ -337,11 +352,13 @@ struct PermissionReading: Hashable, CustomStringConvertible {
     MessagesPigeonInternal.deepHash(value: name, hasher: &hasher)
     MessagesPigeonInternal.deepHash(value: status, hasher: &hasher)
     MessagesPigeonInternal.deepHash(value: exists, hasher: &hasher)
+    MessagesPigeonInternal.deepHash(value: declared, hasher: &hasher)
+    MessagesPigeonInternal.deepHash(value: key, hasher: &hasher)
     MessagesPigeonInternal.deepHash(value: rationale, hasher: &hasher)
   }
 
   public var description: String {
-    return "PermissionReading(name: \(String(describing: name)), status: \(String(describing: status)), exists: \(String(describing: exists)), rationale: \(String(describing: rationale)))"
+    return "PermissionReading(name: \(String(describing: name)), status: \(String(describing: status)), exists: \(String(describing: exists)), declared: \(String(describing: declared)), key: \(String(describing: key)), rationale: \(String(describing: rationale)))"
   }
 }
 
@@ -417,7 +434,8 @@ protocol SlateHostApi {
   /// has, or at once when the OS shows no prompt: a permission already
   /// answered, Android below the API level it starts at, or iOS
   /// notifications with [provisional]. Fails with code `failed` when the
-  /// app can't ask, such as with no activity on Android.
+  /// app can't ask, such as with no activity on Android, or when the app
+  /// doesn't declare it: then without asking the OS.
   func requestPermission(name: String, provisional: Bool, completion: @escaping (Result<PermissionReading, Error>) -> Void)
 }
 
@@ -516,7 +534,8 @@ class SlateHostApiSetup {
     /// has, or at once when the OS shows no prompt: a permission already
     /// answered, Android below the API level it starts at, or iOS
     /// notifications with [provisional]. Fails with code `failed` when the
-    /// app can't ask, such as with no activity on Android.
+    /// app can't ask, such as with no activity on Android, or when the app
+    /// doesn't declare it: then without asking the OS.
     let requestPermissionChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.slate_flutter.SlateHostApi.requestPermission\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       requestPermissionChannel.setMessageHandler { message, reply in
