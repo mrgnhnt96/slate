@@ -85,6 +85,14 @@ const VALUES: &[(&str, &str, &str)] = &[
     ("random name", "random name", "a made-up name, from the run's seed"),
     ("random text", "random text ${1:12}", "made-up words of this many characters"),
     ("random digits", "random digits ${1:6}", "this many random digits, as text"),
+    (
+        "shell json",
+        "shell json \"${1:command}\"",
+        "a command's output as JSON; then env { NAME: value }, input value, timeout 2m",
+    ),
+    ("shell csv", "shell csv \"${1:command}\"", "a command's output as records from its CSV header"),
+    ("shell text", "shell text \"${1:command}\"", "a command's output as text"),
+    ("shell result", "shell result \"${1:command}\"", "{ code, stdout, stderr }; a failing exit isn't an error"),
 ];
 
 /// Roles most apps have, beside those in the running app's tree.

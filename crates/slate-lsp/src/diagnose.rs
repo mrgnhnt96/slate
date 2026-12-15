@@ -156,6 +156,18 @@ mod tests {
     }
 
     #[test]
+    fn shell_options_read_and_a_wrong_one_is_pointed_at() {
+        let ok = "test \"t\" {\n  let u = {a: 1}\n  let r = shell result \"cat\" env { A: u.a } input u timeout 2m\n  \
+                  let c = r.code\n}\n";
+        assert!(diagnose(ok).is_empty(), "{:?}", diagnose(ok));
+        let found = diagnose("test \"t\" {\n  let r = shell text \"x\" timeout 11m\n}\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.contains("10m"), "{found:?}");
+        let twice = diagnose("test \"t\" {\n  let r = shell text \"x\" input 1 input 2\n}\n");
+        assert!(twice[0].message.contains("once"), "{twice:?}");
+    }
+
+    #[test]
     fn imports_are_read_from_the_file_s_folder_the_editor_s_text_first() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("slate.toml"), "").unwrap();

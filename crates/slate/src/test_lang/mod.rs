@@ -1203,7 +1203,8 @@ impl<'a> Reader<'a> {
             return;
         }
         let code = cursor.code().to_owned();
-        let timeout = match cursor.timeout_suffix() {
+        // A `shell` command's own `timeout 2m` is its option, not the line's.
+        let timeout = match if has_shell(&code) { Ok(None) } else { cursor.timeout_suffix() } {
             Ok(timeout) => timeout,
             Err(error) => {
                 self.errors.push(error);
@@ -1793,3 +1794,9 @@ mod if_tests;
 mod import_tests;
 #[cfg(test)]
 mod tests;
+
+/// Whether a line holds a `shell json|csv|text|result` value.
+fn has_shell(code: &str) -> bool {
+    let words: Vec<&str> = code.split_whitespace().collect();
+    words.windows(2).any(|pair| pair[0] == "shell" && matches!(pair[1], "json" | "csv" | "text" | "result"))
+}

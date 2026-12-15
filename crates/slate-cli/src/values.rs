@@ -113,6 +113,15 @@ impl Value {
         }
     }
 
+    /// As a command's environment variable or stdin: lists and records as
+    /// JSON, anything else as text.
+    fn as_argument(&self) -> String {
+        match self {
+            Value::List(_) | Value::Record(_) => self.to_json().to_string(),
+            other => other.text().unwrap_or_default(),
+        }
+    }
+
     /// As text, the way `type` types it and `+` joins it.
     pub fn text(&self) -> Result<String, Problem> {
         match self {
@@ -404,9 +413,38 @@ impl<'s, 't> Env<'s, 't> {
                 }
                 Value::List(found)
             }
-            Expr::Shell { format, command } => {
-                let output = shell(command, &self.scope.folder)?;
-                parse_output(*format, &output).map_err(|problem| wrong(format!("shell {command:?}: {problem}")))?
+            Expr::Shell { format, command, env, input, timeout } => {
+                let mut vars = Vec::new();
+                for (name, value) in env {
+                    vars.push((name.clone(), self.value(value)?.as_argument()));
+                }
+                let input = match input {
+                    Some(value) => Some(self.value(value)?.as_argument()),
+                    None => None,
+                };
+                let run = Shell {
+                    command,
+                    folder: &self.scope.folder,
+                    env: vars,
+                    input,
+                    timeout: timeout.map_or(SHELL_TIMEOUT, |ms| Duration::from_millis(ms as u64)),
+                    cap: SHELL_OUTPUT,
+                    errors: if *format == Format::Result { SHELL_OUTPUT } else { SHELL_ERRORS },
+                    fails: *format != Format::Result,
+                };
+                let ran = run.run()?;
+                if *format == Format::Result {
+                    let text = |bytes: &[u8]| Value::Text(String::from_utf8_lossy(bytes).into_owned());
+                    Value::Record(vec![
+                        ("code".into(), Value::Number(f64::from(ran.code))),
+                        ("stdout".into(), text(&ran.stdout)),
+                        ("stderr".into(), text(&ran.stderr)),
+                    ])
+                } else {
+                    let output = String::from_utf8(ran.stdout)
+                        .map_err(|_| wrong(format!("shell {command:?}: its output isn't UTF-8")))?;
+                    parse_output(*format, &output).map_err(|problem| wrong(format!("shell {command:?}: {problem}")))?
+                }
             }
             Expr::Random(list) => {
                 let list = self.value(list)?;
@@ -1077,6 +1115,7 @@ fn parse_output(format: Format, output: &str) -> Result<Value, String> {
             Ok(from_json(json))
         }
         Format::Csv => csv(output),
+        Format::Result => unreachable!("a result is made from the run, not read from its output"),
     }
 }
 
@@ -1141,82 +1180,115 @@ fn csv(text: &str) -> Result<Value, String> {
     Ok(Value::List(records))
 }
 
-/// Runs `command` with `sh -c` in `folder`, in a process group of its own:
-/// at most [`SHELL_TIMEOUT`], at most [`SHELL_OUTPUT`] printed, and the
-/// whole group killed when it's done. Gives what it printed.
-pub fn shell(command: &str, folder: &Path) -> Result<String, Problem> {
-    run_shell(command, folder, SHELL_TIMEOUT, SHELL_OUTPUT)
+/// A `sh -c` command to run in `folder`, in a process group of its own: at
+/// most `timeout`, at most `cap` printed, the whole group killed when it's
+/// done.
+pub struct Shell<'a> {
+    pub command: &'a str,
+    pub folder: &'a Path,
+    pub env: Vec<(String, String)>,
+    /// Written to its stdin, which then closes.
+    pub input: Option<String>,
+    pub timeout: Duration,
+    pub cap: usize,
+    /// How much of stderr is kept.
+    pub errors: usize,
+    /// Whether a non-zero exit is a problem.
+    pub fails: bool,
 }
 
-fn run_shell(command: &str, folder: &Path, timeout: Duration, cap: usize) -> Result<String, Problem> {
-    let named = || format!("shell {command:?}");
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(folder)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|error| wrong(format!("{}: couldn't start sh: {error}", named())))?;
-    let group = child.id();
-    let over = Arc::new(AtomicBool::new(false));
-    let take = |pipe: Option<Box<dyn std::io::Read + Send>>, cap: usize, over: Option<Arc<AtomicBool>>| {
-        std::thread::spawn(move || {
-            let mut kept = Vec::new();
-            if let Some(pipe) = pipe {
-                let _ = pipe.take(cap as u64 + 1).read_to_end(&mut kept);
-            }
-            if kept.len() > cap {
-                kept.truncate(cap);
-                if let Some(over) = over {
-                    over.store(true, Ordering::SeqCst);
-                }
-            }
-            kept
-        })
-    };
-    let stdout = take(child.stdout.take().map(|pipe| Box::new(pipe) as _), cap, Some(over.clone()));
-    let stderr = take(child.stderr.take().map(|pipe| Box::new(pipe) as _), SHELL_ERRORS, None);
-    let kill = || {
-        let _ = Command::new("kill").args(["-KILL", &format!("-{group}")]).stderr(Stdio::null()).status();
-    };
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if over.load(Ordering::SeqCst) {
-            kill();
-            let _ = child.wait();
-            return Err(wrong(format!("{}: printed more than {} KiB", named(), cap / 1024)));
+/// What a command printed and how it ended.
+pub struct Ran {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl Shell<'_> {
+    pub fn run(self) -> Result<Ran, Problem> {
+        let Shell { command, folder, env, input, timeout, cap, errors: error_cap, fails } = self;
+        let named = || format!("shell {command:?}");
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .current_dir(folder)
+            .envs(env)
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .map_err(|error| wrong(format!("{}: couldn't start sh: {error}", named())))?;
+        let group = child.id();
+        // Written on a thread of its own: a command that never reads mustn't
+        // hold this up. A closed pipe (it didn't want it) is fine.
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = stdin.write_all(input.as_bytes());
+            });
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
+        let over = Arc::new(AtomicBool::new(false));
+        let take = |pipe: Option<Box<dyn std::io::Read + Send>>, cap: usize, over: Option<Arc<AtomicBool>>| {
+            std::thread::spawn(move || {
+                let mut kept = Vec::new();
+                if let Some(pipe) = pipe {
+                    let _ = pipe.take(cap as u64 + 1).read_to_end(&mut kept);
+                }
+                if kept.len() > cap {
+                    kept.truncate(cap);
+                    if let Some(over) = over {
+                        over.store(true, Ordering::SeqCst);
+                    }
+                }
+                kept
+            })
+        };
+        let stdout = take(child.stdout.take().map(|pipe| Box::new(pipe) as _), cap, Some(over.clone()));
+        let stderr = take(child.stderr.take().map(|pipe| Box::new(pipe) as _), error_cap, None);
+        let kill = || {
+            let _ = Command::new("kill").args(["-KILL", &format!("-{group}")]).stderr(Stdio::null()).status();
+        };
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if over.load(Ordering::SeqCst) {
                 kill();
                 let _ = child.wait();
-                return Err(wrong(format!(
-                    "{}: still running after {}s, so it was stopped",
-                    named(),
-                    timeout.as_secs()
-                )));
+                return Err(wrong(format!("{}: printed more than {} KiB", named(), cap / 1024)));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(error) => return Err(wrong(format!("{}: {error}", named()))),
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() >= deadline => {
+                    kill();
+                    let _ = child.wait();
+                    return Err(wrong(format!(
+                        "{}: still running after {}, so it was stopped",
+                        named(),
+                        if timeout.as_millis() < 1000 {
+                            format!("{}ms", timeout.as_millis())
+                        } else {
+                            format!("{}s", timeout.as_secs())
+                        }
+                    )));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(error) => return Err(wrong(format!("{}: {error}", named()))),
+            }
+        };
+        // What it started and left running goes with it; the pipes close then.
+        kill();
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
+        if over.load(Ordering::SeqCst) {
+            return Err(wrong(format!("{}: printed more than {} KiB", named(), cap / 1024)));
         }
-    };
-    // What it started and left running goes with it; the pipes close then.
-    kill();
-    let output = stdout.join().unwrap_or_default();
-    let errors = stderr.join().unwrap_or_default();
-    if over.load(Ordering::SeqCst) {
-        return Err(wrong(format!("{}: printed more than {} KiB", named(), cap / 1024)));
+        if fails && !status.success() {
+            let errors = String::from_utf8_lossy(&stderr);
+            let said = if errors.trim().is_empty() { String::new() } else { format!(": {}", errors.trim()) };
+            return Err(wrong(format!("{}: {status}{said}", named())));
+        }
+        Ok(Ran { code: status.code().unwrap_or(-1), stdout, stderr })
     }
-    if !status.success() {
-        let errors = String::from_utf8_lossy(&errors);
-        let said = if errors.trim().is_empty() { String::new() } else { format!(": {}", errors.trim()) };
-        return Err(wrong(format!("{}: {status}{said}", named())));
-    }
-    String::from_utf8(output).map_err(|_| wrong(format!("{}: its output isn't UTF-8", named())))
 }
 
 #[cfg(test)]
@@ -1615,6 +1687,43 @@ let g = user.age ?? 1 + 1"#,
         assert_eq!(failed.kind, Kind::Error);
         assert!(failed.message.contains("nope"), "{}", failed.message);
         assert!(problem(r#"  let x = shell json "echo {""#).message.contains("isn't JSON"));
+    }
+
+    /// Runs `command` in the current folder with a time and output limit.
+    fn run_shell(command: &str, folder: &Path, timeout: Duration, cap: usize) -> Result<String, Problem> {
+        let run =
+            Shell { command, folder, env: Vec::new(), input: None, timeout, cap, errors: SHELL_ERRORS, fails: true };
+        Ok(String::from_utf8(run.run()?.stdout).unwrap())
+    }
+
+    #[test]
+    fn shell_takes_env_input_and_a_result() {
+        let last = |lines: &str| {
+            let setup = "  let name = \"Ann Lee\"\n  let user = { id: 7, tags: [\"a\", \"b\"] }\n";
+            values(&format!("{setup}{lines}")).pop().unwrap()
+        };
+        assert_eq!(last(r#"  let a = shell text "echo $WHO" env { WHO: name }"#), r#""Ann Lee""#);
+        assert_eq!(last(r#"  let b = shell json "echo $U" env { U: user }"#), r#"{id: 7, tags: ["a", "b"]}"#);
+        assert_eq!(last(r#"  let c = shell text "cat" input "typed in""#), r#""typed in""#);
+        assert_eq!(last(r#"  let d = shell json "cat" input user timeout 5s"#), r#"{id: 7, tags: ["a", "b"]}"#);
+        assert_eq!(
+            last(r#"  let e = shell result "echo out; echo err >&2; exit 3""#),
+            r#"{code: 3, stdout: "out\n", stderr: "err\n"}"#
+        );
+        assert_eq!(last("  let e = shell result \"exit 4\"\n  let f = e.code"), "4");
+        assert_eq!(
+            last(r#"  let g = shell result "cat" input [1, 2] env { X: 1 }"#),
+            r#"{code: 0, stdout: "[1,2]", stderr: ""}"#
+        );
+        // A command that reads no input isn't held up by a big one.
+        let big = "x".repeat(1 << 20);
+        assert_eq!(
+            last(&format!("  let h = shell result \"true\" input \"{big}\"")),
+            r#"{code: 0, stdout: "", stderr: ""}"#
+        );
+        let slow = problem(r#"  let x = shell result "sleep 5" timeout 200ms"#);
+        assert!(slow.message.contains("still running after 200ms"), "{}", slow.message);
+        assert!(!problem(r#"  let x = shell text "exit 2""#).message.is_empty());
     }
 
     #[test]

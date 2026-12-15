@@ -32,6 +32,11 @@ pub const STAGES: &[(&str, &str, &str)] = &[
 ];
 
 /// What hovering a value word shows: `null` and `??`.
+pub const SHELL: &str = "**shell json|csv|text|result \"command\"**: runs `sh -c` in the test file's folder. After the command: \
+`env { NAME: value }` (variables it sees; records and lists as JSON), `input value` (its stdin; records and lists as JSON), \
+`timeout 2m` (30 s by default, 10 m at most). `result` gives `{ code, stdout, stderr }` and doesn't fail on a non-zero exit; \
+the others stop the test then.";
+
 pub const NULL: &str = "**null**: no value, as JSON has it. It equals only `null`, is empty, joins into text as nothing \
                         and is written back to JSON as `null`.";
 pub const COALESCE: &str = "**a ?? b**: `b` when `a` is a missing field or `null`; without `??` a missing field stops \
