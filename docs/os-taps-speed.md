@@ -26,7 +26,7 @@ To bench a device with whatever app is in front, run the command yourself:
 slate bench os-taps --device emulator-5554 --json android.json
 ```
 
-`--device` takes an Android serial as `adb devices` lists it, a real iPhone's udid, or a simulator's udid, name or `booted`. A udid in a phone's own form (8 and 16 hex digits, or 40) is benched as a real iPhone, a serial `adb devices` lists as ready as Android, and anything else as a simulator. On a real iPhone the screen read is left out: slate can't read one's screen yet. `slate bench os-taps --help` lists the rest:
+`--device` takes an Android serial as `adb devices` lists it, a real iPhone's udid, or a simulator's udid, name or `booted`. A udid in a phone's own form (8 and 16 hex digits, or 40) is benched as a real iPhone, a serial `adb devices` lists as ready as Android, and anything else as a simulator. `slate bench os-taps --help` lists the rest:
 
 | Flag | Default | What it does |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ The bench times each call on the Mac with a monotonic clock, around the same cal
 | First tap | The first tap on the connection timed first. | none: a tap presses and lifts at once |
 | Tap | A tap, on a connection already in use. | none |
 | Swipe | A swipe sideways. | 100 ms, `--swipe-ms` |
-| Screen read | Reading the OS's screen, as `tap os` does: `uiautomator dump` on Android, the companion's accessibility read (what `idb ui describe-all` prints) on a simulator. Not on a real iPhone yet. | none |
+| Screen read | Reading the OS's screen, as `tap os` does: `uiautomator dump` on Android, the companion's accessibility read (what `idb ui describe-all` prints) on a simulator, and on a real iPhone a walk of the frontmost app's accessibility tree through the accessibility daemon (`remoteAXService`), a request an element. | none |
 | Screen size | Reading the screen's size, which slate does before every tap, swipe, drag and scroll in a step. | none |
 | Back | `KEYCODE_BACK` on Android. On iOS, a screen size read and then a swipe in from the left edge. | 0 on Android, 300 ms on iOS |
 | Home | The Home button. | none |
