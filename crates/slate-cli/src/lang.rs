@@ -27,38 +27,47 @@ pub fn is_test_file(path: &Path) -> bool {
 
 /// Reads the `.slate` file at `path`, `text` its text, with the files it
 /// imports and the project's global file, each with its `${…}` filled in by
-/// `expand`. A problem names the file, line and column, and shows the line:
-/// every problem in the file at once.
+/// `expand` with `path`'s run variables. A problem names the file, line and
+/// column, and shows the line: every problem in the file at once.
 fn parse(path: &Path, text: &str, expand: Expand) -> Result<test_lang::File, String> {
     let file = path.display().to_string();
     let global = global(path, &mut *expand).map_err(|problem| format!("{file}: {problem}"))?;
-    let mut disk = Disk { expand };
+    let mut disk = Disk { test: path, expand };
     test_lang::parse_with(&named(path).display().to_string(), text, global, &mut disk).map_err(|errors| {
         errors.iter().map(|error| format!("{file}:{}", error.pointed())).collect::<Vec<_>>().join("\n")
     })
 }
 
 /// Reads imported files from disk, each from the folder of the file that
-/// imports it.
+/// imports it, with the run variables of the test file `test`.
 struct Disk<'e> {
+    test: &'e Path,
     expand: &'e mut dyn Expander,
 }
 
 impl Loader for Disk<'_> {
     fn load(&mut self, from: &str, path: &str) -> Result<Source, String> {
         let folder = Path::new(from).parent().unwrap_or(Path::new(""));
-        read(&named(&folder.join(path)), &mut *self.expand)
+        read(self.test, &named(&folder.join(path)), &mut *self.expand)
     }
 
-    fn run_vars(&mut self, name: &str) -> RunVars {
-        self.expand.run_vars(Path::new(name))
+    fn run_vars(&mut self, _: &str) -> RunVars {
+        self.expand.run_vars(self.test)
+    }
+
+    fn entries(&mut self, from: &str, folder: &str) -> Vec<String> {
+        let folder = named(&Path::new(from).parent().unwrap_or(Path::new("")).join(folder));
+        let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { &folder };
+        let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+        entries.filter_map(|entry| Some(entry.ok()?.file_name().to_str()?.to_owned())).collect()
     }
 }
 
-/// The file at `path` (as [`named`] names it), its `${…}` filled in.
-fn read(path: &Path, expand: &mut dyn Expander) -> Result<Source, String> {
+/// The file at `path` (as [`named`] names it), its `${…}` filled in with
+/// the run variables of the test file at `test`.
+fn read(test: &Path, path: &Path, expand: &mut dyn Expander) -> Result<Source, String> {
     let text = std::fs::read_to_string(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
-    let text = expand.expand(path, &text).map_err(|problem| format!("{}: {problem}", path.display()))?;
+    let text = expand.expand(test, path, &text).map_err(|problem| format!("{}: {problem}", path.display()))?;
     Ok(Source { name: path.display().to_string(), text })
 }
 
@@ -74,7 +83,7 @@ fn global(path: &Path, expand: &mut dyn Expander) -> Result<Option<Source>, Stri
     if !global.is_file() || same {
         return Ok(None);
     }
-    read(&named(&global), expand).map(Some)
+    read(path, &named(&global), expand).map(Some)
 }
 
 /// What files call the file at `path`: `.` and `..` worked out, and from the

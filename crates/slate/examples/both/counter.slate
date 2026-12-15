@@ -2,13 +2,12 @@
 // apps/hello.slate and apps/flutter.slate give their nodes the same names,
 // and --var app picks which one counter.slate imports.
 //
-//   slate drive --config crates/slate/examples/both/slate.toml \
-//     --steps crates/slate/examples/both/counter.slate --var app=hello \
+//   slate drive --steps crates/slate/examples/both/counter.slate --var app=hello \
 //     --size 1024x640 --out run/hello -- target/release/examples/hello
 //
 //   slate connect --simulator dev.slate.slateFlutterExample --device <udid> --as sim
-//   slate drive --to sim --config crates/slate/examples/both/slate.toml \
-//     --steps crates/slate/examples/both/counter.slate --var app=flutter --out run/flutter
+//   slate drive --to sim --steps crates/slate/examples/both/counter.slate \
+//     --var app=flutter --out run/flutter
 //
 // scripts/ios-sim-release.sh --simulator <udid> installs the Flutter example
 // in release first, for the same run against a release build.

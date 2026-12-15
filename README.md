@@ -469,7 +469,7 @@ test "sending" {
 - `return value` ends a function, giving its value; a bare `return` ends it giving none (`return` goes only in a `fn`, in a loop or block too). A call's value is taken by `let total = add(1, 2)`, as another call's argument, `add(add(1, 2), 3)`, or by `return add(1, 2)`: only there, because the runner plays calls itself. A call in math, a stage, a `find` field, an `expect` or a `wait for` is a problem in the file, and so is taking the value of a function that has no `return value`. A function whose `return` never plays (an empty loop) fails the `let` that takes its value.
 - A name means one thing in a file: a function, a screen and an alias can't share one, a variable can't take one, and none can be one of the language's own words (`click`, `in`, `timeout`, …). Functions, screens and aliases can go anywhere in the file, before or after the tests that use them.
 
-Tests in several files can share them. `import "helpers.slate"` takes in another file's functions, screens and aliases, and whatever it imports in turn. The path is read from the importing file's folder (`../lib/helpers.slate` works), and `${…}` is filled in there too. An imported file holds only `fn`, `screen`, `alias`, `import` and before and after blocks: no tests, no app block. Imports go at the top level, anywhere in the file:
+Tests in several files can share them. `import "helpers.slate"` takes in another file's functions, screens and aliases, and whatever it imports in turn. The path is read from the importing file's folder (`../lib/helpers.slate` works), and `${…}` is filled in there too. An imported file, wherever it is, takes the run variables of the test file being run: those of its slate.toml and `--var`. An imported file holds only `fn`, `screen`, `alias`, `import` and before and after blocks: no tests, no app block. Imports go at the top level, anywhere in the file:
 
 ```text
 // tests/inbox.slate
@@ -490,12 +490,14 @@ test "sending" {
 One test file can drive two apps whose ids differ when an import picks each app's names by a variable. [`examples/both/counter.slate`](crates/slate/examples/both/counter.slate) imports `apps/${app}.slate`, and [`apps/hello.slate`](crates/slate/examples/both/apps/hello.slate) and [`apps/flutter.slate`](crates/slate/examples/both/apps/flutter.slate) alias the same names (`add`, `counter`, `field`, `toggle`, `rows`, …) to the hello example's nodes and the Flutter example's. The same four tests then run against the GPUI app and the Flutter app:
 
 ```sh
-slate drive --config crates/slate/examples/both/slate.toml --steps crates/slate/examples/both/counter.slate \
+slate drive --steps crates/slate/examples/both/counter.slate \
   --var app=hello --size 1024x640 --out run/hello -- target/release/examples/hello
 slate connect --simulator dev.slate.slateFlutterExample --device <udid> --as sim
-slate drive --to sim --config crates/slate/examples/both/slate.toml --steps crates/slate/examples/both/counter.slate \
+slate drive --to sim --steps crates/slate/examples/both/counter.slate \
   --var app=flutter --out run/flutter
 ```
+
+`slate check` and the editor read the file before `${app}` has a value, so they read it once with each file `apps/${app}.slate` can name (each `${…}` in an import's path stands for any name there), and a problem only one of them has says which: `with app=flutter: …`.
 
 For the Flutter example in release, install it first with `scripts/ios-sim-release.sh --simulator <udid>` (Flutter builds no release apps for the simulator); the same `connect` then reaches the release build, launched with a token.
 

@@ -85,10 +85,11 @@ mod condition;
 mod cursor;
 mod defs;
 pub mod fill;
+mod import_path;
 mod statement;
 pub mod values;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -237,6 +238,15 @@ pub trait Loader {
     fn run_vars(&mut self, name: &str) -> RunVars {
         let _ = name;
         RunVars::default()
+    }
+
+    /// The names of the files and folders in `folder`, a path written in
+    /// the file called `from` like an import's: for an import whose path
+    /// has a run variable that isn't filled in, which stands for each name
+    /// that fits. None by default.
+    fn entries(&mut self, from: &str, folder: &str) -> Vec<String> {
+        let _ = (from, folder);
+        Vec::new()
     }
 }
 
@@ -470,10 +480,62 @@ pub fn parse(text: &str) -> Result<File, Vec<Error>> {
 /// through `loader`, giving every problem in it. `global` is a file it
 /// imports before its own: the project's global file. A problem in a file
 /// it imports is told at the line that imports it.
+///
+/// A file read before its run variables are filled in (by `slate check`)
+/// may import `"apps/${app}.slate"`: `${app}` stands for each name that
+/// fits, and the file is read once with each, one variable's values at a
+/// time. A problem only some of them have says which: `with app=hello: …`.
 pub fn parse_with(name: &str, text: &str, global: Option<Source>, loader: &mut dyn Loader) -> Result<File, Vec<Error>> {
-    let mut importer = Importer { loader, read: HashMap::new(), reading: vec![name.to_owned()] };
-    let (file, _, errors) = read(text, None, global, &mut importer);
+    let mut importer = Importer::new(loader, name, import_path::Values::new());
+    let (file, _, errors) = read(text, None, global.clone(), &mut importer);
+    let (bound, seen) = (importer.bound, importer.seen);
+    let varied: Vec<&String> = seen.iter().filter(|(_, values)| values.len() > 1).map(|(name, _)| name).collect();
+    if varied.is_empty() {
+        return if errors.is_empty() { Ok(file) } else { Err(errors) };
+    }
+    let label = |bound: &import_path::Values| {
+        varied
+            .iter()
+            .filter_map(|name| bound.get(*name).map(|value| format!("{name}={value}")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut reads = vec![(label(&bound), errors)];
+    for var in &varied {
+        for value in seen[*var].iter().filter(|value| bound.get(*var) != Some(*value)) {
+            let pinned = import_path::Values::from([((*var).clone(), value.clone())]);
+            let mut importer = Importer::new(loader, name, pinned);
+            let (_, _, errors) = read(text, None, global.clone(), &mut importer);
+            reads.push((label(&importer.bound), errors));
+        }
+    }
+    let errors = merge(reads);
     if errors.is_empty() { Ok(file) } else { Err(errors) }
+}
+
+/// The problems of each read of a file, a problem every read has once as it
+/// is, the others each labelled with the reads that have it.
+fn merge(reads: Vec<(String, Vec<Error>)>) -> Vec<Error> {
+    let mut merged: Vec<(Error, Vec<String>)> = Vec::new();
+    for (label, errors) in &reads {
+        for error in errors {
+            match merged.iter_mut().find(|(had, _)| had == error) {
+                Some((_, labels)) if labels.last() != Some(label) => labels.push(label.clone()),
+                Some(_) => {}
+                None => merged.push((error.clone(), vec![label.clone()])),
+            }
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(error, labels)| {
+            if labels.len() == reads.len() {
+                error
+            } else {
+                Error { message: format!("with {}: {}", labels.join(" or "), error.message), ..error }
+            }
+        })
+        .collect()
 }
 
 /// What an imported file gives the files that import it.
@@ -494,14 +556,42 @@ struct Importer<'l> {
     read: HashMap<String, Result<Rc<Library>, Vec<String>>>,
     /// The files being read, the first the one asked for.
     reading: Vec<String>,
+    /// The value each run variable in an import's path has in this read.
+    bound: import_path::Values,
+    /// The values each could have had: one name of a file that fits each.
+    seen: BTreeMap<String, BTreeSet<String>>,
 }
 
-impl Importer<'_> {
-    /// The file `import "path"` names in the file being read.
-    fn import(&mut self, path: &str) -> Result<Rc<Library>, Vec<String>> {
+impl<'l> Importer<'l> {
+    /// Reads the file called `name`, with `bound` the values of run
+    /// variables its imports' paths name.
+    fn new(loader: &'l mut dyn Loader, name: &str, bound: import_path::Values) -> Self {
+        Importer { loader, read: HashMap::new(), reading: vec![name.to_owned()], bound, seen: BTreeMap::new() }
+    }
+
+    /// The file `import "path"` names in the file being read. A run
+    /// variable in `path` (one `run` has, not filled in) is its value in
+    /// this read, or else the first name that fits.
+    fn import(&mut self, path: &str, run: &RunVars) -> Result<Rc<Library>, Vec<String>> {
         let from = self.reading.last().cloned().unwrap_or_default();
-        let source = self.loader.load(&from, path).map_err(|problem| vec![problem])?;
+        let path = if path.contains("${") { self.fill(&from, path, run)? } else { path.to_owned() };
+        let source = self.loader.load(&from, &path).map_err(|problem| vec![problem])?;
         self.library(source)
+    }
+
+    /// `path` with its run variables filled in, each value it takes kept.
+    fn fill(&mut self, from: &str, path: &str, run: &RunVars) -> Result<String, Vec<String>> {
+        let found = import_path::files(&mut *self.loader, from, path, run, &self.bound)?;
+        let Some((first, values)) = found.first().cloned() else {
+            return Err(vec![format!(
+                "no file fits {path}: a run variable in an import's path stands for the name of each file that fits"
+            )]);
+        };
+        for (name, value) in found.into_iter().flat_map(|(_, values)| values) {
+            self.seen.entry(name).or_default().insert(value);
+        }
+        self.bound.extend(values);
+        Ok(first)
     }
 
     fn library(&mut self, source: Source) -> Result<Rc<Library>, Vec<String>> {
@@ -575,7 +665,7 @@ fn read(
     }
     // What the file imports, then its own screens, aliases and functions,
     // for every test to use.
-    first.imports(importer, &mut imported, &mut hooks);
+    first.imports(importer, &holes, &mut imported, &mut hooks);
     first.lines = text.lines().enumerate().peekable();
     first.definitions();
     let mut reader = Reader::new(text, first.defs);
@@ -1057,8 +1147,14 @@ impl<'a> Reader<'a> {
 
     /// Before the rest: each `import "path"`, its file read and what it
     /// defines taken in, its functions put in `functions` and its hooks in
-    /// `hooks`.
-    fn imports(&mut self, importer: &mut Importer, functions: &mut Vec<Function>, hooks: &mut Vec<Hook>) {
+    /// `hooks`. `holes` puts back the `${…}` a path has.
+    fn imports(
+        &mut self,
+        importer: &mut Importer,
+        holes: &fill::Lifted,
+        functions: &mut Vec<Function>,
+        hooks: &mut Vec<Hook>,
+    ) {
         while let Some(mut cursor) = self.next_line() {
             if cursor.peek_word() != Some("import") {
                 if starts_block(cursor.code()) {
@@ -1068,16 +1164,18 @@ impl<'a> Reader<'a> {
             }
             cursor.eat("import");
             let at = cursor.here();
-            let path = cursor.string("the file's path in quotes, like import \"helpers.slate\"").and_then(|path| {
-                cursor.end()?;
-                Ok(path)
-            });
+            let path =
+                cursor.string("the file's path in quotes, like import \"helpers.slate\"").and_then(|mut path| {
+                    cursor.end()?;
+                    holes.restore(&mut path);
+                    Ok(path)
+                });
             let problems = match path {
                 Err(error) => {
                     self.errors.push(error);
                     continue;
                 }
-                Ok(path) => match importer.import(&path) {
+                Ok(path) => match importer.import(&path, &self.defs.run) {
                     Ok(found) => {
                         functions.extend(
                             found
