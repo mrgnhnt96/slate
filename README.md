@@ -497,6 +497,8 @@ slate drive --to sim --config crates/slate/examples/both/slate.toml --steps crat
   --var app=flutter --out run/flutter
 ```
 
+For the Flutter example in release, install it first with `scripts/ios-sim-release.sh --simulator <udid>` (Flutter builds no release apps for the simulator); the same `connect` then reaches the release build, launched with a token.
+
 Before and after blocks play lines around tests. A file has at most one of each kind, at the top level:
 
 ```text
