@@ -234,6 +234,10 @@
               "include": "#string"
             },
             {
+              "match": "\\.\\.",
+              "name": "keyword.operator.range.slate"
+            },
+            {
               "match": "!?[A-Za-z_]+",
               "name": "entity.other.attribute-name.slate"
             },
