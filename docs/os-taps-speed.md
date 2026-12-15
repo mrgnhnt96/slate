@@ -1,0 +1,107 @@
+# OS tap speed
+
+How long slate's OS taps take on each kind of device, measured with `slate bench os-taps`, so a change to how slate touches a phone can show what it saved. Each device has one table; each run of the bench adds a row.
+
+**Contents:** [Run the bench](#run-the-bench) · [What each number includes](#what-each-number-includes) · [Android emulator](#android-emulator) · [iOS simulator](#ios-simulator) · [Where a tap's time goes](#where-a-taps-time-goes) · [Compared with quill](#compared-with-quill)
+
+## Run the bench
+
+Benchmark an Android emulator or phone and an iOS simulator with the slate_flutter example app in front:
+
+```sh
+scripts/bench-os-taps.sh --android emulator-5554 --simulator 82CEBEAA-1C06-47C1-9E2E-481C3C268E94
+```
+
+It needs `cargo`, `flutter` and `adb`, and for a simulator idb (`brew install facebook/fb/idb-companion && pipx install fb-idb`). The script builds slate in release, builds the example with `flutter` (or `$FLUTTER`), installs it afresh on each device, launches it and runs the bench. With neither `--android` nor `--simulator` it benches both, on the first ready device `adb devices` lists and the only booted simulator. `--keep-app` launches the example already installed instead of building it. Anything after `--` goes to the bench, such as `-- --reps 50`.
+
+Each device's results go to `target/slate-bench/os-taps/` (or `--out DIR`):
+
+- `android.md`, `simulator.md`: the table of every measure, and the row to paste into this page.
+- `android.json`, `simulator.json`: every time taken, in milliseconds.
+
+To bench a device with whatever app is in front, run the command yourself:
+
+```sh
+slate bench os-taps --device emulator-5554 --json android.json
+```
+
+`--device` takes an Android serial as `adb devices` lists it, or a simulator's udid, name or `booted`. A serial `adb devices` lists as ready is benched as Android, and anything else as a simulator. `slate bench os-taps --help` lists the rest:
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `--reps N` | `30` | How many times each gesture is timed. |
+| `--connects N` | `5` | How many fresh connections are timed. |
+| `--at X,Y` | a quarter across the status bar | Where taps land and swipes start, in pixels on Android and points on iOS. |
+| `--swipe-ms MS` | `100` | How long each swipe moves. |
+| `--gap MS` | `150` | The pause between repetitions, so two taps aren't a double tap. It isn't counted. |
+| `--skip LIST` | none | Leave out any of `tap`, `swipe`, `screen-read`, `screen-size`, `back`, `home`. |
+| `--route TEXT` | the route slate takes | What to call the route in the results. |
+
+Back and Home run last, because they take the app out of the front. The taps land in the status bar and the swipes move sideways along it, so they press nothing in the app. On iOS a tap on the status bar does scroll a list to its top, so the app shouldn't be scrolled down while it's benched.
+
+## What each number includes
+
+The bench times each call on the Mac with a monotonic clock, around the same calls a step `like a finger` makes (`crates/slate-cli/src/touch.rs`). A time is everything the call costs: starting the `adb`, `idb` or `xcrun` process it runs, the round trip to the device and back, the device's own work, and the gesture's own length. The tables give the gesture's own length separately, under the measure that has one.
+
+| Measure | What's timed | The gesture's own length |
+| --- | --- | --- |
+| Connect | A new connection until its first answer from the device: the screen's size, which every gesture needs before slate can send it. On a simulator this includes finding its udid with `xcrun simctl list devices`. | none |
+| First tap | The first tap on the connection timed first. | none: a tap presses and lifts at once |
+| Tap | A tap, on a connection already in use. | none |
+| Swipe | A swipe sideways. | 100 ms, `--swipe-ms` |
+| Screen read | Reading the OS's screen, as `tap os` does: `uiautomator dump` on Android, `idb ui describe-all` on iOS. | none |
+| Screen size | Reading the screen's size, which slate does before every tap, swipe, drag and scroll in a step. | none |
+| Back | `KEYCODE_BACK` on Android. On iOS, a screen size read and then a swipe in from the left edge. | 0 on Android, 300 ms on iOS |
+| Home | The Home button. | none |
+
+The Connect column gives the first connection's time, then the p50 of all of them in brackets. The first can be slower than the rest, as on a simulator that has just booted. p50 and p95 are by nearest rank over the repetitions. All times are in milliseconds.
+
+## Android emulator
+
+`picto_lowend_api29`: Android 10 (API 29), arm64, 1080x1920 pixels, slim boot. adb 1.0.41 (platform-tools 37.0.1). The Mac is an Apple M2 Max with macOS 26.6.2.
+
+| Date | Commit | Route | Connect first (p50) | First tap | Tap p50 / p95 | Swipe p50 / p95 | Screen read p50 / p95 | Screen size p50 / p95 | Back p50 / p95 | Home p50 / p95 |
+|---|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| 2026-12-15 | d5dff52 | adb shell input, an adb process a touch | 21 (29) | 190 | 95 / 129 | 213 / 263 | 1132 / 1218 | 39 / 63 | 91 / 145 | 100 / 141 |
+| 2026-12-15 | d5dff52 | adb shell input, an adb process a touch | 19 (20) | 90 | 94 / 101 | 211 / 256 | 1145 / 1177 | 20 / 21 | 96 / 138 | 106 / 137 |
+
+Both rows are the baseline: the first right after the example was installed afresh, the second with it already installed. The p50s of tap, swipe, screen read, Back and Home agree within 7%; the first row's tap p95 was 129 against 101. The first tap and the screen size read were slower in the first row, which ran straight after the install.
+
+## iOS simulator
+
+iPhone 17, iOS 26.5, 402x874 points, slim boot. Xcode 27.3, idb_companion built 1 Nov 2026. Same Mac.
+
+| Date | Commit | Route | Connect first (p50) | First tap | Tap p50 / p95 | Swipe p50 / p95 | Screen read p50 / p95 | Screen size p50 / p95 | Back p50 / p95 | Home p50 / p95 |
+|---|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| 2026-12-15 | d5dff52 | idb ui, an idb process a touch | 779 (260) | 748 | 225 / 238 | 369 / 405 | 157 / 170 | 130 / 140 | 732 / 769 | 218 / 240 |
+| 2026-12-15 | d5dff52 | idb ui, an idb process a touch | 254 (251) | 214 | 223 / 246 | 383 / 427 | 160 / 177 | 129 / 152 | 780 / 813 | 226 / 252 |
+
+Both rows are the baseline. The first was idb's first use since the simulator booted, and its first connection and first tap each took about half a second more than the second row's. The other measures agree within 10%.
+
+## Where a tap's time goes
+
+These were timed by hand at the baseline, 15 runs each, p50, on the same devices, to show what a faster route has to remove:
+
+| Command | p50 |
+| --- | --: |
+| `adb -s emulator-5554 shell true` | 17 ms |
+| `adb -s emulator-5554 shell input tap 270 38` | 89 ms |
+| `adb -s emulator-5554 shell "input tap …; input tap …"` | 154 ms |
+| `idb --help` | 127 ms |
+| `idb ui tap --udid … 100 17` | 221 ms |
+| `xcrun simctl list devices -j` | 141 ms |
+
+- **Android:** adb itself costs about 17 ms a call. The rest of a 90 ms tap is `input`, which starts a Java process on the device for each command: a second tap in the same shell adds about 65 ms. A process on the device that stays running and injects every touch would remove most of it.
+- **Simulator:** starting idb's Python command line costs about 127 ms before it does anything, and reaching the companion and tapping costs the other 95 ms. A connection to the companion kept for the whole run would remove the start-up on every touch. Each new connection also asks `simctl` for the udid, which takes 141 ms.
+- **Every tap, swipe, drag and scroll in a step** reads the screen's size first: about 20 to 40 ms on Android and 130 ms on the simulator, on top of the tap itself.
+
+## Compared with quill
+
+quill's own notes time almost none of its touches. What they give, beside this page's p50:
+
+| Measure | quill | slate baseline |
+| --- | --- | --- |
+| Simulator screen read | about 1 s | 157 ms |
+| Android screen read | about 2 to 3 s, with a reader that waits up to 2 s for the screen to go idle | 1132 ms, `uiautomator dump` |
+| Real iPhone screen read | about 3 to 9 s | not measured yet |
+| Real iPhone tap (iOS 27+) | a 50 ms contact plus one round trip to a worker that stays running, not timed | not measured yet |
