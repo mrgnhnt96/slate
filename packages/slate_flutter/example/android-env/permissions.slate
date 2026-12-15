@@ -1,0 +1,36 @@
+// The example's "Ask permission" button asks for the camera before
+// Android 13 and for notifications from 13: each test checks what it
+// answers in the state the environment set. The camera tests hold below
+// API 33 only, where the button asks for the camera. See slate.toml.
+
+test "the camera is granted: asking answers at once" needs camera-granted {
+  wait for #ask within 10s
+  tap #ask
+  wait for text(#permission) == "Permission: granted" within 3s
+  shot "granted"
+}
+
+test "the camera was refused for good: asking answers denied without a prompt" needs camera-denied {
+  wait for #ask within 10s
+  tap #ask
+  wait for text(#permission) == "Permission: denied" within 3s
+  shot "denied"
+}
+
+test "notifications were refused for good: asking answers denied without a prompt" needs notifications-denied {
+  wait for #ask within 10s
+  tap #ask
+  wait for text(#permission) == "Permission: denied" within 3s
+  shot "notifications denied"
+}
+
+test "the camera was never asked: asking prompts" needs camera-unasked {
+  wait for #ask within 10s
+  tap #ask
+  tap os "Deny" within 10s
+  wait for text(#permission) == "Permission: denied" within 3s
+}
+
+test "a fresh install, which no env here provides" needs fresh-install {
+  wait for #ask within 10s
+}

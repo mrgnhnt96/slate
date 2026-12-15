@@ -260,6 +260,49 @@ fn android_clears_the_users_flags_before_every_revoke() {
 }
 
 #[test]
+fn below_api_30_android_revokes_without_flags_and_denies_through_the_prompt() {
+    let mut now = read(&[
+        (Camera, "granted"),
+        (Microphone, "denied"),
+        (Location, "not-asked"),
+        (Contacts, "denied-once"),
+        (Calendar, "granted"),
+        (Photos, "granted"),
+    ]);
+    let grant = |granted, flags: &[&str]| Grant { granted, flags: flags.iter().map(|flag| flag.to_string()).collect() };
+    now.grants.insert("android.permission.CAMERA".into(), grant(true, &["USER_SENSITIVE_WHEN_GRANTED"]));
+    now.grants.insert("android.permission.RECORD_AUDIO".into(), grant(false, &["USER_FIXED"]));
+    now.grants.insert("android.permission.READ_CONTACTS".into(), grant(false, &["USER_SET"]));
+    now.grants.insert("android.permission.READ_CALENDAR".into(), grant(true, &["USER_SET"]));
+    now.grants.insert("android.permission.READ_EXTERNAL_STORAGE".into(), grant(true, &["USER_FIXED"]));
+    let to = |wanted: &[(Permission, State)]| plan(&android(29), &self::wanted(wanted), &now);
+    let not_asked = to(&[(Camera, NotAsked), (Microphone, NotAsked), (Contacts, NotAsked), (Calendar, NotAsked)]);
+    assert_eq!(not_asked[&Camera], moves(true, Then::Nothing), "a grant the user never answered is revoked");
+    let reinstall = Route::Reinstall("Android API 29's pm can't clear the user's answer".into());
+    assert_eq!(not_asked[&Microphone], reinstall);
+    assert_eq!(not_asked[&Contacts], reinstall);
+    assert_eq!(not_asked[&Calendar], reinstall);
+    let denied = to(&[(Camera, Denied), (Location, Denied), (Contacts, Denied), (Calendar, Denied), (Photos, Denied)]);
+    assert_eq!(denied[&Camera], moves(true, Then::Ask(Answer::DenyTwice)));
+    assert_eq!(denied[&Location], moves(false, Then::Ask(Answer::DenyTwice)));
+    assert_eq!(denied[&Contacts], moves(false, Then::Ask(Answer::DenyForGood)));
+    assert_eq!(denied[&Calendar], moves(true, Then::Ask(Answer::DenyForGood)), "revoked, the prompt offers for good");
+    assert_eq!(denied[&Photos], moves(true, Then::Nothing), "revoked, USER_FIXED is denied");
+    let granted = to(&[(Microphone, Granted), (Contacts, Granted), (Location, Granted)]);
+    assert_eq!(granted[&Microphone], moves(true, Then::Grant), "refused for good, the app can't ask");
+    assert_eq!(granted[&Contacts], moves(false, Then::Ask(Answer::Allow)));
+    assert_eq!(granted[&Location], moves(false, Then::Ask(Answer::Allow)));
+    assert_eq!(plan(&android(30), &self::wanted(&[(Calendar, NotAsked)]), &now)[&Calendar], moves(true, Then::Nothing));
+
+    let pm = "adb -s emulator-5554 shell pm";
+    let camera = "com.example.app android.permission.CAMERA";
+    assert_eq!(lines(reset_commands(&android(29), Camera, Then::Nothing, &now)), [format!("{pm} revoke {camera}")]);
+    assert_eq!(lines(reset_commands(&android(29), Camera, Then::Grant, &now)), [format!("{pm} grant {camera}")]);
+    assert_eq!(labels(&android(29), Camera, Answer::Deny)[0], "Deny");
+    assert_eq!(labels(&android(29), Camera, Answer::DenyForGood)[0], "Deny & don’t ask again");
+}
+
+#[test]
 fn ios_and_the_mac_reset_with_their_own_tools() {
     assert_eq!(
         lines(reset_commands(&simulator(), Photos, Then::Ask(Answer::Limit), &Read::default())),

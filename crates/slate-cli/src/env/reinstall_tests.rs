@@ -187,7 +187,14 @@ fn never_is_never_reinstalled_and_says_so() {
     let mut setup = setup(&env, simulator(), &client, &mut tools);
     let keep = Path::new("/nowhere/app.reinstall");
     let record = permissions(&mut setup, base(&env), true, &simulator_link(), keep).unwrap();
-    assert_eq!(*calls.lock().unwrap(), Vec::<String>::new());
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [format!(
+            "SIMCTL_CHILD_SLATE_TOKEN={TOKEN} SIMCTL_CHILD_SLATE_PORT={PORT} xcrun simctl launch \
+             --terminate-running-process {UDID} {APP}"
+        )],
+        "only the relaunch after the build step's install"
+    );
     assert_eq!(
         record.not_applied,
         [NotApplied {
@@ -459,4 +466,37 @@ fn android_installs_one_apk_with_install_and_the_envs_build_as_given() {
         ["adb install /b/app-release.apk".to_owned(), format!("adb shell pm clear {APP}")]
     );
     assert_eq!(commands(&Link::Mac { app_pid: None }, &[]), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn the_app_is_launched_again_after_the_build_is_installed_over_it_before_anything_is_read() {
+    let env = env("{ android = \"emulator-5554\" }", "permissions = { camera = \"granted\" }");
+    let states = granted();
+    let app = app(&states);
+    let client = Client::new(app.port, TOKEN);
+    let mut tools = Script::new(|_, args| {
+        Ok(if args.iter().any(|arg| arg == "resolve-activity") {
+            format!("priority=0\n{APP}/.MainActivity\n")
+        } else if args.iter().any(|arg| arg == "dumpsys") {
+            "      runtime permissions:\n        android.permission.CAMERA: granted=true, flags=[ USER_SET ]\n".into()
+        } else {
+            String::new()
+        })
+    });
+    let calls = tools.calls.clone();
+    let target = Target::Android { serial: Some("emulator-5554".into()), package: APP.into(), api: 29 };
+    let mut setup = setup(&env, target, &client, &mut tools);
+    let link = Link::Android { serial: Some("emulator-5554".into()), package: APP.into(), launched: true };
+    let record = permissions(&mut setup, base(&env), true, &link, Path::new("/nowhere")).unwrap();
+    let calls = calls.lock().unwrap();
+    let adb = "adb -s emulator-5554 shell";
+    assert_eq!(
+        calls[..3],
+        [
+            format!("{adb} cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {APP}"),
+            format!("{adb} am start -W -n {APP}/.MainActivity --es SLATE_TOKEN {TOKEN}"),
+            format!("{adb} dumpsys package {APP}"),
+        ]
+    );
+    assert_eq!(record.permissions[&Permission::Camera].how, "already");
 }

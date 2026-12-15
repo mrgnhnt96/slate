@@ -232,6 +232,12 @@ pub fn android_name(permission: Permission, api: u32) -> Option<&'static str> {
 /// Location's coarse half, which the app asks for beside the fine one.
 const COARSE: &str = "android.permission.ACCESS_COARSE_LOCATION";
 
+/// The first API level whose `pm` sets and clears a permission's flags.
+/// Below it `pm grant` and `pm revoke` leave the user's flags as they are,
+/// so the user's answer can't be undone without a reinstall, and `denied`
+/// is reached through the prompt.
+pub const PM_FLAGS_FROM: u32 = 30;
+
 /// `simctl privacy`'s service for `permission`, when it has one. Its help
 /// doesn't list `camera`, but it resets it.
 pub fn simctl_service(permission: Permission) -> Option<&'static str> {
@@ -265,6 +271,9 @@ pub enum Then {
     Nothing,
     /// Android: set the user's flags, as a refusal for good does.
     SetDenied,
+    /// Android below [`PM_FLAGS_FROM`]: `pm grant`, for a permission the
+    /// user refused for good, which the app can't ask again.
+    Grant,
     /// The app asks, and Slate answers the prompt.
     Ask(Answer),
 }
@@ -274,6 +283,12 @@ pub enum Then {
 pub enum Answer {
     Allow,
     Deny,
+    /// Android below [`PM_FLAGS_FROM`]: "Deny & don't ask again", which the
+    /// prompt shows once the user has denied.
+    DenyForGood,
+    /// Android below [`PM_FLAGS_FROM`]: deny, then ask again and deny for
+    /// good.
+    DenyTwice,
     /// iOS photos: the limit choice, then close the picker.
     Limit,
     /// iOS notifications asked provisionally: no prompt shows.
@@ -285,11 +300,17 @@ pub enum Answer {
 pub fn plan(target: &Target, wanted: &BTreeMap<Permission, State>, read: &Read) -> BTreeMap<Permission, Route> {
     wanted
         .iter()
-        .map(|(permission, state)| (*permission, route(target, *permission, *state, &read.is(*permission))))
+        .map(|(permission, state)| {
+            let grant = match target {
+                Target::Android { api, .. } => android_name(*permission, *api).and_then(|name| read.grants.get(name)),
+                _ => None,
+            };
+            (*permission, route(target, *permission, *state, &read.is(*permission), grant))
+        })
         .collect()
 }
 
-fn route(target: &Target, permission: Permission, wanted: State, is: &Is) -> Route {
+fn route(target: &Target, permission: Permission, wanted: State, is: &Is, grant: Option<&Grant>) -> Route {
     if let Target::Mac { .. } = target {
         // Not read back: tccutil resets every time.
         return if wanted == State::NotAsked && permission.tccutil_service().is_some() {
@@ -317,6 +338,9 @@ fn route(target: &Target, permission: Permission, wanted: State, is: &Is) -> Rou
             if android_name(permission, *api).is_none() {
                 return Route::NotApplied(format!("Android API {api} has no {permission} permission"));
             }
+            if *api < PM_FLAGS_FROM {
+                return android_before_flags(*api, wanted, is, grant);
+            }
             let then = match wanted {
                 State::NotAsked => Then::Nothing,
                 State::Denied => Then::SetDenied,
@@ -341,6 +365,31 @@ fn route(target: &Target, permission: Permission, wanted: State, is: &Is) -> Rou
             }
         }
         Target::Mac { .. } => unreachable!("the Mac is routed above"),
+    }
+}
+
+/// How Android below [`PM_FLAGS_FROM`] reaches `wanted` from `is`, the
+/// permission's `dumpsys` line being `grant`: `pm revoke` takes back only a
+/// grant the user never answered, `pm grant` overrides a refusal for good,
+/// and the rest goes through the app's request.
+fn android_before_flags(api: u32, wanted: State, is: &Is, grant: Option<&Grant>) -> Route {
+    let has = |flag: &str| grant.is_some_and(|grant| grant.flags.iter().any(|set| set == flag));
+    let ask = |answer| Route::Move { reset: false, then: Then::Ask(answer) };
+    match (wanted, is.name()) {
+        (State::NotAsked, "granted") if !has("USER_SET") && !has("USER_FIXED") => {
+            Route::Move { reset: true, then: Then::Nothing }
+        }
+        (State::NotAsked, _) => Route::Reinstall(format!("Android API {api}'s pm can't clear the user's answer")),
+        (State::Granted, "denied") => Route::Move { reset: true, then: Then::Grant },
+        (State::Granted, _) => ask(Answer::Allow),
+        (State::Denied, "granted") if has("USER_FIXED") => Route::Move { reset: true, then: Then::Nothing },
+        (State::Denied, "granted") if has("USER_SET") => {
+            Route::Move { reset: true, then: Then::Ask(Answer::DenyForGood) }
+        }
+        (State::Denied, "granted") => Route::Move { reset: true, then: Then::Ask(Answer::DenyTwice) },
+        (State::Denied, "denied-once") => ask(Answer::DenyForGood),
+        (State::Denied, _) => ask(Answer::DenyTwice),
+        (State::Provisional | State::Limited, _) => Route::NotApplied(format!("Android has no {wanted}")),
     }
 }
 
@@ -377,6 +426,8 @@ pub fn labels(target: &Target, permission: Permission, answer: Answer) -> &'stat
             Permission::Photos => &["Allow all", "Allow"],
             _ => &["Allow"],
         },
+        (Target::Android { .. }, Answer::Deny) => &["Deny", "Don’t allow", "Don't allow"],
+        (_, Answer::DenyForGood) => &["Deny & don’t ask again", "Deny & don't ask again"],
         (_, Answer::Allow) => match permission {
             Permission::Location => &["Allow While Using App", "Allow"],
             Permission::Photos => &["Allow Full Access", "Allow Access to All Photos", "Allow", "OK"],
@@ -385,7 +436,7 @@ pub fn labels(target: &Target, permission: Permission, answer: Answer) -> &'stat
         },
         (_, Answer::Deny) => &["Don't Allow"],
         (_, Answer::Limit) => &["Limit Access…", "Limit Access...", "Select Photos…", "Select Photos..."],
-        (_, Answer::Provisional) => &[],
+        (_, Answer::Provisional | Answer::DenyTwice) => &[],
     }
 }
 
@@ -393,9 +444,10 @@ pub fn labels(target: &Target, permission: Permission, answer: Answer) -> &'stat
 pub type Command = (&'static str, Vec<String>);
 
 /// The commands that take `permission` back to `not-asked` on `target`,
-/// and on to `denied` with [`Then::SetDenied`]. On Android the user's
-/// flags are cleared before every revoke, since a `USER_FIXED` permission
-/// can't be asked again.
+/// and on to `denied` with [`Then::SetDenied`], or on Android to `granted`
+/// with [`Then::Grant`]. On Android from [`PM_FLAGS_FROM`] the user's flags
+/// are cleared before every revoke, since a `USER_FIXED` permission can't be
+/// asked again.
 pub fn reset_commands(target: &Target, permission: Permission, then: Then, read: &Read) -> Vec<Command> {
     let mut commands = Vec::new();
     match target {
@@ -407,7 +459,13 @@ pub fn reset_commands(target: &Target, permission: Permission, then: Then, read:
             }
             let pm = |args: &[&str]| ("adb", adb(serial, &[&["shell", "pm"], args].concat()));
             for name in &names {
-                commands.push(pm(&["clear-permission-flags", package, name, "user-set", "user-fixed"]));
+                if then == Then::Grant {
+                    commands.push(pm(&["grant", package, name]));
+                    continue;
+                }
+                if *api >= PM_FLAGS_FROM {
+                    commands.push(pm(&["clear-permission-flags", package, name, "user-set", "user-fixed"]));
+                }
                 commands.push(pm(&["revoke", package, name]));
             }
             if then == Then::SetDenied {
@@ -435,6 +493,7 @@ pub fn reset_commands(target: &Target, permission: Permission, then: Then, read:
 fn reset_how(target: &Target, then: Then) -> &'static str {
     match (target, then) {
         (Target::Android { .. }, Then::SetDenied) => "pm set-permission-flags",
+        (Target::Android { .. }, Then::Grant) => "pm grant",
         (Target::Android { .. }, _) => "pm revoke",
         (Target::Simulator { .. }, _) => "simctl privacy reset",
         (Target::Mac { .. }, _) => "tccutil reset",
@@ -602,6 +661,11 @@ impl Setup<'_> {
     /// The request holds the app's server until the prompt is answered, so
     /// it's sent from another thread while this one taps.
     fn ask(&mut self, permission: Permission, answer: Answer) -> Result<String, String> {
+        if answer == Answer::DenyTwice {
+            let first = self.ask(permission, Answer::Deny)?;
+            let second = self.ask(permission, Answer::DenyForGood)?;
+            return Ok(format!("{first}, {second}"));
+        }
         let mut body = json!({"request": permission.name(), "timeout": REQUEST_TIMEOUT});
         if answer == Answer::Provisional {
             body["provisional"] = json!(true);

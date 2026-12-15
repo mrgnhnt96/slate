@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- The debug build's manifest without the camera entry, for slate's
+         check that an environment wanting a permission the app doesn't
+         declare is refused. See build.gradle.kts. -->
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.CAMERA" tools:node="remove" />
+</manifest>
