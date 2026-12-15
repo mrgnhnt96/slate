@@ -1,21 +1,25 @@
 # Touches a real iPhone (iOS 27 or later) through CoreDevice's HID service,
-# the way a finger does, from the Mac: slate's iPhone backend runs it with
+# the way a finger does, from the Mac. slate's iPhone backend writes this
+# file next to the pymobiledevice3 it installs once, and starts it as
 #
-#   uv run --no-project --python 3.13 --with pymobiledevice3==<pinned> \
-#     python -c <this file> <udid>
+#   <env>/bin/python iphone_hid.py <udid> <socket> <idle seconds>
 #
-# and keeps it running for as long as slate touches the phone. It opens a
-# userspace tunnel to the phone (no root, no tunneld), a touch session (a
-# media stream that holds backboardd's gate open, without which touches are
-# dropped), then reads one JSON request a line on stdin and writes one JSON
-# answer a line on stdout. Logs go to stderr.
+# It keeps running between slate's runs, listed with slate's processes as
+# kept warm, so a run finds the phone's tunnel and touch session open. It
+# opens a userspace tunnel to the phone (no root, no tunneld), checks the
+# developer disk image is mounted, opens a touch session (a media stream
+# that holds backboardd's gate open, without which touches are dropped) and
+# then serves the Unix socket: one JSON request a line, one JSON answer a
+# line, each client's requests in turn. Logs go to stderr.
 #
-# The first line it writes says it's ready, with the screen's size in points,
-# upright, and how SpringBoard is turned:
+# A client starts with {"op": "hello"}, answered once the phone is ready:
 #
-#   {"ready": true, "width": 402, "height": 874, "orientation": 1}
+#   {"ready": true, "width": 402, "height": 874, "orientation": 1,
+#    "ios": "27.3", "name": "Morgans iPhone", "pid": 123}
 #
-# or why it couldn't start: {"error": "..."}. Then, for each request:
+# with the screen's size in points, upright, and how SpringBoard is turned;
+# or why it couldn't start, {"error": "...", "ios": ..., "name": ...}, with
+# "mount": true when the disk image isn't mounted, and then it stops. Then:
 #
 #   {"op": "orientation"}                       -> {"orientation": 1..4}
 #   {"op": "tap", "at": [x, y], "count": 2}     -> {"ok": true}
@@ -26,11 +30,18 @@
 # Places are the HID touchscreen's own, 0..65535 across and down the
 # upright screen: slate turns points into them. A drag that doesn't move is
 # a press held for `ms`. A request that fails answers {"error": "..."}.
+#
+# It stops on SIGTERM, after <idle seconds> with no slate connected and no
+# request, and when the phone stops answering (unplugged, restarted): it closes the touch session
+# and the tunnel, so nothing is left on the phone.
 
 import asyncio
+import contextlib
 import json
 import os
+import signal
 import sys
+import time
 
 from pymobiledevice3.remote.core_device.hid_service import (
     HID_BUTTON_STATE_DOWN,
@@ -41,6 +52,7 @@ from pymobiledevice3.remote.core_device.hid_service import (
     touch_session,
 )
 from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
+from pymobiledevice3.services.mobile_image_mounter import MobileImageMounterService
 from pymobiledevice3.services.springboard import SpringBoardServicesService
 
 # A tap holds the finger down this long, as a quick tap does.
@@ -49,15 +61,14 @@ TAP_SECONDS = 0.05
 BETWEEN_TAPS_SECONDS = 0.08
 # A moving finger reports where it is this often.
 FRAME_SECONDS = 0.025
+# With no request this long, it asks the phone something to know it's there.
+HEARTBEAT_SECONDS = 15
+# How long the phone gets to answer that.
+HEARTBEAT_TIMEOUT = 10
 
-# The protocol's own stdout: anything else printing goes to stderr instead.
-answers = os.fdopen(os.dup(sys.stdout.fileno()), "w", buffering=1)
-sys.stdout = sys.stderr
 
-
-def say(answer):
-    answers.write(json.dumps(answer) + "\n")
-    answers.flush()
+def log(text):
+    print(f"{time.strftime('%H:%M:%S')} {text}", file=sys.stderr, flush=True)
 
 
 async def screen_points(rsd):
@@ -68,9 +79,9 @@ async def screen_points(rsd):
     return round(min(width, height)), round(max(width, height))
 
 
-async def orientation(rsd):
-    async with SpringBoardServicesService(rsd) as springboard:
-        return int(await springboard.get_interface_orientation())
+async def mounted(rsd):
+    async with MobileImageMounterService(rsd) as mounter:
+        return await mounter.is_image_mounted("Personalized")
 
 
 async def tap(hid, at, count):
@@ -98,60 +109,173 @@ async def drag(hid, start, end, ms):
     await hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x2, y2)
 
 
-async def button(rsd, page, code, hold):
-    async with IndigoHIDService(rsd) as buttons:
-        await buttons.send_button(page, code, HID_BUTTON_STATE_DOWN)
+class Phone:
+    """The tunnel, the touch session and the services kept open on them."""
+
+    def __init__(self, udid):
+        self.udid = udid
+        self.stack = contextlib.AsyncExitStack()
+        self.rsd = None
+        self.hid = None
+        self.springboard = None
+        self.buttons = None
+        self.keyboard = None
+
+    async def open(self):
+        """The answer to hello: the phone ready, or why it isn't."""
+        try:
+            tunnel = UserspaceRsdTunnel(serial=self.udid)
+            self.rsd = await tunnel.aopen()
+            self.stack.push_async_callback(tunnel.aclose)
+        except Exception as error:
+            return {"error": f"opening a tunnel to {self.udid}: {error}"}
+        about = {"ios": self.rsd.product_version, "name": await self.rsd.get_value(key="DeviceName")}
+        try:
+            if not await mounted(self.rsd):
+                return {"error": "the developer disk image isn't mounted", "mount": True, **about}
+            width, height = await screen_points(self.rsd)
+            self.hid = await self.stack.enter_async_context(touch_session(self.rsd))
+            orientation = await self.orientation()
+        except Exception as error:
+            return {"error": f"{type(error).__name__}: {error}", **about}
+        return {"ready": True, "width": width, "height": height, "orientation": orientation, **about}
+
+    async def orientation(self):
+        # One SpringBoard connection for every request: a new one costs
+        # about 80 ms, a request on an open one about 10.
+        if self.springboard is None:
+            self.springboard = await self.stack.enter_async_context(SpringBoardServicesService(self.rsd))
+        try:
+            return int(await self.springboard.get_interface_orientation())
+        except Exception:
+            self.springboard = None
+            raise
+
+    async def button(self, page, code, hold):
+        if self.buttons is None:
+            self.buttons = await self.stack.enter_async_context(IndigoHIDService(self.rsd))
+        await self.buttons.send_button(page, code, HID_BUTTON_STATE_DOWN)
         await asyncio.sleep(hold)
-        await buttons.send_button(page, code, HID_BUTTON_STATE_UP)
-        # The button service handles messages after they arrive: closing at
-        # once can drop the last one.
-        await asyncio.sleep(0.1)
+        await self.buttons.send_button(page, code, HID_BUTTON_STATE_UP)
+
+    async def key(self, usage):
+        if self.keyboard is None:
+            self.keyboard = await self.hid.create_keyboard_service()
+        await self.hid.send_keyboard(self.keyboard, [usage])
+        await asyncio.sleep(TAP_SECONDS)
+        await self.hid.send_keyboard(self.keyboard, [])
+
+    async def play(self, request):
+        op = request.get("op")
+        if op == "orientation":
+            return {"orientation": await self.orientation()}
+        if op == "tap":
+            await tap(self.hid, request["at"], request.get("count", 1))
+        elif op == "drag":
+            await drag(self.hid, request["from"], request["to"], request.get("ms", 300))
+        elif op == "button":
+            await self.button(request["page"], request["code"], request.get("hold", 0.05))
+        elif op == "key":
+            await self.key(request["usage"])
+        else:
+            return {"error": f"no such request: {op!r}"}
+        return {"ok": True}
+
+    async def alive(self):
+        await asyncio.wait_for(self.rsd.get_value(key="DeviceName"), HEARTBEAT_TIMEOUT)
+
+    async def close(self):
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self.stack.aclose(), 5)
 
 
-async def serve(udid):
-    reader = asyncio.StreamReader()
-    loop = asyncio.get_running_loop()
-    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-    try:
-        tunnel = UserspaceRsdTunnel(serial=udid)
-        rsd = await tunnel.aopen()
-    except Exception as error:
-        say({"error": f"opening a tunnel to {udid}: {error}"})
-        return
-    try:
-        width, height = await screen_points(rsd)
-        async with touch_session(rsd) as hid:
-            keyboard = None
-            say({"ready": True, "width": width, "height": height, "orientation": await orientation(rsd)})
+class Server:
+    def __init__(self, phone, idle):
+        self.phone = phone
+        self.idle = idle
+        self.ready = asyncio.get_running_loop().create_future()
+        self.turn = asyncio.Lock()
+        self.used = time.monotonic()
+        self.checked = self.used
+        self.clients = 0
+        self.stop = asyncio.Event()
+
+    async def client(self, reader, writer):
+        self.clients += 1
+        try:
             while line := await reader.readline():
+                self.used = time.monotonic()
                 try:
                     request = json.loads(line)
-                    op = request.get("op")
-                    if op == "orientation":
-                        say({"orientation": await orientation(rsd)})
-                        continue
-                    if op == "tap":
-                        await tap(hid, request["at"], request.get("count", 1))
-                    elif op == "drag":
-                        await drag(hid, request["from"], request["to"], request.get("ms", 300))
-                    elif op == "button":
-                        await button(rsd, request["page"], request["code"], request.get("hold", 0.05))
-                    elif op == "key":
-                        if keyboard is None:
-                            keyboard = await hid.create_keyboard_service()
-                        await hid.send_keyboard(keyboard, [request["usage"]])
-                        await asyncio.sleep(TAP_SECONDS)
-                        await hid.send_keyboard(keyboard, [])
+                    if request.get("op") == "hello":
+                        answer = {**await self.ready, "pid": os.getpid()}
                     else:
-                        say({"error": f"no such request: {op!r}"})
-                        continue
-                    say({"ok": True})
+                        async with self.turn:
+                            answer = await self.phone.play(request)
                 except Exception as error:
-                    say({"error": f"{type(error).__name__}: {error}"})
-    except Exception as error:
-        say({"error": f"{type(error).__name__}: {error}"})
+                    answer = {"error": f"{type(error).__name__}: {error}"}
+                self.used = time.monotonic()
+                writer.write((json.dumps(answer) + "\n").encode())
+                await writer.drain()
+                if "error" in await self.ready:
+                    self.stop.set()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            self.clients -= 1
+            self.used = time.monotonic()
+            writer.close()
+
+    async def watch(self):
+        """Stops it when idle too long or the phone stops answering."""
+        while not self.stop.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.stop.wait(), 1)
+            now = time.monotonic()
+            if not self.clients and now - self.used > self.idle:
+                log(f"unused for {self.idle:.0f}s: stopping")
+                self.stop.set()
+            elif now - max(self.used, self.checked) > HEARTBEAT_SECONDS and not self.turn.locked():
+                self.checked = now
+                try:
+                    async with self.turn:
+                        await self.phone.alive()
+                except Exception as error:
+                    log(f"the phone stopped answering ({type(error).__name__}: {error}): stopping")
+                    self.stop.set()
+
+
+async def serve(udid, path, idle):
+    loop = asyncio.get_running_loop()
+    phone = Phone(udid)
+    server = Server(phone, idle)
+    for each in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        loop.add_signal_handler(each, server.stop.set)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+    listening = await asyncio.start_unix_server(server.client, path)
+    bound = os.stat(path).st_ino
+    log(f"listening on {path}")
+    try:
+        try:
+            answer = await phone.open()
+        except Exception as error:
+            answer = {"error": f"{type(error).__name__}: {error}"}
+        server.ready.set_result(answer)
+        log(f"ready: {json.dumps(answer)}")
+        if "error" in answer:
+            # Long enough for the slate that started it to read why.
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(server.stop.wait(), 30)
+        else:
+            await server.watch()
     finally:
-        await tunnel.aclose()
+        listening.close()
+        with contextlib.suppress(OSError):
+            if os.stat(path).st_ino == bound:
+                os.unlink(path)
+        await phone.close()
+        log("stopped")
 
 
-asyncio.run(serve(sys.argv[1]))
+asyncio.run(serve(sys.argv[1], sys.argv[2], float(sys.argv[3])))

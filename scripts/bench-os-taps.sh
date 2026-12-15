@@ -1,31 +1,35 @@
 #!/usr/bin/env bash
-# Times slate's OS taps on an Android emulator or phone and on an iOS
-# simulator, with `slate bench os-taps`: connecting, the first tap, then tap,
+# Times slate's OS taps on an Android emulator or phone, an iOS simulator
+# and a real iPhone, with `slate bench os-taps`: connecting, the first tap, then tap,
 # swipe, the OS screen read, Back and Home, each --reps times (30 unless
 # given after --), with p50 and p95. docs/os-taps-speed.md has the results
 # and says what each time includes.
 #
 # On each device it installs the slate_flutter example afresh (built with
 # `flutter`, or $FLUTTER), launches it so it's the app in front, and benches.
-# With --keep-app it launches the example already installed instead.
+# With --keep-app it launches the example already installed instead. A real
+# iPhone (--iphone) is benched with whatever app is in front, nothing
+# installed, after `slate procs --clean`, so its first connection is cold
+# and the rest find the worker kept warm.
 #
-#   scripts/bench-os-taps.sh [--android SERIAL] [--simulator UDID] [--out DIR] [--keep-app] [-- BENCH ARGS]
+#   scripts/bench-os-taps.sh [--android SERIAL] [--simulator UDID] [--iphone UDID] [--out DIR] [--keep-app] [-- BENCH ARGS]
 #
-# With neither --android nor --simulator it does both, on the only adb
-# device and the only booted simulator. Each device's results go to
-# DIR/<android|simulator>.md, its table and the row for the doc, and
-# DIR/<android|simulator>.json, every time taken.
+# With none of --android, --simulator and --iphone it does the first two,
+# on the only adb device and the only booted simulator. Each device's
+# results go to DIR/<android|simulator|iphone>.md, its table and the row
+# for the doc, and DIR/<android|simulator|iphone>.json, every time taken.
 #
 # Example: scripts/bench-os-taps.sh --android emulator-5554 -- --reps 50
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/target/slate-bench/os-taps"
-serial="" device="" android=0 simulator=0 keep=0
+serial="" device="" phone="" android=0 simulator=0 iphone=0 keep=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --android) android=1 serial="${2:-}"; shift ;;
     --simulator) simulator=1 device="${2:-}"; shift ;;
+    --iphone) iphone=1 phone="${2:-}"; shift ;;
     --out) out="$2"; shift ;;
     --keep-app) keep=1 ;;
     --) shift; break ;;
@@ -33,7 +37,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-if [ $((android + simulator)) = 0 ]; then
+if [ $((android + simulator + iphone)) = 0 ]; then
   android=1 simulator=1
 fi
 mkdir -p "$out"
@@ -100,6 +104,13 @@ print(booted[0] if len(booted) == 1 else "")')"
     || fail "$bundle isn't installed on $device; leave out --keep-app to install it"
   sleep 3
   bench simulator "$device" "$@"
+fi
+
+if [ "$iphone" = 1 ]; then
+  [ -n "$phone" ] || fail "--iphone needs the phone's udid, as xcrun devicectl list devices gives it"
+  echo "iPhone ($phone):"
+  "$slate" procs --clean > /dev/null
+  bench iphone "$phone" "$@"
 fi
 
 echo "ok: $out"

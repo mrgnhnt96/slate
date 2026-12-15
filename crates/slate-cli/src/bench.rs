@@ -6,7 +6,9 @@
 //!
 //! - **connect**: a backend made afresh until its first answer from the
 //!   device, the screen's size, which every gesture needs before it can be
-//!   sent. On a simulator that includes finding its udid.
+//!   sent. On a simulator that includes finding its udid. On a real iPhone
+//!   the first one is cold or warm, as slate found its kept-warm worker,
+//!   and the rest are warm.
 //! - **first tap**: the first tap on that new backend.
 //! - **tap**, **swipe**, **screen read** (the OS's accessibility, as
 //!   `tap os` reads it), **screen size**, then **back** and **home** (last,
@@ -26,11 +28,12 @@ use serde::Serialize;
 
 use crate::connect::System;
 use crate::report::Exit;
-use crate::touch::{Android, BACK_MS, Simulator, Touch};
+use crate::touch::{Android, BACK_MS, Iphone, Simulator, Touch};
 
 #[derive(Debug, clap::Args)]
 pub struct OsTapsArgs {
-    /// The device: an Android serial as `adb devices` lists it, or a simulator's udid or name (or `booted`).
+    /// The device: an Android serial as `adb devices` lists it, a real iPhone's udid, or a simulator's udid or
+    /// name (or `booted`).
     #[arg(long)]
     pub device: String,
     /// How many times each gesture is timed.
@@ -82,6 +85,7 @@ fn point(text: &str) -> Result<(i32, i32), String> {
 pub enum Kind {
     Android,
     Simulator,
+    Iphone,
 }
 
 impl Kind {
@@ -93,6 +97,7 @@ impl Kind {
                 "idb ui, an idb process a touch"
             }
             Kind::Simulator => "idb_companion over gRPC, one connection a run",
+            Kind::Iphone => "CoreDevice HID, a worker kept warm between runs",
         }
     }
 
@@ -101,26 +106,51 @@ impl Kind {
     fn back_ms(self) -> u64 {
         match self {
             Kind::Android => 0,
-            Kind::Simulator => BACK_MS,
+            Kind::Simulator | Kind::Iphone => BACK_MS,
         }
+    }
+
+    /// What to leave out: `skip`, and on a real iPhone the screen read,
+    /// which slate can't do there yet.
+    fn skips(self, skip: &[String]) -> Vec<String> {
+        let mut skip = skip.to_vec();
+        if self == Kind::Iphone && !skip.iter().any(|each| each == "screen-read") {
+            skip.push("screen-read".into());
+        }
+        skip
     }
 
     fn backend(self, device: &str) -> Box<dyn Touch> {
         match self {
             Kind::Android => Box::new(Android::new(Some(device.to_owned()), Box::new(System))),
             Kind::Simulator => Box::new(Simulator::new(device.to_owned(), Box::new(System))),
+            Kind::Iphone => Box::new(Iphone::new(device.to_owned(), Box::new(System))),
         }
     }
 }
 
-/// An Android device when `adb devices` lists it as ready, else a simulator.
+/// A real iPhone when `device` is a udid in a phone's own form, an Android
+/// device when `adb devices` lists it as ready, else a simulator.
 fn kind_of(device: &str) -> Kind {
+    if is_phone_udid(device) {
+        return Kind::Iphone;
+    }
     let listed =
         Command::new("adb").arg("devices").output().map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
     let android = listed.is_ok_and(|listed| {
         listed.lines().any(|line| line.split_whitespace().collect::<Vec<_>>() == [device, "device"])
     });
     if android { Kind::Android } else { Kind::Simulator }
+}
+
+/// Whether `id` is a real iPhone's udid: 8 and 16 hex digits since the
+/// iPhone XS, 40 before. A simulator's is a UUID, 8-4-4-4-12.
+fn is_phone_udid(id: &str) -> bool {
+    let hex = |part: &str, len: usize| part.len() == len && part.chars().all(|c| c.is_ascii_hexdigit());
+    match id.split_once('-') {
+        Some((chip, ecid)) => hex(chip, 8) && hex(ecid, 16),
+        None => hex(id, 40),
+    }
 }
 
 /// The times one thing took, in milliseconds, in the order taken.
@@ -325,7 +355,7 @@ pub fn os_taps(args: &OsTapsArgs) -> Result<(), Exit> {
         swipe_ms: args.swipe_ms,
         back_ms: kind.back_ms(),
         gap: Duration::from_millis(args.gap),
-        skip: args.skip.clone(),
+        skip: kind.skips(&args.skip),
     };
     let mut progress = |measure: &Measure| {
         eprintln!("  {}: p50 {} ms", measure.name, ms(measure.percentile(50.)));
@@ -437,6 +467,16 @@ mod tests {
         }
         let failed = bench(&|| Box::new(NoSwipes), &plan(), &mut |_| {}).err().unwrap();
         assert_eq!(failed, "swipe, 1 of 3: companion went away");
+    }
+
+    #[test]
+    fn tells_a_real_iphone_by_its_udid() {
+        assert!(is_phone_udid("00008140-0004510C2E88801C"));
+        assert!(is_phone_udid(&"a1".repeat(20)));
+        assert!(!is_phone_udid("82CEBEAA-1C06-47C1-9E2E-481C3C268E94"), "a simulator's");
+        assert!(!is_phone_udid("emulator-5554"));
+        assert_eq!(Kind::Iphone.skips(&[]), ["screen-read"]);
+        assert_eq!(Kind::Simulator.skips(&["home".into()]), ["home"]);
     }
 
     #[test]
