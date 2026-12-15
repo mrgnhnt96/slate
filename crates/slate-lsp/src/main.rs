@@ -129,8 +129,10 @@ impl Server {
                 let place = params.text_document_position_params;
                 let found = self.file(&place.text_document.uri).and_then(|source| {
                     let (line, byte) = at(&source, place.position);
-                    let run = vars::of(diagnose::uri_path(place.text_document.uri.as_str()).as_deref());
-                    let (said, (start, end)) = hover::hole(&source, line, byte, &run)
+                    let path = diagnose::uri_path(place.text_document.uri.as_str());
+                    let run = vars::of(path.as_deref());
+                    let kept = vars::kept_of(path.as_deref(), &source);
+                    let (said, (start, end)) = hover::hole(&source, line, byte, &run, &kept)
                         .or_else(|| hover::hover(&source, line, byte, &mut self.app))?;
                     let lines: Vec<&str> = source.lines().collect();
                     Some(Hover {
@@ -145,9 +147,11 @@ impl Server {
                 let place = params.text_document_position;
                 let items = self.file(&place.text_document.uri).map(|source| {
                     let (line, byte) = at(&source, place.position);
-                    let run = vars::of(diagnose::uri_path(place.text_document.uri.as_str()).as_deref());
+                    let path = diagnose::uri_path(place.text_document.uri.as_str());
+                    let run = vars::of(path.as_deref());
+                    let kept = vars::kept_of(path.as_deref(), &source);
                     // Ids come from a tree already read: completing never waits on the app.
-                    complete::hole(&source, line, byte, &run)
+                    complete::hole(&source, line, byte, &run, &kept)
                         .unwrap_or_else(|| complete::complete(&source, line, byte, self.app.last()))
                 });
                 serde_json::to_value(items.map(CompletionResponse::Array))

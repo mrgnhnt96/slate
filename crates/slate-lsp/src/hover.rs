@@ -11,7 +11,7 @@ use crate::find;
 use crate::scan::{Kind, Outline, Symbol};
 use crate::stages;
 use crate::text;
-use crate::vars::{self, RunVar};
+use crate::vars::{self, Kept, RunVar};
 
 /// How old a tree hovering may count in.
 const AGE: Duration = Duration::from_millis(1500);
@@ -84,23 +84,30 @@ fn value_word(text: &str, byte: usize) -> Option<(String, (usize, usize))> {
 /// Markdown for hovering on a `${…}` at `byte` of line `line` (from 0): the
 /// run variable it names, or the test's value it's filled with, and the
 /// bytes of the `${…}`.
-pub fn hole(source: &str, line: usize, byte: usize, run: &[RunVar]) -> Option<(String, (usize, usize))> {
+pub fn hole(source: &str, line: usize, byte: usize, run: &[RunVar], kept: &[Kept]) -> Option<(String, (usize, usize))> {
     let text = source.lines().nth(line)?;
     let hole = vars::hole_at(text, byte).filter(|hole| byte < hole.end)?;
     let written = &text[hole.start..hole.end];
     let root = hole.root();
     let values = find::variables(source, &Outline::read(source));
+    let kept = kept.iter().find(|kept| kept.name == root);
     let said = match run.iter().find(|var| var.name == root) {
         // A variable of the same name is a problem the file is told about.
-        Some(var) if !values.contains(root) => format!(
+        Some(var) if !values.contains(root) && kept.is_none() => format!(
             "**run variable** `{root}`: {}\n\nFilled in from `--var`, slate.toml or the environment before the file is read.",
             var.about
         ),
-        _ => format!(
-            "**value** `{written}`\n\nFilled in as the line plays, from `{root}`: in text as it is, in a selector's \
-             quotes escaped, in a shell command quoted for sh, and in a shot's, tree's or recording's name with \
-             anything but letters, digits, `-`, `_`, `.` and spaces made `-`."
-        ),
+        _ => {
+            let from = match kept {
+                Some(kept) => format!("`{root}`, set in {} once on each app before its tests, which read it", kept.by),
+                None => format!("`{root}`"),
+            };
+            format!(
+                "**value** `{written}`\n\nFilled in as the line plays, from {from}: in text as it is, in a selector's \
+                 quotes escaped, in a shell command quoted for sh, and in a shot's, tree's or recording's name with \
+                 anything but letters, digits, `-`, `_`, `.` and spaces made `-`."
+            )
+        }
     };
     Some((said, (hole.start, hole.end)))
 }
@@ -245,6 +252,22 @@ mod tests {
     }
 
     #[test]
+    fn a_hole_says_which_before_all_block_set_its_value() {
+        let file = "test \"t\" {\n  type \"${token.id}\"\n}\n";
+        let kept = vars::kept(file, Some("before all {\n  let token = { id: 1 }\n}\n"));
+        // A run variable of the same name is the global file's problem.
+        let run = [RunVar { name: "token".into(), about: "Who".into() }];
+        let (said, _) = hole(file, 1, file.lines().nth(1).unwrap().find("id").unwrap(), &run, &kept).unwrap();
+        assert!(
+            said.starts_with(
+                "**value** `${token.id}`\n\nFilled in as the line plays, from `token`, set in global.slate's before \
+                 all block (line 1) once on each app before its tests, which read it: in text"
+            ),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn a_hole_says_where_its_value_comes_from() {
         let file = "test \"t\" {\n  let u = { name: \"ann\" }\n  type \"${user} as ${u.name}\" into #row-${port}\n}\n";
         let run = [
@@ -253,7 +276,8 @@ mod tests {
         ];
         let line = file.lines().nth(2).unwrap();
         let hovered = |at: &str| {
-            hole(file, 2, line.find(at).unwrap(), &run).map(|(said, (start, end))| (said, line[start..end].to_owned()))
+            hole(file, 2, line.find(at).unwrap(), &run, &[])
+                .map(|(said, (start, end))| (said, line[start..end].to_owned()))
         };
         let (said, over) = hovered("user").unwrap();
         assert_eq!(over, "${user}");

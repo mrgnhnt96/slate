@@ -1221,7 +1221,12 @@ impl<'a> Reader<'a> {
     /// read after it.
     fn keep(&mut self, hook: &Hook) {
         let by = match &hook.from {
-            Some(from) => format!("{}'s before all block (line {})", from.file, hook.line),
+            Some(from) => {
+                let file = std::path::Path::new(&from.file)
+                    .file_name()
+                    .map_or(from.file.as_str(), |name| name.to_str().unwrap_or(&from.file));
+                format!("{file}'s before all block (line {})", hook.line)
+            }
             None => format!("the before all block (line {})", hook.line),
         };
         for name in &hook.lets {
