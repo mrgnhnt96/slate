@@ -2,7 +2,9 @@
 # the way a finger does, from the Mac. slate's iPhone backend writes this
 # file next to the pymobiledevice3 it installs once, and starts it as
 #
-#   <env>/bin/python iphone_hid.py <udid> <socket> <idle seconds>
+#   <env>/bin/python iphone_hid.py <udid> <socket> <idle seconds> <version>
+#
+# where <version> tells slate which source a worker kept warm runs.
 #
 # It keeps running between slate's runs, listed with slate's processes as
 # kept warm, so a run finds the phone's tunnel and touch session open. It
@@ -26,6 +28,7 @@
 #   {"op": "drag", "from": [x, y], "to": [x, y], "ms": 300} -> {"ok": true}
 #   {"op": "button", "page": 12, "code": 64, "hold": 0.05}  -> {"ok": true}
 #   {"op": "key", "usage": 40}                  -> {"ok": true}
+#   {"op": "elements"}  -> {"elements": [{"label": "Allow", "frame": [x, y, w, h]}, ...]}
 #
 # Places are the HID touchscreen's own, 0..65535 across and down the
 # upright screen: slate turns points into them. A drag that doesn't move is
@@ -37,6 +40,18 @@
 # stops answering. Buttons still go, so Home and the side button work.
 # Phones before iOS 27.2 can't say, and are touched as they are.
 #
+# `elements` reads the screen through the accessibility daemon's
+# remoteAXService (axauditd), as Xcode's Device Hub does: it walks the
+# frontmost app's accessibility tree and gives every element with a label,
+# its frame in points of the screen as it's turned. The session stays open
+# for the next read and closes after AX_IDLE_SECONDS without one. Closing
+# says goodbye (clientNeedsAccessibility: NO): a session left open keeps
+# axauditd rebuilding the tree about every second and SpringBoard busy,
+# until axauditd is killed. So while one is open, ax-<udid>.pid next to the
+# socket holds axauditd's pid, removed after the goodbye; a worker that
+# finds one left (it was killed, or the phone unplugged) kills that axauditd
+# before it carries on. launchd starts it again when it's next asked for.
+#
 # It stops on SIGTERM, after <idle seconds> with no slate connected and no
 # request, and when the phone stops answering (unplugged, restarted): it closes the touch session
 # and the tunnel, so nothing is left on the phone.
@@ -45,6 +60,8 @@ import asyncio
 import contextlib
 import json
 import os
+import plistlib
+import re
 import signal
 import sys
 import time
@@ -57,7 +74,12 @@ from pymobiledevice3.remote.core_device.hid_service import (
     IndigoHIDService,
     touch_session,
 )
+from pymobiledevice3.dtx import DTXConnection
+from pymobiledevice3.dtx.service import DTXControlService, dtx_on_invoke
 from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
+from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo
+from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+from pymobiledevice3.services.dvt.instruments.process_control import ProcessControl
 from pymobiledevice3.services.mobile_image_mounter import MobileImageMounterService
 from pymobiledevice3.services.notification_proxy import NotificationStateError, RemoteNotificationProxyService
 from pymobiledevice3.services.springboard import SpringBoardServicesService
@@ -76,6 +98,8 @@ HEARTBEAT_TIMEOUT = 10
 # screen is off.
 LOCKED = "com.apple.springboard.lockstate"
 BLANKED = "com.apple.springboard.hasBlankedScreen"
+# The accessibility session closes after this long without a screen read.
+AX_IDLE_SECONDS = 30
 
 
 def log(text):
@@ -120,11 +144,271 @@ async def drag(hid, start, end, ms):
     await hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x2, y2)
 
 
+# The accessibility daemon's service for reading the screen from the Mac.
+AX_SERVICE = "com.apple.accessibility.axAuditDaemon.remoteAXService"
+# Its daemon, as the phone lists its processes.
+AX_DAEMON = "axauditd"
+# The translator protocol's version the Mac speaks, as Xcode 27 does.
+HOST_API_VERSION = 7
+# Requests come from a client of this kind.
+CLIENT_TYPE = 2
+# How long one accessibility request gets.
+AX_REQUEST_SECONDS = 4
+# How long the phone gets to answer the goodbye.
+AX_GOODBYE_SECONDS = 1
+# A tree deeper than this, or with more elements, is cut short.
+AX_DEPTH = 60
+AX_ELEMENTS = 2000
+# AXPTranslatorRequest's request types.
+REQUEST_FRONTMOST_APP = 4
+REQUEST_ATTRIBUTES = 5
+REQUEST_TREE_DUMP = 11
+# Its attributes.
+ATTR_CHILDREN = 8
+ATTR_NAVIGATION_ORDER = 9
+ATTR_FRAME = 21
+ATTR_LABEL = 33
+WALKED = [ATTR_CHILDREN, ATTR_NAVIGATION_ORDER, ATTR_FRAME, ATTR_LABEL]
+
+
+class AXObject:
+    """An element: its app's pid and its id there."""
+
+    def __init__(self, pid, id, app):
+        self.pid, self.id, self.app = pid, id, app
+
+
+class AXResponse:
+    def __init__(self, fields):
+        self.request = fields.get("associatedRequestType") or 0
+        self.notification = fields.get("notification") or 0
+        self.error = fields.get("error") or 0
+        self.result = fields.get("resultData")
+
+
+def numbers(text):
+    return [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?(?:e-?\d+)?", text)]
+
+
+def unarchive(data):
+    """An NSKeyedArchiver archive the translator sent, as Python values."""
+    top = plistlib.loads(data)
+    objects = top["$objects"]
+
+    def resolve(value, depth=0):
+        if not isinstance(value, plistlib.UID):
+            return value
+        if depth > 200:
+            raise ValueError("an archive nested too deep")
+        o = objects[value.data]
+        if o == "$null":
+            return None
+        if not isinstance(o, dict) or "$class" not in o:
+            return o
+        name = objects[o["$class"].data]["$classname"]
+        get = lambda key: resolve(o.get(key), depth + 1)
+        if name in ("NSDictionary", "NSMutableDictionary"):
+            return {resolve(k, depth + 1): resolve(v, depth + 1) for k, v in zip(o["NS.keys"], o["NS.objects"])}
+        if name in ("NSArray", "NSMutableArray", "NSSet", "NSMutableSet", "NSOrderedSet"):
+            return [resolve(v, depth + 1) for v in o["NS.objects"]]
+        if name in ("NSString", "NSMutableString"):
+            return get("NS.string")
+        if name in ("NSAttributedString", "NSMutableAttributedString"):
+            return get("NSString")
+        if name in ("NSData", "NSMutableData"):
+            return get("NS.data")
+        if name == "NSValue" and "NS.rectval" in o:
+            return numbers(get("NS.rectval"))
+        if name == "AXPTranslationObject":
+            return AXObject(get("pid"), get("objectID"), bool(get("isApplicationElement")))
+        if name == "AXPTranslatorResponse":
+            return AXResponse({key: get(key) for key in o if key != "$class"})
+        return {key: get(key) for key in o if key != "$class"}
+
+    return resolve(top["$top"]["root"])
+
+
+def archive_request(kind, element=None, attributes=None):
+    """An AXPTranslatorRequest, archived as NSKeyedArchiver does."""
+    objects = ["$null"]
+    classes = {}
+
+    def add(value):
+        objects.append(value)
+        return plistlib.UID(len(objects) - 1)
+
+    def named(name):
+        if name not in classes:
+            classes[name] = add({"$classname": name, "$classes": [name, "NSObject"]})
+        return classes[name]
+
+    root = {}
+    uid = add(root)
+    root.update(requestType=kind, attributeType=0, actionType=0, clientType=CLIENT_TYPE)
+    root["translation"] = plistlib.UID(0)
+    if element is not None:
+        root["translation"] = add({
+            "$class": named("AXPTranslationObject"),
+            "bridgeDelegateToken": plistlib.UID(0),
+            "didPopuldateAppInfo": False,
+            "isApplicationElement": element.app,
+            "objectID": add(element.id),
+            "pid": element.pid,
+            "rawElementData": plistlib.UID(0),
+        })
+    root["parameters"] = plistlib.UID(0)
+    if attributes is not None:
+        listed = add({"$class": named("NSArray"), "NS.objects": [add(each) for each in attributes]})
+        root["parameters"] = add({"$class": named("NSDictionary"), "NS.keys": [add("attributes")], "NS.objects": [listed]})
+    root["$class"] = named("AXPTranslatorRequest")
+    archive = {"$archiver": "NSKeyedArchiver", "$version": 100000, "$top": {"root": uid}, "$objects": objects}
+    return plistlib.dumps(archive, fmt=plistlib.FMT_BINARY)
+
+
+class AXControl(DTXControlService):
+    """The connection's own channel, where the translator talks."""
+
+    @dtx_on_invoke("hostAPIVersion")
+    async def _host_api_version(self, *args):
+        return HOST_API_VERSION
+
+    @dtx_on_invoke("processDataFromRemoteDevice:")
+    async def _from_phone(self, data=None, *args):
+        session = self._ctx["connection"].ctx.get("ax")
+        if session is not None:
+            session.received(data)
+
+
+class AXSession:
+    """One remoteAXService connection: a request at a time, its answer
+    picked out of what the translator sends."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.waiting = None
+
+    @classmethod
+    async def open(cls, rsd):
+        attributes = await rsd.get_service_connection_attributes(AX_SERVICE, False)
+        service = await rsd.create_service_connection(attributes["Port"])
+        reader, writer = await service._ensure_started()
+        conn = DTXConnection(reader, writer)
+        control = AXControl(conn.ctx.child(channel=conn._ctrl_channel))
+        conn._control_svc = control
+        conn._services[0] = control
+        # The capabilities go by hand: the phone may not send its own back,
+        # which the connection would wait for. pymobiledevice3 reads no
+        # compressed messages, so none are asked for.
+        conn.sent_capabilities = None
+        session = cls(conn)
+        conn.ctx["ax"] = session
+        try:
+            await conn.connect()
+            await control.notify_capabilities({
+                "com.apple.private.DTXBlockCompression": 0,
+                "com.apple.private.DTXConnection": 1,
+            })
+            await asyncio.wait_for(conn._ctrl_channel.invoke("deviceAPIVersion"), 5)
+            await conn._ctrl_channel.invoke("clientNeedsAccessibility:", True, expects_reply=False)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await conn.aclose()
+            raise
+        return session
+
+    def received(self, data):
+        try:
+            answer = unarchive(bytes(data)) if isinstance(data, (bytes, bytearray)) else data
+        except Exception as error:
+            log(f"an accessibility answer that doesn't read: {type(error).__name__}: {error}")
+            return
+        if not isinstance(answer, AXResponse):
+            return
+        # Trees and notifications it pushes on its own answer no request.
+        if answer.notification or answer.request == REQUEST_TREE_DUMP:
+            return
+        if isinstance(answer.result, dict) and "treeDump" in answer.result:
+            return
+        if self.waiting is not None and not self.waiting.done():
+            self.waiting.set_result(answer)
+
+    async def ask(self, kind, element=None, attributes=None):
+        self.waiting = asyncio.get_running_loop().create_future()
+        request = archive_request(kind, element, attributes)
+        await self.conn._ctrl_channel.invoke("processDataFromHost:", request, expects_reply=False)
+        answer = await asyncio.wait_for(self.waiting, AX_REQUEST_SECONDS)
+        if answer.request != kind:
+            raise RuntimeError(f"the translator answered request {answer.request}, not {kind}")
+        if answer.error:
+            raise RuntimeError(f"the translator failed request {kind}: error {answer.error}")
+        return answer.result
+
+    async def elements(self):
+        """Every element of the frontmost app with a label and a frame."""
+        app = await self.ask(REQUEST_FRONTMOST_APP)
+        if not isinstance(app, AXObject):
+            raise RuntimeError("the phone gave no frontmost app")
+        found, seen, todo = [], set(), [(app, 0)]
+        while todo and len(seen) < AX_ELEMENTS:
+            element, depth = todo.pop()
+            if (element.pid, element.id) in seen or depth > AX_DEPTH:
+                continue
+            seen.add((element.pid, element.id))
+            attributes = await self.ask(REQUEST_ATTRIBUTES, element, WALKED)
+            if not isinstance(attributes, dict):
+                continue
+            label, frame = attributes.get(ATTR_LABEL), attributes.get(ATTR_FRAME)
+            if isinstance(label, str) and label.strip() and isinstance(frame, list) and len(frame) == 4:
+                found.append({"label": label, "frame": frame})
+            children = attributes.get(ATTR_NAVIGATION_ORDER) or attributes.get(ATTR_CHILDREN) or []
+            todo.extend((child, depth + 1) for child in reversed(children) if isinstance(child, AXObject))
+        return found
+
+    async def goodbye(self):
+        """Tells axauditd the session is over: whether it heard."""
+        try:
+            await asyncio.wait_for(self.conn._ctrl_channel.invoke("clientNeedsAccessibility:", False), AX_GOODBYE_SECONDS)
+            heard = True
+        except Exception as error:
+            log(f"the accessibility goodbye went unanswered: {type(error).__name__}: {error}")
+            heard = False
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self.conn.aclose(), AX_GOODBYE_SECONDS)
+        return heard
+
+
+async def ax_daemons(dvt):
+    """The pids of the phone's axauditd."""
+    async with DeviceInfo(dvt) as info:
+        return [p["pid"] for p in await info.proclist() if p.get("name") == AX_DAEMON]
+
+
+async def end_orphan(rsd, marker):
+    """Kills the axauditd an accessibility session was left open on, when
+    it's still running: the marker holds its pid."""
+    try:
+        with open(marker) as file:
+            pid = int(file.read().strip() or 0)
+    except FileNotFoundError:
+        return
+    except ValueError:
+        pid = 0
+    if pid:
+        async with DvtProvider(rsd) as dvt:
+            if pid in await ax_daemons(dvt):
+                async with ProcessControl(dvt) as control:
+                    await control.kill(pid)
+                log(f"killed axauditd {pid}, left with an accessibility session open")
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(marker)
+
+
 class Phone:
     """The tunnel, the touch session and the services kept open on them."""
 
-    def __init__(self, udid):
+    def __init__(self, udid, marker):
         self.udid = udid
+        self.marker = marker
         self.stack = contextlib.AsyncExitStack()
         self.rsd = None
         self.hid = None
@@ -135,6 +419,8 @@ class Phone:
         self.name = udid
         # Until the phone shows it can't say whether it's locked.
         self.tells_lock = True
+        self.ax = None
+        self.ax_used = 0
 
     async def open(self):
         """The answer to hello: the phone ready, or why it isn't."""
@@ -150,6 +436,7 @@ class Phone:
             if not await mounted(self.rsd):
                 return {"error": "the developer disk image isn't mounted", "mount": True, **about}
             width, height = await screen_points(self.rsd)
+            await self.end_orphan()
             self.hid = await self.stack.enter_async_context(touch_session(self.rsd))
             orientation = await self.orientation()
         except Exception as error:
@@ -204,10 +491,46 @@ class Phone:
         await asyncio.sleep(TAP_SECONDS)
         await self.hid.send_keyboard(self.keyboard, [])
 
+    async def end_orphan(self):
+        try:
+            await end_orphan(self.rsd, self.marker)
+        except Exception as error:
+            log(f"ending a session left open: {type(error).__name__}: {error}")
+
+    async def elements(self):
+        self.ax_used = time.monotonic()
+        if self.ax is None:
+            await self.end_orphan()
+            self.ax = await AXSession.open(self.rsd)
+            try:
+                async with DvtProvider(self.rsd) as dvt:
+                    pids = await ax_daemons(dvt)
+                with open(self.marker, "w") as file:
+                    file.write(str(pids[0] if pids else 0))
+            except BaseException:
+                await self.close_ax()
+                raise
+        try:
+            return await self.ax.elements()
+        except BaseException:
+            await self.close_ax()
+            raise
+        finally:
+            self.ax_used = time.monotonic()
+
+    async def close_ax(self):
+        """Says goodbye to axauditd; the marker stays when it didn't hear."""
+        ax, self.ax = self.ax, None
+        if ax is not None and await ax.goodbye():
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.marker)
+
     async def play(self, request):
         op = request.get("op")
         if op == "orientation":
             return {"orientation": await self.orientation()}
+        if op == "elements":
+            return {"elements": await self.elements()}
         if op in ("tap", "drag", "key") and (why := await self.unseen()):
             return {"error": why, "locked": True}
         if op == "tap":
@@ -226,6 +549,8 @@ class Phone:
         await asyncio.wait_for(self.rsd.get_value(key="DeviceName"), HEARTBEAT_TIMEOUT)
 
     async def close(self):
+        with contextlib.suppress(Exception):
+            await self.close_ax()
         with contextlib.suppress(Exception):
             await asyncio.wait_for(self.stack.aclose(), 5)
 
@@ -276,6 +601,9 @@ class Server:
             if not self.clients and now - self.used > self.idle:
                 log(f"unused for {self.idle:.0f}s: stopping")
                 self.stop.set()
+            elif self.phone.ax is not None and now - self.phone.ax_used > AX_IDLE_SECONDS and not self.turn.locked():
+                async with self.turn:
+                    await self.phone.close_ax()
             elif now - max(self.used, self.checked) > HEARTBEAT_SECONDS and not self.turn.locked():
                 self.checked = now
                 try:
@@ -288,7 +616,7 @@ class Server:
 
 async def serve(udid, path, idle):
     loop = asyncio.get_running_loop()
-    phone = Phone(udid)
+    phone = Phone(udid, os.path.join(os.path.dirname(path), f"ax-{udid}.pid"))
     server = Server(phone, idle)
 
     def stopped_by(each):
@@ -324,4 +652,5 @@ async def serve(udid, path, idle):
         log("stopped")
 
 
-asyncio.run(serve(sys.argv[1], sys.argv[2], float(sys.argv[3])))
+if __name__ == "__main__":
+    asyncio.run(serve(sys.argv[1], sys.argv[2], float(sys.argv[3])))

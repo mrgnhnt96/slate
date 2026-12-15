@@ -110,16 +110,6 @@ impl Kind {
         }
     }
 
-    /// What to leave out: `skip`, and on a real iPhone the screen read,
-    /// which slate can't do there yet.
-    fn skips(self, skip: &[String]) -> Vec<String> {
-        let mut skip = skip.to_vec();
-        if self == Kind::Iphone && !skip.iter().any(|each| each == "screen-read") {
-            skip.push("screen-read".into());
-        }
-        skip
-    }
-
     fn backend(self, device: &str) -> Box<dyn Touch> {
         match self {
             Kind::Android => Box::new(Android::new(Some(device.to_owned()), Box::new(System))),
@@ -355,7 +345,7 @@ pub fn os_taps(args: &OsTapsArgs) -> Result<(), Exit> {
         swipe_ms: args.swipe_ms,
         back_ms: kind.back_ms(),
         gap: Duration::from_millis(args.gap),
-        skip: kind.skips(&args.skip),
+        skip: args.skip.clone(),
     };
     let mut progress = |measure: &Measure| {
         eprintln!("  {}: p50 {} ms", measure.name, ms(measure.percentile(50.)));
@@ -475,8 +465,6 @@ mod tests {
         assert!(is_phone_udid(&"a1".repeat(20)));
         assert!(!is_phone_udid("82CEBEAA-1C06-47C1-9E2E-481C3C268E94"), "a simulator's");
         assert!(!is_phone_udid("emulator-5554"));
-        assert_eq!(Kind::Iphone.skips(&[]), ["screen-read"]);
-        assert_eq!(Kind::Simulator.skips(&["home".into()]), ["home"]);
     }
 
     #[test]
