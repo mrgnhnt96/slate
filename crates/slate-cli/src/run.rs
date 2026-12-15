@@ -65,12 +65,19 @@ pub enum Item {
         name: String,
         args: Vec<Expr>,
         code: String,
+        /// The variable its `return` goes in, for `let x = f()`.
+        bind: Option<String>,
     },
     /// A `.slate` block's lines, played as its flow says.
     Block {
         flow: Flow,
         code: String,
         lines: Vec<Line>,
+    },
+    /// `return`, in a function: it ends, giving the value.
+    Return {
+        value: Option<Expr>,
+        code: String,
     },
 }
 
@@ -81,7 +88,7 @@ impl Item {
             Item::Record { name, .. } => format!("record {name:?}"),
             Item::StopRecord(name) => format!("stop_record {name:?}"),
             Item::Value(eval) => eval.code.clone(),
-            Item::Call { code, .. } | Item::Block { code, .. } => code.clone(),
+            Item::Call { code, .. } | Item::Block { code, .. } | Item::Return { code, .. } => code.clone(),
         }
     }
 }
@@ -542,6 +549,7 @@ pub fn play<W: Write>(
                 baselines: &baselines,
                 recorder: &mut recorder,
                 scope: Scope::new(options.seed, &test.name, &test.path),
+                returned: None,
                 report: &mut report,
                 reporter,
                 context: Vec::new(),
@@ -656,6 +664,9 @@ struct Player<'p, 'r, W: Write> {
     baselines: &'p Baselines,
     recorder: &'p mut Recorder,
     scope: Scope,
+    /// Set by a `return` playing: the function's value, or none for a bare
+    /// `return`. The lines playing stop until the call takes it.
+    returned: Option<Option<Held>>,
     report: &'p mut TestReport,
     reporter: &'p mut Reporter<'r, W>,
     /// Where the lines playing are, put before each step: `try 2/3 › `.
@@ -727,6 +738,9 @@ impl<W: Write> Player<'_, '_, W> {
                     }
                 }
                 return Err((index, fail));
+            }
+            if self.returned.is_some() {
+                break;
             }
         }
         Ok(())
@@ -882,7 +896,8 @@ impl<W: Write> Player<'_, '_, W> {
             self.names.push(name);
         }
         let result = match &line.item {
-            Item::Call { name, args, code } => self.call(line, name, args, code),
+            Item::Call { name, args, code, bind } => self.call(line, name, args, code, bind.as_deref()),
+            Item::Return { value, .. } => self.give(line, value.as_ref()),
             Item::Block { flow, lines, .. } => self.block(line, flow, lines),
             _ => self.leaf(line),
         };
@@ -992,7 +1007,18 @@ impl<W: Write> Player<'_, '_, W> {
         self.scope.eval(expr, &mut tree)
     }
 
-    fn call(&mut self, line: &Line, name: &str, args: &[Expr], code: &str) -> Result<(), Fail> {
+    /// A `return` playing: the function's lines stop, and its call takes the
+    /// value.
+    fn give(&mut self, line: &Line, value: Option<&Expr>) -> Result<(), Fail> {
+        let value = match value.map(|expr| self.eval(expr)).transpose() {
+            Ok(value) => value,
+            Err(problem) => return Err(self.failed(line, problem)),
+        };
+        self.returned = Some(value);
+        Ok(())
+    }
+
+    fn call(&mut self, line: &Line, name: &str, args: &[Expr], code: &str, bind: Option<&str>) -> Result<(), Fail> {
         let test = self.test;
         let Some(function) = test.functions.get(name) else {
             return Err(self.failed(line, Problem::error(format!("{name} isn't a function of {}", test.file))));
@@ -1026,6 +1052,7 @@ impl<W: Write> Player<'_, '_, W> {
             Ok(()) => {
                 // Its lines are its own file's.
                 let caller_file = std::mem::replace(&mut self.from, function.from.clone());
+                self.returned = None;
                 let result = self.within(format!("{code} › "), &function.lines);
                 self.from = caller_file;
                 result
@@ -1036,7 +1063,20 @@ impl<W: Write> Player<'_, '_, W> {
             }
         };
         self.scope.swap_vars(caller);
-        result
+        let returned = self.returned.take();
+        result?;
+        if let Some(var) = bind {
+            match returned.flatten() {
+                Some(value) => self.scope.set(var, value),
+                None => {
+                    return Err(self.failed(
+                        line,
+                        Problem::error(format!("{name} returned nothing, so there's no value for {var}")),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn block(&mut self, line: &Line, flow: &Flow, lines: &[Line]) -> Result<(), Fail> {
@@ -1050,6 +1090,9 @@ impl<W: Write> Player<'_, '_, W> {
                     let context = format!("for {var} = {} › ", item.show());
                     self.scope.set(var, item);
                     self.within(context, lines)?;
+                    if self.returned.is_some() {
+                        break;
+                    }
                 }
                 Ok(())
             }
@@ -1257,7 +1300,7 @@ impl<W: Write> Player<'_, '_, W> {
                     Err(problem) => Err(problem),
                 }
             }
-            (None, Item::Call { .. } | Item::Block { .. }) => unreachable!("played by line()"),
+            (None, Item::Call { .. } | Item::Block { .. } | Item::Return { .. }) => unreachable!("played by line()"),
         };
         // A step that ends past a timeout fails it.
         let result = match (result, self.overdue()) {

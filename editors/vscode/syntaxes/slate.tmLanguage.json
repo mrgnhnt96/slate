@@ -172,7 +172,7 @@
           }
         },
         {
-          "match": "^\\s*(retry|timeout|precondition|check|setup)\\b",
+          "match": "^\\s*(retry|timeout|precondition|check|setup|return)\\b",
           "name": "keyword.control.slate"
         },
         {

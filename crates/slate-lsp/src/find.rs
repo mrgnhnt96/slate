@@ -68,6 +68,7 @@ const WORDS: &[&str] = &[
     "setup",
     "if",
     "else",
+    "return",
     "error",
     "in",
     "find",

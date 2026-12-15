@@ -315,6 +315,7 @@ pub(super) const TAKEN: &[&str] = &[
     "error",
     // What starts a line.
     "let",
+    "return",
     "click",
     "double",
     "triple",

@@ -250,6 +250,16 @@ pub struct Call {
     pub args: Vec<Expr>,
     /// The line's code, for reports.
     pub code: String,
+    /// `let name = f(...)`: the variable the function's `return` goes in.
+    pub bind: Option<String>,
+}
+
+/// `return value`, or `return` alone: a function ends, giving the value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Return {
+    pub value: Option<Expr>,
+    /// The line's code, for reports.
+    pub code: String,
 }
 
 /// Lines in a block, and what the block does with them.
@@ -377,6 +387,8 @@ pub enum Action {
     Call(Call),
     /// Lines in a block.
     Block(Block),
+    /// `return`, in a function.
+    Return(Return),
 }
 
 /// How a recording is saved.
@@ -605,12 +617,28 @@ fn read(
         reader.errors.push(reader.line_error(line, message));
     }
     file.functions.extend(imported);
+    for (name, error) in std::mem::take(&mut reader.valued) {
+        let gives =
+            file.functions.iter().find(|function| function.name == name).map(|function| gives_value(&function.lines));
+        if gives == Some(false) {
+            reader.errors.push(error);
+        }
+    }
     hooks.append(&mut file.hooks);
     file.hooks = hooks;
     file.names = reader.defs.refs.used();
     reader.errors.sort_by_key(|error| (error.line, error.column));
     reader.errors.dedup();
     (file, reader.defs, reader.errors)
+}
+
+/// Whether `lines` have a `return` with a value, in blocks too.
+fn gives_value(lines: &[Line]) -> bool {
+    lines.iter().any(|line| match &line.action {
+        Action::Return(Return { value, .. }) => value.is_some(),
+        Action::Block(block) => gives_value(&block.lines),
+        _ => false,
+    })
 }
 
 /// The calls in `lines`, in blocks too: each function's name and line.
@@ -684,6 +712,10 @@ struct Reader<'a> {
     lines: std::iter::Peekable<std::iter::Enumerate<std::str::Lines<'a>>>,
     errors: Vec<Error>,
     defs: Defs,
+    /// Hidden variables made for calls inside calls and `return f(...)`.
+    temps: usize,
+    /// Each call whose value a line takes, and the problem if it has none.
+    valued: Vec<(String, Error)>,
 }
 
 /// Where a test's or a function's lines are read.
@@ -692,6 +724,8 @@ struct Ctx {
     names: Names,
     /// In an `on error` block, where another can't go.
     handler: bool,
+    /// In a function, where `return` can go.
+    in_fn: bool,
 }
 
 /// The words that start a block in a test or a function.
@@ -699,7 +733,14 @@ const BLOCKS: &[&str] = &["for", "retry", "timeout", "on", "precondition", "chec
 
 impl<'a> Reader<'a> {
     fn new(text: &'a str, defs: Defs) -> Self {
-        Self { text, lines: text.lines().enumerate().peekable(), errors: Vec::new(), defs }
+        Self {
+            text,
+            lines: text.lines().enumerate().peekable(),
+            errors: Vec::new(),
+            defs,
+            temps: 0,
+            valued: Vec::new(),
+        }
     }
     /// A problem with a whole line, pointing where its code starts.
     fn line_error(&self, line: usize, message: String) -> Error {
@@ -816,7 +857,7 @@ impl<'a> Reader<'a> {
                 return None;
             }
         };
-        let lines = self.lines(line, "this test", &mut Ctx { names: Names::default(), handler: false });
+        let lines = self.lines(line, "this test", &mut Ctx { names: Names::default(), handler: false, in_fn: false });
         if let Err((line, message)) = statement::check_names(&lines) {
             self.errors.push(self.line_error(line, message));
         }
@@ -1071,7 +1112,7 @@ impl<'a> Reader<'a> {
             names.add("test");
         }
         let what = format!("this {} block", when.as_str());
-        let lines = self.lines(line, &what, &mut Ctx { names, handler: false });
+        let lines = self.lines(line, &what, &mut Ctx { names, handler: false, in_fn: false });
         if let Err((line, message)) = statement::check_names(&lines) {
             self.errors.push(self.line_error(line, message));
         }
@@ -1106,7 +1147,7 @@ impl<'a> Reader<'a> {
             }
             names.add(&param.name);
         }
-        let lines = self.lines(line, "this function", &mut Ctx { names, handler: false });
+        let lines = self.lines(line, "this function", &mut Ctx { names, handler: false, in_fn: true });
         if let Err((line, message)) = statement::check_names(&lines) {
             self.errors.push(self.line_error(line, message));
         }
@@ -1187,7 +1228,7 @@ impl<'a> Reader<'a> {
     }
 
     /// A line's actions: a call, or a statement.
-    fn statement(&self, cursor: &mut Cursor<'a>, ctx: &mut Ctx) -> Result<Vec<Action>, Error> {
+    fn statement(&mut self, cursor: &mut Cursor<'a>, ctx: &mut Ctx) -> Result<Vec<Action>, Error> {
         let at = cursor.here();
         if let Some(word) = cursor.peek_word() {
             cursor.eat(word);
@@ -1198,36 +1239,180 @@ impl<'a> Reader<'a> {
                     return Err(cursor
                         .error_at(name_at, format!("`{name}` is {what} ({line}); call the variable something else")));
                 }
+                if let Some(actions) = self.let_call(cursor, ctx)? {
+                    return Ok(actions);
+                }
+            } else if word == "return" {
+                return self.return_line(cursor, ctx);
             } else if cursor.next_is("(") && !defs::TAKEN.contains(&word) {
-                return Ok(vec![self.call(cursor, word, at, &ctx.names)?]);
+                let mut actions = Vec::new();
+                let call = self.call(cursor, word, at, &ctx.names, &mut actions)?;
+                cursor.end()?;
+                actions.push(Action::Call(call));
+                return Ok(actions);
             }
             cursor.rewind(at);
         }
-        statement::statement(cursor, &mut ctx.names)
+        statement::statement(cursor, &mut ctx.names).map_err(|error| self.misplaced_call(cursor, at, error))
     }
 
-    /// `name(value, ...)`, after the name.
-    fn call(&self, cursor: &mut Cursor<'a>, name: &str, at: usize, names: &Names) -> Result<Action, Error> {
+    /// `error`, unless the line has a call to a function in it: a call's
+    /// result can't go where only a value can.
+    fn misplaced_call(&self, cursor: &Cursor<'a>, at: usize, error: Error) -> Error {
+        let code = cursor.code();
+        let call = self.defs.functions.keys().find(|name| {
+            code.match_indices(name.as_str()).any(|(start, _)| {
+                code[start + name.len()..].starts_with('(')
+                    && !code[..start].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-')
+            })
+        });
+        match call {
+            Some(name) => cursor.error_at(at, format!("{name}(...) can't go here: a function's result can only be taken by a let, a call's argument or a return")),
+            None => error,
+        }
+    }
+
+    /// `name = f(value, ...)`, after `let`: the call, with the variable its
+    /// result goes in. None when the value isn't a call.
+    fn let_call(&mut self, cursor: &mut Cursor<'a>, ctx: &mut Ctx) -> Result<Option<Vec<Action>>, Error> {
+        let start = cursor.here();
+        let Some(name) = cursor.peek_word().map(str::to_owned) else {
+            return Ok(None);
+        };
+        cursor.eat(&name);
+        let named = cursor.eat_mark("=");
+        let at = cursor.here();
+        let function = cursor.peek_word().filter(|_| named);
+        let Some(function) = function.filter(|word| !defs::TAKEN.contains(word)) else {
+            cursor.rewind(start);
+            return Ok(None);
+        };
+        cursor.eat(function);
+        if !cursor.next_is("(") {
+            cursor.rewind(start);
+            return Ok(None);
+        }
+        if values::reserved(&name) {
+            return Err(
+                cursor.error_at(start, format!("{name} is the language's own; call the variable something else"))
+            );
+        }
+        let mut actions = Vec::new();
+        let result = self.call(cursor, function, at, &ctx.names, &mut actions).and_then(|call| {
+            Self::end_of_call(cursor)?;
+            Ok(call)
+        });
+        // Known from here even when the call has a problem, as a `let`'s is.
+        ctx.names.add(&name);
+        let mut call = result?;
+        self.takes_value(cursor, function, at);
+        call.bind = Some(name);
+        actions.push(Action::Call(call));
+        Ok(Some(actions))
+    }
+
+    /// `return`, `return value` or `return f(value, ...)`, after `return`.
+    fn return_line(&mut self, cursor: &mut Cursor<'a>, ctx: &mut Ctx) -> Result<Vec<Action>, Error> {
+        let at = cursor.here();
+        if !ctx.in_fn {
+            return Err(cursor.error_at(at, "return goes in a fn: it ends the function, giving its value".to_owned()));
+        }
+        let code = cursor.code().to_owned();
+        if cursor.at_end() {
+            return Ok(vec![Action::Return(Return { value: None, code })]);
+        }
+        let mut actions = Vec::new();
+        let value = match self.call_here(cursor, &ctx.names, &mut actions)? {
+            Some(temp) => Expr::Var(temp),
+            None => values::value(cursor, &ctx.names)?,
+        };
+        Self::end_of_call(cursor)?;
+        actions.push(Action::Return(Return { value: Some(value), code }));
+        Ok(actions)
+    }
+
+    /// A call where one can give its value: it's put in `actions`, and the
+    /// hidden variable its result goes in is given. None when what comes
+    /// next isn't a call.
+    fn call_here(
+        &mut self,
+        cursor: &mut Cursor<'a>,
+        names: &Names,
+        actions: &mut Vec<Action>,
+    ) -> Result<Option<String>, Error> {
+        let at = cursor.here();
+        let Some(word) = cursor.peek_word().filter(|word| !defs::TAKEN.contains(word)) else {
+            return Ok(None);
+        };
+        cursor.eat(word);
+        if !cursor.next_is("(") {
+            cursor.rewind(at);
+            return Ok(None);
+        }
+        let mut call = self.call(cursor, word, at, names, actions)?;
+        self.takes_value(cursor, word, at);
+        self.temps += 1;
+        let temp = format!("$call{}", self.temps);
+        call.bind = Some(temp.clone());
+        actions.push(Action::Call(call));
+        Ok(Some(temp))
+    }
+
+    /// The end of a line a call's value is taken on: no math after it.
+    fn end_of_call(cursor: &mut Cursor<'a>) -> Result<(), Error> {
+        if cursor.at_end() {
+            return Ok(());
+        }
+        Err(cursor.error("a function's result can't go in math, a stage or a check: take it with let first"))
+    }
+
+    /// Notes that `name`, called at `at`, must return a value: said at the
+    /// end of the file, when every function's lines are known.
+    fn takes_value(&mut self, cursor: &Cursor<'a>, name: &str, at: usize) {
+        let error = cursor.error_at(at, format!("{name} returns nothing, so there's no value to take from it"));
+        self.valued.push((name.to_owned(), error));
+    }
+
+    /// `name(value, ...)`, after the name, up to its `)`. A call in an
+    /// argument goes in `before`, its result a hidden variable.
+    fn call(
+        &mut self,
+        cursor: &mut Cursor<'a>,
+        name: &str,
+        at: usize,
+        names: &Names,
+        before: &mut Vec<Action>,
+    ) -> Result<Call, Error> {
         let Some(sig) = self.defs.functions.get(name) else {
             let mut known: Vec<&str> = self.defs.functions.keys().map(String::as_str).collect();
             known.sort_unstable();
             let known = if known.is_empty() { "none".to_owned() } else { known.join(", ") };
             return Err(cursor.error_at(at, format!("`{name}` isn't a function (there are: {known})")));
         };
+        let sig = sig.clone();
         cursor.expect_mark("(")?;
         let mut args = Vec::new();
         if !cursor.eat_mark(")") {
             loop {
-                args.push(values::value(cursor, names)?);
+                match self.call_here(cursor, names, before)? {
+                    Some(temp) => {
+                        if !cursor.peek_mark(",") && !cursor.peek_mark(")") {
+                            return Err(cursor.error(
+                                "a function's result can't go in math, a stage or a check: take it with let first",
+                            ));
+                        }
+                        args.push(Expr::Var(temp));
+                    }
+                    None => args.push(values::value(cursor, names)?),
+                }
                 if cursor.eat_mark(")") {
                     break;
                 }
                 cursor.expect_mark(",")?;
             }
         }
-        cursor.end()?;
         sig.check(name, args.len()).map_err(|problem| cursor.error_at(at, problem))?;
-        Ok(Action::Call(Call { name: name.to_owned(), args, code: cursor.code().to_owned() }))
+        Ok(Call { name: name.to_owned(), args, code: cursor.code().to_owned(), bind: None })
     }
 
     /// A block: its first line, then its lines up to its `}`.
@@ -1280,7 +1465,7 @@ impl<'a> Reader<'a> {
         let (mut flow, mut branch_code, mut at) = (first, code.clone(), start);
         loop {
             let what = if at == start { "this if block".to_owned() } else { format!("the {branch_code} block") };
-            let mut inner = Ctx { names: ctx.names.clone(), handler: ctx.handler };
+            let mut inner = Ctx { names: ctx.names.clone(), handler: ctx.handler, in_fn: ctx.in_fn };
             let (lines, closer) = self.lines_until(at, &what, &mut inner, true);
             let last = flow == Flow::Branch(None);
             branches.push(Line { action: Action::Block(Block { flow, code: branch_code, lines }), line: at });
