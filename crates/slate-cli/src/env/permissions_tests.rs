@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::env::{EnvFile, FreshInstall, Table};
+use crate::env::{EnvFile, FreshInstall, RecordApp, Table};
 use crate::fake::{self, Fake, Reply};
 use crate::report::Code;
 use crate::touch::fake as touches;
@@ -157,6 +157,7 @@ fn below_its_api_level_an_android_permission_is_granted_from_install() {
 fn the_simulator_resets_what_simctl_privacy_has_and_needs_a_reinstall_for_the_rest() {
     let now = read(&[
         (Camera, "granted"),
+        (Bluetooth, "granted"),
         (Photos, "granted"),
         (Notifications, "not-asked"),
         (Location, "not-asked"),
@@ -167,6 +168,7 @@ fn the_simulator_resets_what_simctl_privacy_has_and_needs_a_reinstall_for_the_re
         &simulator(),
         &wanted(&[
             (Camera, NotAsked),
+            (Bluetooth, NotAsked),
             (Photos, Limited),
             (Notifications, Provisional),
             (Location, Denied),
@@ -175,7 +177,8 @@ fn the_simulator_resets_what_simctl_privacy_has_and_needs_a_reinstall_for_the_re
         ]),
         &now,
     );
-    assert_eq!(plan[&Camera], Route::Reinstall("simctl privacy has no camera service to reset it".into()));
+    assert_eq!(plan[&Camera], moves(true, Then::Nothing));
+    assert_eq!(plan[&Bluetooth], Route::Reinstall("simctl privacy has no bluetooth service to reset it".into()));
     assert_eq!(plan[&Photos], moves(true, Then::Ask(Answer::Limit)));
     assert_eq!(plan[&Notifications], moves(false, Then::Ask(Answer::Provisional)));
     assert_eq!(plan[&Location], moves(false, Then::Ask(Answer::Deny)));
@@ -262,7 +265,11 @@ fn ios_and_the_mac_reset_with_their_own_tools() {
         lines(reset_commands(&simulator(), Photos, Then::Ask(Answer::Limit), &Read::default())),
         [format!("xcrun simctl privacy {UDID} reset photos com.example.app")]
     );
-    assert!(reset_commands(&simulator(), Camera, Then::Nothing, &Read::default()).is_empty());
+    assert_eq!(
+        lines(reset_commands(&simulator(), Camera, Then::Nothing, &Read::default())),
+        [format!("xcrun simctl privacy {UDID} reset camera com.example.app")]
+    );
+    assert!(reset_commands(&simulator(), Notifications, Then::Nothing, &Read::default()).is_empty());
     let mac = Target::Mac { bundle: "com.example.app".into() };
     assert_eq!(
         lines(reset_commands(&mac, Contacts, Then::Nothing, &Read::default())),
@@ -485,11 +492,11 @@ fn android_setup_resets_with_pm_relaunches_asks_and_records_what_it_reached() {
 fn simulator_setup_resets_photos_asks_and_says_what_needs_a_reinstall() {
     let env = env(
         "{ simulator = \"iPhone 16\" }",
-        "{ camera = \"not-asked\", photos = \"denied\", notifications = \"provisional\" }",
+        "{ bluetooth = \"not-asked\", photos = \"denied\", notifications = \"provisional\" }",
         "never",
     );
     let states = Arc::new(Mutex::new(json!({
-        "camera": {"state": "granted"},
+        "bluetooth": {"state": "granted"},
         "photos": {"state": "granted"},
         "notifications": {"state": "not-asked"}
     })));
@@ -558,16 +565,16 @@ fn simulator_setup_resets_photos_asks_and_says_what_needs_a_reinstall() {
     assert_eq!(
         record.not_applied,
         [NotApplied {
-            permission: Camera,
+            permission: Bluetooth,
             wanted: NotAsked,
             state: "granted".into(),
-            reason: "simctl privacy has no camera service to reset it, and reinstall is never".into()
+            reason: "simctl privacy has no bluetooth service to reset it, and reinstall is never".into()
         }]
     );
     assert_eq!(
         crate::env::stop_message("setup", &record, &record.differences(&env, &env.device.value)),
-        "env setup: not applied, so no test ran:\n  camera: wanted not-asked, is granted: simctl privacy has no camera \
-         service to reset it, and reinstall is never"
+        "env setup: not applied, so no test ran:\n  bluetooth: wanted not-asked, is granted: simctl privacy has no \
+         bluetooth service to reset it, and reinstall is never"
     );
 }
 

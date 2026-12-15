@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Value, json};
 use slate::wire::{ENV_PORT, ENV_TOKEN};
 
-use super::{Applied, Environment, NotApplied, Permission, Record, RecordApp, Reinstall, State};
+use super::{Applied, Environment, NotApplied, Permission, Record, Reinstall, State};
 use crate::client::{Client, Failure};
 use crate::connect::{Connection, Link, Tools};
 use crate::report::Exit;
@@ -232,15 +232,17 @@ pub fn android_name(permission: Permission, api: u32) -> Option<&'static str> {
 /// Location's coarse half, which the app asks for beside the fine one.
 const COARSE: &str = "android.permission.ACCESS_COARSE_LOCATION";
 
-/// `simctl privacy`'s service for `permission`, when it has one.
+/// `simctl privacy`'s service for `permission`, when it has one. Its help
+/// doesn't list `camera`, but it resets it.
 pub fn simctl_service(permission: Permission) -> Option<&'static str> {
     match permission {
+        Permission::Camera => Some("camera"),
         Permission::Photos => Some("photos"),
         Permission::Location => Some("location"),
         Permission::Contacts => Some("contacts"),
         Permission::Calendar => Some("calendar"),
         Permission::Microphone => Some("microphone"),
-        Permission::Camera | Permission::Notifications | Permission::Bluetooth => None,
+        Permission::Notifications | Permission::Bluetooth => None,
     }
 }
 
@@ -386,10 +388,6 @@ pub fn labels(target: &Target, permission: Permission, answer: Answer) -> &'stat
         (_, Answer::Provisional) => &[],
     }
 }
-
-/// What closes the photo picker iOS opens after the limit choice, picking
-/// nothing.
-const PICKER_CLOSE: &[&str] = &["Done", "Cancel"];
 
 /// A tool and its arguments.
 pub type Command = (&'static str, Vec<String>);
@@ -617,11 +615,20 @@ impl Setup<'_> {
             thread::spawn(move || client.request_permission(&body))
         };
         let tapped = tap_os_any(touch, labels(&self.target, permission, answer), PROMPT_TIMEOUT, self.settle)
-            .and_then(|label| match answer {
-                Answer::Limit => tap_os_any(touch, PICKER_CLOSE, PROMPT_TIMEOUT, self.settle).map(|_| label),
-                _ => Ok(label),
-            })
             .map_err(|problem| format!("answering the prompt: {}", problem.message));
+        if answer == Answer::Limit
+            && let Ok(label) = &tapped
+        {
+            // iOS opens a photo picker after the limit choice, and answers
+            // the app's request only once it's closed. The picker runs in a
+            // process of its own, whose buttons the OS's screen read doesn't
+            // list, so it can't be closed by a label: relaunching the app
+            // closes it with nothing picked, and ends the request with it.
+            let relaunched = self.launch();
+            let _ = asking.join();
+            relaunched.map_err(|exit| format!("closing the photo picker by relaunching the app: {}", exit.message))?;
+            return Ok(format!("app request, tapped {label}, closed the picker by relaunching the app"));
+        }
         let asked = asking.join().unwrap_or_else(|_| Err(Failure::Unreachable("the request's thread panicked".into())));
         let label = tapped?;
         asked.map_err(self::asked)?;
@@ -726,6 +733,11 @@ pub fn ensure(env: &Environment, connection: &Connection, path: &std::path::Path
         port: connection.port,
         settle: slate::steps::OS_SETTLE,
     };
+    if ready.installed {
+        // Installing over the app stops it.
+        let device_port = super::reinstall::device_port(&connection.link, "installing the build")?;
+        super::reinstall::launch(&mut setup, &connection.link, device_port)?;
+    }
     let keep = super::reinstall::keep_dir(path);
     let record = super::reinstall::permissions(&mut setup, base, ready.installed, &connection.link, &keep)?;
     record.write(path).map_err(Exit::config)?;

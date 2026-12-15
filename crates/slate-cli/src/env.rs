@@ -898,7 +898,9 @@ mod tests {
             written: "2026-12-15T14:02:11Z".into(),
             fresh_install: Some(FreshInstall {
                 installed: "2026-12-15T14:01:40Z".into(),
-                reason: Some("camera wanted not-asked: simctl privacy has no camera service to reset it".into()),
+                reason: Some(
+                    "notifications wanted provisional: simctl privacy has no notifications service to reset it".into(),
+                ),
                 used_by: None,
             }),
             keychain: Some("kept".into()),
@@ -923,13 +925,14 @@ mod tests {
           "written": "2026-12-15T14:02:11Z",
           "fresh_install": {
             "installed": "2026-12-15T14:01:40Z",
-            "reason": "camera wanted not-asked: simctl privacy has no camera service to reset it",
+            "reason": "notifications wanted provisional: simctl privacy has no notifications service to reset it",
             "used_by": null
           },
           "keychain": "kept",
           "permissions": {
             "camera": { "wanted": "not-asked", "state": "not-asked", "how": "reinstall" },
-            "photos": { "wanted": "limited", "state": "limited", "how": "app request, tapped Limit Access…" }
+            "notifications": { "wanted": "provisional", "state": "provisional", "how": "reinstall, app request" },
+            "photos": { "wanted": "limited", "state": "limited", "how": "reinstall, app request, tapped Limit Access…, closed the picker by relaunching the app" }
           },
           "not_applied": []
         }"#;
@@ -937,7 +940,7 @@ mod tests {
         assert_eq!(read.device, Device::Simulator("10C58C88".into()));
         assert_eq!(read.permissions[&Permission::Photos].wanted, State::Limited);
         assert_eq!(read.fresh(), Fresh::Unused);
-        assert!(read.fresh_install.as_ref().unwrap().reason.as_ref().unwrap().starts_with("camera wanted"));
+        assert!(read.fresh_install.as_ref().unwrap().reason.as_ref().unwrap().starts_with("notifications wanted"));
         let dir = tempfile::tempdir().unwrap();
         let path = record_path(dir.path(), &Device::Mac, "com.x/y");
         assert!(path.ends_with("environments/mac/com.x_y.json"), "{}", path.display());
