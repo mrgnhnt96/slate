@@ -196,6 +196,20 @@ mod tests {
     }
 
     #[test]
+    fn http_requests_read_and_a_wrong_one_is_pointed_at() {
+        let ok = "test \"t\" {\n  let u = {a: 1}\n  let r = http post \"https://api.test/u/${u.a}\" headers { \"X-Key\": u.a } \
+                  body u timeout 5s\n  let s = r.status\n  let d = http delete \"http://localhost:8080\"\n}\n";
+        assert!(diagnose(ok).is_empty(), "{:?}", diagnose(ok));
+        let found = diagnose("test \"t\" {\n  let r = http fetch \"https://api.test\"\n}\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.contains("get, post, put, patch or delete"), "{found:?}");
+        let bare = diagnose("test \"t\" {\n  let r = http get \"api.test\"\n}\n");
+        assert!(bare[0].message.contains("https://"), "{bare:?}");
+        let twice = diagnose("test \"t\" {\n  let r = http get \"http://x\" timeout 1s timeout 2s\n}\n");
+        assert!(twice[0].message.contains("once"), "{twice:?}");
+    }
+
+    #[test]
     fn imports_are_read_from_the_file_s_folder_the_editor_s_text_first() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("slate.toml"), "").unwrap();

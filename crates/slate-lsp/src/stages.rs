@@ -46,6 +46,11 @@ masked.";
 pub const SAVE: &str = "**save value to \"name.json\"**: writes the value to a file in the run folder, listed in the \
 report. `.json` for any value, `.csv` for a list of records, `.txt` for text or a list of text. A name's `${…}` is made \
 file-safe, as a shot's. Secrets are masked.";
+pub const HTTP: &str = "**http get|post|put|patch|delete \"url\"**: sends a request and gives `{ status, headers, body }`. \
+After the URL: `headers { Name: value }`, `body value` (records and lists as JSON, text as it is), `timeout 10s` (30 s by \
+default, 10 m at most). A reply that says it's JSON is read as JSON. Any status is a reply, redirects too; only no reply \
+stops the test. `${…}` in the URL's path and query is percent-encoded. Secrets sent or got (auth headers, tokens, \
+passwords) are `***` in reports.";
 
 pub const NULL: &str = "**null**: no value, as JSON has it. It equals only `null`, is empty, joins into text as nothing \
                         and is written back to JSON as `null`.";
