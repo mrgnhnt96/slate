@@ -1,0 +1,92 @@
+# Environments for the slate_flutter example on an Android emulator: each
+# sets the example's permissions before the first test of
+# permissions.slate. Build the example first, from its folder:
+#
+#   flutter build apk --debug
+#   slate connect --android dev.slate.slate_flutter_example --serial emulator-5554 --as android
+#   slate drive --env start --to android --steps permissions.slate --out run
+#
+# Setup reads each permission with GET /permissions and dumpsys, moves the
+# ones that differ with pm, has the app ask for the ones that go forward
+# from not-asked and taps the prompt. From API 30 Android reaches every
+# state without a reinstall. Another emulator's serial goes in slate.local.toml:
+#
+#   [env.start]
+#   device = { android = "emulator-5556" }
+
+# The camera allowed through the app's own request, notifications refused
+# for good and location never asked. Notifications ask from API 33; below
+# it they're granted from install, and setup stops naming them: use
+# start-api32 there. The example's button asks for notifications from
+# API 33, so start provides notifications-denied.
+[env.start]
+device = { android = "emulator-5554" }
+app = "dev.slate.slate_flutter_example"
+build = "../build/app/outputs/flutter-apk/app-debug.apk"
+permissions = { camera = "granted", notifications = "denied", location = "not-asked" }
+provides = ["notifications-denied"]
+
+[env.start-api32]
+device = { android = "emulator-5554" }
+app = "dev.slate.slate_flutter_example"
+build = "../build/app/outputs/flutter-apk/app-debug.apk"
+permissions = { camera = "granted", notifications = "granted", location = "not-asked" }
+provides = ["camera-granted"]
+
+# Each permission flipped from start's: no reinstall. From API 30 pm
+# moves every state with no prompt. Below it pm can't set or clear the
+# user's flags, so a grant the user never answered is revoked, denied is
+# reached by asking twice and tapping "Deny", then "Deny & don't ask
+# again", and granted from denied with pm grant.
+[env.flipped]
+device = { android = "emulator-5554" }
+app = "dev.slate.slate_flutter_example"
+permissions = { camera = "denied", location = "granted" }
+provides = ["camera-denied"]
+
+[env.regranted]
+device = { android = "emulator-5554" }
+app = "dev.slate.slate_flutter_example"
+permissions = { camera = "granted", location = "denied" }
+provides = ["camera-granted"]
+
+# Below API 30, not-asked after the user answered takes a reinstall, which
+# unasked doesn't allow: setup stops before the first test, naming it.
+# unasked-reinstall allows it.
+[env.unasked]
+device = { android = "emulator-5554" }
+app = "dev.slate.slate_flutter_example"
+permissions = { camera = "not-asked", location = "not-asked" }
+provides = ["camera-unasked"]
+
+[env.unasked-reinstall]
+device = { android = "emulator-5554" }
+app = "dev.slate.slate_flutter_example"
+permissions = { camera = "not-asked", location = "not-asked" }
+reinstall = "if-needed"
+provides = ["camera-unasked"]
+
+# Contacts, which the example doesn't declare: refused, naming the entry
+# to add, before anything is asked.
+[env.contacts]
+device = { android = "emulator-5554" }
+app = "dev.slate.slate_flutter_example"
+permissions = { contacts = "granted" }
+
+# The example built without its camera entry (see android/app/build.gradle.kts):
+# installed over the app, then refused, naming the entry, before anything is
+# asked.
+[env.undeclared]
+device = { android = "emulator-5554" }
+app = "dev.slate.slate_flutter_example"
+build = "../build/undeclared/app-debug.apk"
+permissions = { camera = "granted" }
+
+# Another device than the connection's: stops before anything plays.
+[env.other-serial]
+device = { android = "emulator-5556" }
+app = "dev.slate.slate_flutter_example"
+
+[env.simulator]
+device = { simulator = "iPhone 16" }
+app = "dev.slate.slate_flutter_example"

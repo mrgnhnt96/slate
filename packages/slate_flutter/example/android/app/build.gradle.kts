@@ -29,6 +29,12 @@ android {
         versionName = flutter.versionName
     }
 
+    // SLATE_EXAMPLE_UNDECLARED=1 flutter build apk --debug builds the example
+    // without its camera entry, for android-env's undeclared environment.
+    if (System.getenv("SLATE_EXAMPLE_UNDECLARED") != null) {
+        sourceSets.getByName("debug").manifest.srcFile("src/undeclared/AndroidManifest.xml")
+    }
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.
