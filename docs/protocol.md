@@ -131,6 +131,8 @@ scripts/ios-sim-release.sh --simulator <device>     # from the repo root
 slate connect --simulator dev.slate.slateFlutterExample --device <device>
 ```
 
+For another app, `--project <dir>` builds that Flutter project instead, with its own build flags after `--` (`-- --flavor dev --dart-define=...`), and `--app <Runner.app or .ipa>` converts a release build for iPhone the app already has.
+
 The converted app is launched like any other: `slate connect` passes the token and port the same way, and `GET /info` answers `"mode": "release"`. A Flutter release build on iOS logs `print` only to the unified log, not to stdout, so its `slate:` line shows in `xcrun simctl spawn <device> log show --predicate 'eventMessage CONTAINS "slate: "'`. See [Limits](#limits) for what the conversion needs.
 
 ### macOS
@@ -506,7 +508,7 @@ So the launch environment reaches a store-signed app. The same launch of Clock T
 
 ## Limits
 
-- **Release on the iOS simulator is a converted iPhone build.** Flutter builds no release or profile apps for the simulator, and the release engine's simulator slice can't run release (AOT) Dart code. [`scripts/ios-sim-release.sh`](../scripts/ios-sim-release.sh) builds the example for iPhone in release, relabels each binary for the simulator, and adds a small framework that gives Impeller the simulator builds of the engine's shaders. Its header says why each step is needed. It needs an Apple silicon Mac and a simulator that runs arm64 apps, and it pairs shader libraries by engine revision, so a new Flutter release may need it updated. Profile builds aren't converted.
+- **Release on the iOS simulator is a converted iPhone build.** Flutter builds no release or profile apps for the simulator, and the release engine's simulator slice can't run release (AOT) Dart code. [`scripts/ios-sim-release.sh`](../scripts/ios-sim-release.sh) builds the example (or the app named with `--project` or `--app`) for iPhone in release, relabels each binary for the simulator, gives the app and its extensions keychain entitlements the way Xcode's simulator builds carry them, and adds a small framework that gives Impeller the simulator builds of the engine's shaders. Its header says why each step is needed. It needs an Apple silicon Mac and a simulator that runs arm64 apps, and it pairs shader libraries by engine revision, so a new Flutter release may need it updated. Profile builds aren't converted.
 - **iOS devices over USB only.** `iproxy -n` connects to a phone over Wi-Fi, but it hasn't been checked that this reaches the phone's loopback rather than its Wi-Fi address, which the server doesn't answer on.
 - **Sandboxed Mac apps.** A Mac app in the App Sandbox, which every Mac App Store app is, can't listen without the `com.apple.security.network.server` entitlement. Flutter's macOS template has it only in `DebugProfile.entitlements`, so a release Flutter Mac app can't serve without a change this design rules out. Flutter on macOS isn't a target; GPUI apps aren't sandboxed.
 - **A process on the same Mac.** On macOS any process running as the same user can launch an app with a token of its own and drive it, as it can already run the app's binary. The token keeps other users' processes and other apps' requests out, not the user's own programs.
