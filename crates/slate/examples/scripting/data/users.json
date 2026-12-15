@@ -1,0 +1,5 @@
+[
+  {"id": 1, "first name": "Ann", "email": "ann@example.com", "age": 34, "tags": ["admin", "red"], "nick": "Annie"},
+  {"id": 2, "first name": "Bo", "email": "bo@example.com", "age": 27, "tags": ["blue"], "nick": null},
+  {"id": 3, "first name": "Cy", "email": "cy@example.com", "age": 41, "tags": ["red", "green"]}
+]
