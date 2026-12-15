@@ -487,6 +487,18 @@ test "sending" {
 - A step of an imported function reports its own file's line: `line 6 of lib/mail.slate` in `--format verbose`, and a `file` beside `line` in `ndjson` and `report.json`. Breakpoints set in an imported file stop there.
 - `slate check` takes a file of definitions with no tests as fine: `✓ lib/mail.slate (no tests: a file others import, 2 functions)`.
 
+One test file can drive two apps whose ids differ when an import picks each app's names by a variable. [`examples/both/counter.slate`](crates/slate/examples/both/counter.slate) imports `apps/${app}.slate`, and [`apps/hello.slate`](crates/slate/examples/both/apps/hello.slate) and [`apps/flutter.slate`](crates/slate/examples/both/apps/flutter.slate) alias the same names (`add`, `counter`, `field`, `toggle`, `rows`, …) to the hello example's nodes and the Flutter example's. The same four tests then run against the GPUI app and the Flutter app:
+
+```sh
+slate drive --config crates/slate/examples/both/slate.toml --steps crates/slate/examples/both/counter.slate \
+  --var app=hello --size 1024x640 --out run/hello -- target/release/examples/hello
+slate connect --simulator dev.slate.slateFlutterExample --device <udid> --as sim
+slate drive --to sim --config crates/slate/examples/both/slate.toml --steps crates/slate/examples/both/counter.slate \
+  --var app=flutter --out run/flutter
+```
+
+For the Flutter example in release, install it first with `scripts/ios-sim-release.sh --simulator <udid>` (Flutter builds no release apps for the simulator); the same `connect` then reaches the release build, launched with a token.
+
 Before and after blocks play lines around tests. A file has at most one of each kind, at the top level:
 
 ```text
