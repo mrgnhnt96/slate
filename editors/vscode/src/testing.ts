@@ -1,6 +1,8 @@
 // .slate tests in the Test Explorer: each file an item, each `test` block a
 // test in it. Run plays them with `slate drive --format ndjson`; Debug
-// plays one through the debugger, its breakpoints set.
+// plays one through the debugger, its breakpoints set. A data-driven test's
+// rows only exist once its data is read, as the run starts: each comes back
+// as a child of the test's item, which takes the worst of their outcomes.
 
 import { spawn } from 'node:child_process';
 import * as path from 'node:path';
@@ -8,7 +10,7 @@ import * as vscode from 'vscode';
 
 import { hearDebugRun } from './debug';
 import { findTests } from './discover';
-import { Happened, RunReader, describe, driveArgs } from './run';
+import { Happened, RowsOutcome, RunReader, describe, driveArgs, placeOf } from './run';
 
 const EXCLUDE = '**/{node_modules,target,.git}/**';
 
@@ -28,7 +30,8 @@ export function registerTests(context: vscode.ExtensionContext): void {
       const item = controller.createTestItem(`${uri.toString()}#${test.name}`, test.name, uri);
       item.range = new vscode.Range(test.line, 0, test.endLine, 0);
       item.tags = test.tags.map((tag) => new vscode.TestTag(tag));
-      item.description = test.tags.map((tag) => `@${tag}`).join(' ') || undefined;
+      const rows = test.rows ? `for ${test.rows.row} in ${test.rows.over}` : '';
+      item.description = [...test.tags.map((tag) => `@${tag}`), rows].join(' ').trim() || undefined;
       file.children.add(item);
     }
     controller.items.add(file);
@@ -128,7 +131,7 @@ async function run(
       to: settings.get<string>('drive.to') || undefined,
     });
     testRun.appendOutput(`$ ${slate} ${args.join(' ')}\r\n`);
-    const results = new Results(testRun, all, uri);
+    const results = new Results(controller, testRun, all, uri);
     const code = await new Promise<number | null>((resolve) => {
       const child = spawn(slate, args, { cwd: folder?.uri.fsPath ?? path.dirname(uri.fsPath), stdio: 'pipe' });
       const reader = new RunReader();
@@ -147,6 +150,7 @@ async function run(
       });
       child.on('close', (exit) => {
         reader.end().forEach((happened) => results.hear(happened));
+        results.finish();
         cancel.dispose();
         resolve(exit);
       });
@@ -182,7 +186,7 @@ async function debug(
   const uri = file.uri!;
   const testRun = controller.createTestRun(request);
   const all = children(file);
-  const results = new Results(testRun, all, uri);
+  const results = new Results(controller, testRun, all, uri);
   // slate's -t takes one name, or a part of several: the debugger runs one.
   const test = tests.length === 1 ? tests[0].label : undefined;
   if (tests.length > 1) {
@@ -215,6 +219,7 @@ async function debug(
     token.onCancellationRequested(() => void vscode.debug.stopDebugging());
   });
   listening.dispose();
+  results.finish();
   testRun.end();
 }
 
@@ -228,8 +233,13 @@ function children(file: vscode.TestItem): vscode.TestItem[] {
 class Results {
   readonly done = new Set<vscode.TestItem>();
   stderr = '';
+  /** The rows the run has started, by their names. */
+  private readonly rows = new Map<string, vscode.TestItem>();
+  /** Each data-driven test's rows' outcomes so far. */
+  private readonly outcomes = new Map<vscode.TestItem, RowsOutcome>();
 
   constructor(
+    private readonly controller: vscode.TestController,
     private readonly run: vscode.TestRun,
     private readonly tests: vscode.TestItem[],
     private readonly uri: vscode.Uri,
@@ -237,7 +247,7 @@ class Results {
 
   hear(happened: Happened): void {
     const said = describe(happened);
-    const test = 'test' in happened ? this.tests.find((item) => item.label === happened.test) : undefined;
+    const test = 'test' in happened ? this.item(happened) : undefined;
     if (said !== undefined && happened.kind !== 'paused') {
       this.run.appendOutput(`${said.replace(/\r?\n/g, '\r\n')}\r\n`, undefined, test);
     }
@@ -246,10 +256,18 @@ class Results {
     }
     switch (happened.kind) {
       case 'started':
+        if (test.parent && this.outcomes.has(test.parent)) {
+          this.run.started(test.parent);
+        }
         this.run.started(test);
         break;
       case 'ended': {
         this.done.add(test);
+        const outcome = test.parent ? this.outcomes.get(test.parent) : undefined;
+        if (outcome && test.parent) {
+          outcome.add(test.label, happened.status, happened.durationMs);
+          this.done.add(test.parent);
+        }
         const problem = happened.problem;
         const message = problem
           ? problem.expected !== undefined && problem.actual !== undefined
@@ -259,21 +277,56 @@ class Results {
         if (happened.line !== undefined) {
           message.location = new vscode.Location(this.uri, new vscode.Position(happened.line - 1, 0));
         }
-        switch (happened.status) {
-          case 'passed':
-            this.run.passed(test, happened.durationMs);
-            break;
-          case 'failed':
-            this.run.failed(test, message, happened.durationMs);
-            break;
-          case 'skipped':
-            this.run.skipped(test);
-            break;
-          default:
-            this.run.errored(test, message, happened.durationMs);
-        }
+        this.mark(test, happened.status, message, happened.durationMs);
         break;
       }
+    }
+  }
+
+  /** Marks each data-driven test by its rows, once the run is over. */
+  finish(): void {
+    for (const [test, outcome] of this.outcomes) {
+      this.mark(test, outcome.status, new vscode.TestMessage(outcome.message), outcome.durationMs);
+    }
+    this.outcomes.clear();
+  }
+
+  /** The item an event is about: a test's own, or a row's, made as the row starts. */
+  private item(happened: { kind: string; test: string; template?: string }): vscode.TestItem | undefined {
+    const row = this.rows.get(happened.test);
+    if (row) {
+      return row;
+    }
+    const place = placeOf(happened, this.tests.map((test) => test.label));
+    const test = place && this.tests.find((item) => item.label === place.test);
+    if (!test || place?.row === undefined || happened.kind !== 'started') {
+      return place?.row === undefined ? test : undefined;
+    }
+    if (!this.outcomes.has(test)) {
+      // A run reads the data afresh: last run's rows go.
+      test.children.replace([]);
+      this.outcomes.set(test, new RowsOutcome());
+    }
+    const made = this.controller.createTestItem(`${test.id}/${place.row}`, place.row, test.uri);
+    made.range = test.range;
+    test.children.add(made);
+    this.rows.set(place.row, made);
+    return made;
+  }
+
+  private mark(test: vscode.TestItem, status: string, message: vscode.TestMessage, durationMs: number): void {
+    switch (status) {
+      case 'passed':
+        this.run.passed(test, durationMs);
+        break;
+      case 'failed':
+        this.run.failed(test, message, durationMs);
+        break;
+      case 'skipped':
+        this.run.skipped(test);
+        break;
+      default:
+        this.run.errored(test, message, durationMs);
     }
   }
 }

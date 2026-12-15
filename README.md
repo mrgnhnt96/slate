@@ -396,6 +396,27 @@ A [run variable](#a-project-file-app-instances-and-parallel-runs) is filled in f
 
 A line with values in it reads the tree as it plays, so it needs the app's server: a test with one doesn't play in an app that doesn't serve. A plain check, or `type` and `set` with written-out text or a number, still does.
 
+#### One test per row of data
+
+`for row in <value>` after a test's name (and its tags) makes it a test for each item of a list: each row is a test of its own, with its own name, report entry and place in a `--parallel` run, and `row` is that item in its lines. `${…}` in the name names each row from its item:
+
+```text
+test "signs in as ${u.name}" @smoke for u in file json "fixtures/users.json" {
+  type "${u.email}" into #email
+  tap #sign-in
+  expect text(#greeting) == "Hi ${u.name}"
+}
+```
+
+With `[{name: "Ann", …}, {name: "Bo", …}]` in the file, that's two tests, `signs in as Ann` and `signs in as Bo`. A name with no `${…}` gets the row's place, from 0: `test "checkout" for n in 1..3` is `checkout [0]`, `checkout [1]` and `checkout [2]`.
+
+- The value is a list, a range, `file json` or `csv`, `shell json` or `csv`, or anything worked out from those (`shell text "ls fixtures" | lines`); a [run variable](#a-project-file-app-instances-and-parallel-runs) fills in as it does anywhere. It is worked out once per run, before any test plays and before an app starts, so a command runs once, and the value can't read the app's tree (`text(#…)`, `find`, a selector) or a `before all` block's values, which aren't set yet: either is a problem in the file. The test's lines see both the row and those values. Only the tests the run picks are worked out: a test that `--tags` or `--exclude-tags` leaves out never runs its command.
+- A value that isn't a list, an empty list, a command or file that fails, or a `${…}` that doesn't work out for a row stops the run before anything plays (exit 2), naming the test's line.
+- Its tags go on every row. `-t` picks a row by its name (`-t "as Bo"`) or every row by the name as written (`-t 'as ${u.name}'`).
+- Each row's name is made file-safe, like a shot's name, and two rows of a test can't share one: give the name something that tells them apart, like `${u.id}`. A row named like a test in another file gets `-2` after its name, as any test does.
+- The row's name is the test's own inside it, so `${test.name}` in a `before each` or `after each` hook is the row's. `report.json` and the `ndjson` events give each row's `template`, the name as written.
+- `slate check` reads the line without running anything. In VS Code the test explorer shows the test once, and a run puts each row under it.
+
 Every run says its seed first (`seed 440762228 (replay with --seed 440762228)`), and keeps it in `report.json`; `--seed 440762228` makes every `random` pick (and every `uuid`) the same as in that run; `now` is the clock, so it isn't replayed. Each test's picks come from the seed and the test's name, so they don't change when tests around it do.
 
 [`hello.values.slate`](crates/slate/examples/hello.values.slate) drives the hello example with values:

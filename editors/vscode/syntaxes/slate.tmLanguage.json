@@ -54,16 +54,34 @@
           ]
         },
         {
-          "match": "^\\s*(test)\\s+(\"(?:[^\"\\\\]|\\\\.)*\")((?:\\s+@[\\w-]+)*)",
+          "match": "^\\s*(test)\\s+(\"(?:[^\"\\\\]|\\\\.)*\")((?:\\s+@[\\w-]+)*)(?:\\s+(for)\\s+([A-Za-z_]\\w*)\\s+(in)\\b)?",
           "captures": {
             "1": {
               "name": "keyword.other.test.slate"
             },
             "2": {
-              "name": "string.quoted.double.slate entity.name.function.test.slate"
+              "name": "string.quoted.double.slate entity.name.function.test.slate",
+              "patterns": [
+                {
+                  "match": "\\\\.",
+                  "name": "constant.character.escape.slate"
+                },
+                {
+                  "include": "#interpolation"
+                }
+              ]
             },
             "3": {
               "name": "entity.name.tag.slate"
+            },
+            "4": {
+              "name": "keyword.control.loop.slate"
+            },
+            "5": {
+              "name": "variable.other.slate"
+            },
+            "6": {
+              "name": "keyword.control.loop.slate"
             }
           }
         },
