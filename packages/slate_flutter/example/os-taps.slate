@@ -1,0 +1,33 @@
+// Touches the phone's OS sends, not the app's server: real taps, long
+// presses and swipes from `adb shell input` on Android. The app's server
+// does no click or drag, so those go to the OS without `like a finger`.
+//
+//   slate connect --android dev.slate.slate_flutter_example --as phone
+//   slate drive --to phone --steps packages/slate_flutter/example/os-taps.slate --out run
+
+test "taps, long presses and swipes like a finger" @phone {
+  wait for #add within 10s
+  expect text(#count) == "Count: 0"
+
+  tap #add like a finger
+  wait for text(#count) == "Count: 1" within 3s
+  double click #add like a finger
+  wait for text(#count) == "Count: 3" within 3s
+  click #add
+  wait for text(#count) == "Count: 4" within 3s
+
+  long press #hold for 1s like a finger
+  wait for text(#hold) == "Held 1 times" within 3s
+
+  expect #row-0 is visible
+  scroll #list by 0, 300 like a finger
+  wait for #row-0 is hidden within 3s
+  scroll #list to top
+  wait for #row-0 is visible within 3s
+  drag #list by 0, -300
+  wait for #row-0 is hidden within 3s
+  scroll #list to top
+  wait for #row-0 is visible within 3s
+
+  shot "end"
+}

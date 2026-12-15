@@ -241,11 +241,55 @@ struct AppInfo: Hashable, CustomStringConvertible {
   }
 }
 
+/// Where the Flutter view's top left is on the screen, in physical pixels.
+///
+/// Generated class from Pigeon that represents data sent in messages.
+struct ViewOrigin: Hashable, CustomStringConvertible {
+  var x: Double
+  var y: Double
+
+
+  // swift-format-ignore: AlwaysUseLowerCamelCase
+  static func fromList(_ pigeonVar_list: [Any?]) -> ViewOrigin? {
+    let x = pigeonVar_list[0] as! Double
+    let y = pigeonVar_list[1] as! Double
+
+    return ViewOrigin(
+      x: x,
+      y: y
+    )
+  }
+  func toList() -> [Any?] {
+    return [
+      x,
+      y,
+    ]
+  }
+  static func == (lhs: ViewOrigin, rhs: ViewOrigin) -> Bool {
+    if Swift.type(of: lhs) != Swift.type(of: rhs) {
+      return false
+    }
+    return MessagesPigeonInternal.deepEquals(lhs.x, rhs.x) && MessagesPigeonInternal.deepEquals(lhs.y, rhs.y)
+  }
+
+  func hash(into hasher: inout Hasher) {
+    hasher.combine("ViewOrigin")
+    MessagesPigeonInternal.deepHash(value: x, hasher: &hasher)
+    MessagesPigeonInternal.deepHash(value: y, hasher: &hasher)
+  }
+
+  public var description: String {
+    return "ViewOrigin(x: \(String(describing: x)), y: \(String(describing: y)))"
+  }
+}
+
 private class MessagesPigeonCodecReader: FlutterStandardReader {
   override func readValue(ofType type: UInt8) -> Any? {
     switch type {
     case 129:
       return AppInfo.fromList(self.readValue() as! [Any?])
+    case 130:
+      return ViewOrigin.fromList(self.readValue() as! [Any?])
     default:
       return super.readValue(ofType: type)
     }
@@ -256,6 +300,9 @@ private class MessagesPigeonCodecWriter: FlutterStandardWriter {
   override func writeValue(_ value: Any) {
     if let value = value as? AppInfo {
       super.writeByte(129)
+      super.writeValue(value.toList())
+    } else if let value = value as? ViewOrigin {
+      super.writeByte(130)
       super.writeValue(value.toList())
     } else {
       super.writeValue(value)
@@ -291,6 +338,11 @@ protocol SlateHostApi {
   /// `SLATE_PORT`, which Dart's `Platform.environment` can't see because
   /// it's empty on iOS. Android serves on a Unix socket and answers null.
   func launchPort() throws -> String?
+  /// Where the app's Flutter view is on the screen, so a tap the OS sends
+  /// lands where a node is. Android: the FlutterView's place on the screen.
+  /// iOS: the Flutter view controller's view in its window, which fills the
+  /// screen. Null when there's no view yet.
+  func viewOrigin() throws -> ViewOrigin?
 }
 
 /// Generated setup class from Pigeon to handle messages through the `binaryMessenger`.
@@ -347,6 +399,23 @@ class SlateHostApiSetup {
       }
     } else {
       launchPortChannel.setMessageHandler(nil)
+    }
+    /// Where the app's Flutter view is on the screen, so a tap the OS sends
+    /// lands where a node is. Android: the FlutterView's place on the screen.
+    /// iOS: the Flutter view controller's view in its window, which fills the
+    /// screen. Null when there's no view yet.
+    let viewOriginChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.slate_flutter.SlateHostApi.viewOrigin\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      viewOriginChannel.setMessageHandler { _, reply in
+        do {
+          let result = try api.viewOrigin()
+          reply(wrapResult(result))
+        } catch {
+          reply(wrapError(error))
+        }
+      }
+    } else {
+      viewOriginChannel.setMessageHandler(nil)
     }
   }
 }

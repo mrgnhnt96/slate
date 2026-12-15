@@ -33,7 +33,7 @@ class SlateHandler {
       _check(request);
       switch ((request.method, request.uri.path)) {
         case ('GET', '/info'):
-          await _json(response, driver.info(app));
+          await _json(response, await driver.info(app));
         case ('GET', '/tree'):
           await _json(response, await driver.tree());
         case ('POST', '/act'):

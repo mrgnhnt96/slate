@@ -70,7 +70,7 @@ abstract final class SlateServer {
       // Only adb reaches an Android app's socket: any app on the phone can
       // launch this one with a token of its own, but none connects as shell.
       final server = HttpServer.listenOn(Platform.isAndroid ? GuardedServerSocket(socket, fromAdb) : socket);
-      final driver = SlateDriver()..start();
+      final driver = SlateDriver(origin: _viewOrigin)..start();
       server.listen(SlateHandler(driver: driver, app: app, token: plan.token).call);
       _socket = socket;
       _server = server;
@@ -84,6 +84,12 @@ abstract final class SlateServer {
     } catch (error) {
       _say('not serving: $error');
     }
+  }
+
+  /// Where the app's view is on the screen, in pixels, for OS taps.
+  static Future<Offset?> _viewOrigin() async {
+    final origin = await host.viewOrigin();
+    return origin == null ? null : Offset(origin.x, origin.y);
   }
 
   /// The launch token, or null when there's none or the platform side can't

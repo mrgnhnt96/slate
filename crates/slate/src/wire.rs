@@ -83,12 +83,28 @@ pub struct App {
     pub build: String,
 }
 
-/// The window's size in points and its pixels per point.
+/// The window's size in points and its pixels per point, and where its
+/// top left is on the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Window {
+    /// Points from the screen's left edge to the view the frames are in. A
+    /// tap by the OS lands at `(x + frame x) * scale` device pixels. 0 when
+    /// the server doesn't say, as a phone app's view usually starts there.
+    #[serde(default)]
+    pub x: f32,
+    /// Points from the screen's top edge to the view, as `x`.
+    #[serde(default)]
+    pub y: f32,
     pub width: f32,
     pub height: f32,
     pub scale: f32,
+}
+
+impl Window {
+    /// A point in the window, in points, as device pixels on the screen.
+    pub fn to_screen(&self, x: f32, y: f32) -> (f32, f32) {
+        ((self.x + x) * self.scale, (self.y + y) * self.scale)
+    }
 }
 
 /// The answer to `GET /tree`.
@@ -143,7 +159,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(info.protocol, PROTOCOL);
-        assert_eq!(info.window, Window { width: 393., height: 852., scale: 3. });
+        assert_eq!(info.window, Window { x: 0., y: 0., width: 393., height: 852., scale: 3. });
+        assert_eq!(Window { x: 0., y: 24., ..info.window }.to_screen(10., 20.), (30., 132.));
         assert!(info.does("press") && !info.does("key"));
         assert_eq!(info.describe(), "Example (com.example.app) 1.2.0, flutter on ios, release");
         let mut unversioned = info.clone();

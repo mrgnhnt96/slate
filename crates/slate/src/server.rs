@@ -620,7 +620,10 @@ fn failure(problem: &str, target: Option<&Target>) -> Reply {
 fn window(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<wire::Window, Reply> {
     cx.update_window(handle, |_, window, _| {
         let viewport = window.viewport_size();
+        // A Mac window: nothing taps it by the OS, so its place isn't told.
         wire::Window {
+            x: 0.,
+            y: 0.,
             width: f32::from(viewport.width),
             height: f32::from(viewport.height),
             scale: window.scale_factor(),

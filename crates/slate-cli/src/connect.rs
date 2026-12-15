@@ -48,8 +48,15 @@ pub enum Link {
 }
 
 impl Connection {
+    /// The client for the app, with the OS's touches on an Android device.
     pub fn client(&self) -> Client {
-        Client::new(self.port, &self.token)
+        let client = Client::new(self.port, &self.token);
+        match &self.link {
+            Link::Android { serial, .. } => {
+                client.with_touch(std::sync::Arc::new(crate::touch::Android::new(serial.clone(), Box::new(System))))
+            }
+            _ => client,
+        }
     }
 }
 

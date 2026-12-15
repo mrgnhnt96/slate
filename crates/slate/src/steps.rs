@@ -83,6 +83,10 @@ pub const DRIVE_FILE: &str = "drive.json";
 /// The pause after every step, for the app to handle it and draw.
 pub const SETTLE: Duration = Duration::from_millis(50);
 
+/// How a step that goes to the OS ends in messages and in the `.slate`
+/// language: `click #allow like a finger`.
+pub const LIKE_A_FINGER: &str = "like a finger";
+
 /// One thing to do to the window.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -150,6 +154,12 @@ pub enum Step {
     /// Waits until a node is in the tree, or until a check on it holds,
     /// looking every [`POLL`] and drawing a frame before each look.
     Until(Until),
+    /// The phone's Back button, pressed by the OS: `"back"`. Needs a phone
+    /// connection (`slate drive --to`).
+    Back,
+    /// The phone's Home button, pressed by the OS: `"home"`. Needs a phone
+    /// connection (`slate drive --to`).
+    Home,
 }
 
 /// A `compare` step: `{"compare": "home"}`, or `{"compare": {"name": "card",
@@ -527,6 +537,8 @@ pub struct Click {
     pub count: u32,
     /// Modifier keys held during the click, like `"cmd"` or `"cmd-shift"`.
     pub modifiers: Option<String>,
+    /// A tap by the OS, like a finger, instead of the app's own: see [`Step::os`].
+    pub os: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -538,22 +550,29 @@ struct ClickOptions {
     count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     modifiers: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    os: bool,
 }
 
 impl<'de> Deserialize<'de> for Click {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (place, ClickOptions { button, count, modifiers }) =
-            read_pointer(deserializer, &["button", "count", "modifiers"])?;
+        let (place, ClickOptions { button, count, modifiers, os }) =
+            read_pointer(deserializer, &["button", "count", "modifiers", "os"])?;
         let place = place.ok_or_else(|| D::Error::custom(format!("a click {PLACE_NEEDS}")))?;
-        Ok(Click { place, button, count, modifiers })
+        Ok(Click { place, button, count, modifiers, os })
     }
 }
 
 impl Serialize for Click {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let options = ClickOptions { button: self.button, count: self.count, modifiers: self.modifiers.clone() };
+        let options =
+            ClickOptions { button: self.button, count: self.count, modifiers: self.modifiers.clone(), os: self.os };
         write_pointer(serializer, Some(&self.place), options)
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 fn one() -> u32 {
@@ -563,7 +582,12 @@ fn one() -> u32 {
 impl Click {
     /// A left click at a point.
     pub fn at(x: f32, y: f32) -> Self {
-        Self { place: Place::Point(Point { x, y }), button: Button::Left, count: 1, modifiers: None }
+        Self { place: Place::Point(Point { x, y }), button: Button::Left, count: 1, modifiers: None, os: false }
+    }
+
+    /// The same click, played by the OS like a finger.
+    pub fn by_finger(self) -> Self {
+        Self { os: true, ..self }
     }
 
     /// Where it clicks, once a click on a node has been given its point.
@@ -589,6 +613,8 @@ pub enum Button {
 pub struct LongPress {
     pub place: Place,
     pub duration: u64,
+    /// Held by the OS, like a finger: see [`Step::os`].
+    pub os: bool,
 }
 
 /// How long a long press holds when it doesn't say.
@@ -599,6 +625,8 @@ pub const LONG_PRESS: u64 = 800;
 struct LongPressOptions {
     #[serde(default = "long_press")]
     duration: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    os: bool,
 }
 
 fn long_press() -> u64 {
@@ -607,15 +635,15 @@ fn long_press() -> u64 {
 
 impl<'de> Deserialize<'de> for LongPress {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (place, LongPressOptions { duration }) = read_pointer(deserializer, &["duration"])?;
+        let (place, LongPressOptions { duration, os }) = read_pointer(deserializer, &["duration", "os"])?;
         let place = place.ok_or_else(|| D::Error::custom(format!("a long press {PLACE_NEEDS}")))?;
-        Ok(LongPress { place, duration })
+        Ok(LongPress { place, duration, os })
     }
 }
 
 impl Serialize for LongPress {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        write_pointer(serializer, Some(&self.place), LongPressOptions { duration: self.duration })
+        write_pointer(serializer, Some(&self.place), LongPressOptions { duration: self.duration, os: self.os })
     }
 }
 
@@ -638,6 +666,8 @@ pub struct Scroll {
     pub until: Option<Target>,
     /// Milliseconds a scroll `until` keeps going at most.
     pub timeout: u64,
+    /// A swipe by the OS, like a finger, by `dx` and `dy`: see [`Step::os`].
+    pub os: bool,
 }
 
 /// How long a scroll `until` keeps going when it doesn't say.
@@ -668,6 +698,8 @@ struct ScrollOptions {
     until: Option<Target>,
     #[serde(default = "scroll_timeout")]
     timeout: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    os: bool,
 }
 
 fn is_zero(value: &f32) -> bool {
@@ -680,9 +712,9 @@ fn scroll_timeout() -> u64 {
 
 impl<'de> Deserialize<'de> for Scroll {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (place, ScrollOptions { dx, dy, ticks, to, until, timeout }) =
-            read_pointer(deserializer, &["dx", "dy", "ticks", "to", "until", "timeout"])?;
-        Ok(Scroll { place, dx, dy, ticks, to, until, timeout })
+        let (place, ScrollOptions { dx, dy, ticks, to, until, timeout, os }) =
+            read_pointer(deserializer, &["dx", "dy", "ticks", "to", "until", "timeout", "os"])?;
+        Ok(Scroll { place, dx, dy, ticks, to, until, timeout, os })
     }
 }
 
@@ -695,6 +727,7 @@ impl Serialize for Scroll {
             to: self.to,
             until: self.until.clone(),
             timeout: self.timeout,
+            os: self.os,
         };
         write_pointer(serializer, self.place.as_ref(), options)
     }
@@ -711,6 +744,7 @@ impl Scroll {
             to: None,
             until: None,
             timeout: SCROLL_TIMEOUT,
+            os: false,
         }
     }
 
@@ -729,10 +763,18 @@ impl Scroll {
                     "a scroll until a node moves by itself: give dx or dy for each turn, not ticks or to".into()
                 );
             }
+            if self.os {
+                return Err(
+                    "a scroll like a finger swipes once, by dx or dy: it can't scroll until a node shows".into()
+                );
+            }
             return Ok(());
         }
         if self.place.is_none() {
             return Err(format!("a scroll {PLACE_NEEDS} to scroll over"));
+        }
+        if self.os && !by {
+            return Err("a scroll like a finger swipes by dx or dy, not ticks or to an edge".into());
         }
         match [by, self.ticks.is_some(), self.to.is_some()].iter().filter(|given| **given).count() {
             0 => Err("say how far: dx or dy, ticks, to (top, bottom, left or right) or until a node shows".into()),
@@ -742,6 +784,11 @@ impl Scroll {
     }
 
     fn describe(&self) -> String {
+        let said = self.say();
+        if self.os { format!("{said} {LIKE_A_FINGER}") } else { said }
+    }
+
+    fn say(&self) -> String {
         let over = self.place.as_ref().map(Place::describe);
         let over = over.as_deref().unwrap_or("its scroll area");
         if let Some(node) = &self.until {
@@ -777,6 +824,9 @@ pub struct Drag {
     /// Modifier keys held through the drag, like `"alt"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modifiers: Option<String>,
+    /// A swipe by the OS, like a finger, over `duration`: see [`Step::os`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub os: bool,
 }
 
 /// The pointer moves in a drag unless the step says how many.
@@ -799,6 +849,7 @@ impl Drag {
             moves: DRAG_MOVES,
             duration: None,
             modifiers: None,
+            os: false,
         }
     }
 
@@ -808,11 +859,12 @@ impl Drag {
     }
 
     fn describe(&self) -> String {
-        match (&self.to, self.by) {
+        let said = match (&self.to, self.by) {
             (Some(to), _) => format!("drag {} to {}", self.from.describe(), to.describe()),
             (None, Some(by)) => format!("drag {} by {},{}", self.from.describe(), by.x, by.y),
             (None, None) => format!("drag {}", self.from.describe()),
-        }
+        };
+        if self.os { format!("{said} {LIKE_A_FINGER}") } else { said }
     }
 }
 
@@ -962,15 +1014,19 @@ impl Step {
                     (button, 1) => format!("{} click", format!("{button:?}").to_lowercase()),
                     (button, count) => format!("{} click x{count}", format!("{button:?}").to_lowercase()),
                 };
-                match &click.place {
+                let said = match &click.place {
                     Place::Point(point) => format!("{kind} at {},{}", point.x, point.y),
                     place => format!("{kind} {}", place.describe()),
-                }
+                };
+                if click.os { format!("{said} {LIKE_A_FINGER}") } else { said }
             }
             Step::Move(point) => format!("move to {},{}", point.x, point.y),
             Step::Hover(place) => format!("hover {}", place.describe()),
             Step::Unhover(node) => format!("unhover {}", node.describe()),
-            Step::LongPress(press) => format!("long press {} for {}ms", press.place.describe(), press.duration),
+            Step::LongPress(press) => {
+                let said = format!("long press {} for {}ms", press.place.describe(), press.duration);
+                if press.os { format!("{said} {LIKE_A_FINGER}") } else { said }
+            }
             Step::Scroll(scroll) => scroll.describe(),
             Step::Drag(drag) => drag.describe(),
             Step::Clear(node) => format!("clear {}", node.describe()),
@@ -994,6 +1050,23 @@ impl Step {
             Step::Focus(node) => format!("focus {}", node.describe()),
             Step::Expect(check) => format!("expect {}", check.describe()),
             Step::Until(until) => format!("until {}", until.check().describe()),
+            Step::Back => "back".into(),
+            Step::Home => "home".into(),
+        }
+    }
+
+    /// Whether the step goes to the OS, like a finger, rather than to the
+    /// app: a pointer step with `os` set, and `back` and `home`. Only a
+    /// phone connection plays it (`slate drive --to`); `docs/protocol.md`
+    /// says how.
+    pub fn os(&self) -> bool {
+        match self {
+            Step::Click(Click { os, .. })
+            | Step::LongPress(LongPress { os, .. })
+            | Step::Scroll(Scroll { os, .. })
+            | Step::Drag(Drag { os, .. }) => *os,
+            Step::Back | Step::Home => true,
+            _ => false,
         }
     }
 
@@ -1020,7 +1093,14 @@ impl Step {
             Step::Resize(_) => "resize",
             Step::Press(_) => "press",
             Step::Focus(_) => "focus",
-            Step::Wait(_) | Step::Shot(_) | Step::Tree(_) | Step::Compare(_) | Step::Until(_) | Step::Expect(_) => {
+            Step::Wait(_)
+            | Step::Shot(_)
+            | Step::Tree(_)
+            | Step::Compare(_)
+            | Step::Until(_)
+            | Step::Expect(_)
+            | Step::Back
+            | Step::Home => {
                 return None;
             }
         })
@@ -1054,6 +1134,9 @@ impl Step {
                 if !(1..=3).contains(&click.count) {
                     return Err(format!("count {} should be 1, 2 or 3", click.count));
                 }
+                if click.os && (click.button != Button::Left || click.modifiers.is_some()) {
+                    return Err("a click like a finger is a tap: the left button, with no modifier keys".into());
+                }
                 modifiers(&click.modifiers)
             }
             Step::Move(point) => Place::Point(*point).check(),
@@ -1081,6 +1164,9 @@ impl Step {
                 }
                 if drag.duration.is_some_and(|ms| ms > 60_000) {
                     return Err("a drag's duration should be at most 60000 ms".into());
+                }
+                if drag.os && drag.modifiers.is_some() {
+                    return Err("a drag like a finger can't hold modifier keys".into());
                 }
                 modifiers(&drag.modifiers)
             }
@@ -1371,8 +1457,8 @@ mod tests {
                 Step::Hover(Place::node(id("send"))),
                 Step::Hover(Place::Point(Point { x: 4., y: 5. })),
                 Step::Unhover(id("send")),
-                Step::LongPress(LongPress { place: Place::node(id("pad")), duration: LONG_PRESS }),
-                Step::LongPress(LongPress { place: Place::node(id("pad")), duration: 1200 }),
+                Step::LongPress(LongPress { place: Place::node(id("pad")), duration: LONG_PRESS, os: false }),
+                Step::LongPress(LongPress { place: Place::node(id("pad")), duration: 1200, os: false }),
                 Step::Scroll(Scroll { place: rows(), ticks: Some(-3.), ..scroll.clone() }),
                 Step::Scroll(Scroll { place: rows(), to: Some(Edge::Bottom), ..scroll.clone() }),
                 Step::Scroll(Scroll { until: Some(id("row-20")), ..scroll.clone() }),
@@ -1625,8 +1711,44 @@ mod tests {
         let scroll =
             Step::Scroll(Scroll { place: None, until: Some(Target::Id("row".into())), ..Scroll::at(0., 0., 0., 0.) });
         assert_eq!(scroll.duration(), Duration::from_millis(SCROLL_TIMEOUT));
-        let press = Step::LongPress(LongPress { place: Place::Point(Point { x: 1., y: 1. }), duration: 700 });
+        let press =
+            Step::LongPress(LongPress { place: Place::Point(Point { x: 1., y: 1. }), duration: 700, os: false });
         assert_eq!(press.duration(), Duration::from_millis(700));
+    }
+
+    #[test]
+    fn os_steps_read_write_and_check() {
+        let steps = parse(
+            r#"[{"click": {"node": "allow", "os": true}}, {"long_press": {"x": 5, "y": 6, "os": true}},
+                {"scroll": {"node": "rows", "dy": 300, "os": true}},
+                {"drag": {"from": "a", "to": "b", "os": true}}, "back", "home", {"click": "plain"}]"#,
+        )
+        .unwrap();
+        assert!(steps[..6].iter().all(Step::os), "{steps:?}");
+        assert!(!steps[6].os());
+        assert_eq!((steps[4].clone(), steps[5].clone()), (Step::Back, Step::Home));
+        assert_eq!(steps[0].describe(), "click \"allow\" like a finger");
+        assert_eq!(steps[3].describe(), "drag \"a\" to \"b\" like a finger");
+        assert_eq!((steps[4].describe(), steps[4].act_form()), ("back".to_owned(), None));
+        // Written back the same way, and `os` left out when it's off.
+        let written = serde_json::to_value(&steps).unwrap();
+        assert_eq!(
+            written[0],
+            serde_json::json!({"click": {"node": "allow", "button": "left", "count": 1, "os": true}})
+        );
+        assert_eq!(written[4], serde_json::json!("back"));
+        assert_eq!(written[6]["click"].get("os"), None);
+        assert_eq!(parse(&written.to_string()).unwrap(), steps);
+        for (bad, says) in [
+            (r#"[{"click": {"node": "a", "button": "right", "os": true}}]"#, "the left button"),
+            (r#"[{"click": {"node": "a", "modifiers": "cmd", "os": true}}]"#, "no modifier keys"),
+            (r#"[{"scroll": {"node": "a", "ticks": 2, "os": true}}]"#, "by dx or dy"),
+            (r#"[{"scroll": {"until": "a", "dy": 40, "os": true}}]"#, "until a node"),
+            (r#"[{"drag": {"from": "a", "by": {"x": 1, "y": 0}, "modifiers": "alt", "os": true}}]"#, "modifier"),
+        ] {
+            let problem = parse(bad).unwrap_err();
+            assert!(problem.contains(says), "{bad}: {problem}");
+        }
     }
 
     #[test]

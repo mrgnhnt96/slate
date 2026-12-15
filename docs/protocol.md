@@ -285,7 +285,7 @@ A Flutter app's release build on an iPhone answers:
   "app": { "id": "com.example.app", "name": "Example", "version": "1.2.0", "build": "15" },
   "pid": 4182,
   "mode": "release",
-  "window": { "width": 393.0, "height": 852.0, "scale": 3.0 },
+  "window": { "x": 0.0, "y": 0.0, "width": 393.0, "height": 852.0, "scale": 3.0 },
   "act": ["press", "long_press", "focus", "set_text", "scroll_node", "show", "increase", "decrease", "type", "click", "move", "scroll", "drag"]
 }
 ```
@@ -299,7 +299,7 @@ A Flutter app's release build on an iPhone answers:
 | `app` | The bundle id or package name, the display name, the version and the build number. |
 | `pid` | The app's process id. |
 | `mode` | `debug`, `profile` or `release`. |
-| `window` | The window's size in points and its pixels per point. |
+| `window` | Where the app's view starts on the screen (`x`, `y`) and its size (`width`, `height`), in points, and its pixels per point (`scale`). A point in the view is device pixel `(x + px) * scale` across and `(y + py) * scale` down, which is how `slate` [touches it through the OS](#touches-the-os-sends). A Flutter app asks its platform for its `FlutterView`'s place on the screen, and says `0, 0` when it can't; a GPUI app always says `0, 0`. A server that leaves out `x` and `y` means `0`. |
 | `act` | The [`POST /act`](#post-act) forms this server does, by their key. `scroll` is the wheel turn at a point and `scroll_node` the node form. A form not listed gets `501 unsupported`. |
 
 ## `GET /tree`
@@ -315,7 +315,7 @@ A window with one button answers:
 ```json
 {
   "rev": 12,
-  "window": { "width": 393.0, "height": 852.0, "scale": 3.0 },
+  "window": { "x": 0.0, "y": 0.0, "width": 393.0, "height": 852.0, "scale": 3.0 },
   "nodes": [
     {
       "ref": 1,
@@ -474,10 +474,32 @@ Steps files stay as they are. `slate drive` launches the app with a token, a por
 | `wait` | Nothing: `slate` sleeps |
 | `shot` | `GET /shot`; `slate` saves it as `<out>/<name>.png`, scaled to points |
 | `tree` | `GET /tree`; `slate` saves its `nodes` as `<out>/<name>.json`, without `rev` and `window` |
+| `back`, `home`, and a step with `"os": true` | Never the server: [touches the OS sends](#touches-the-os-sends) |
 
 When the steps are done or one fails, `slate` writes the [run report](../README.md#run-reports) and stops the app.
 
 `slate drive -- <app>` sets `SLATE_STEPS` and `SLATE_OUT` too, and plays over the server only when the steps file has no selector in a scroll's `until` or a choose's `option`. An app launched with `SLATE_TOKEN` that serves skips `SLATE_STEPS`; one that doesn't serve, a release build or one built with an older `slate`, plays the steps itself as before. `slate` drives whichever answers first, and a test the app played itself says in the report that it has no step times or failure shot, and no recording.
+
+### Touches the OS sends
+
+On a connection made with `slate connect --android`, `slate` can touch the phone itself, from the computer with `adb -s <serial> shell input`, so a step reaches what the app's server can't: a permission prompt, a system dialog, the keyboard, a native view, and the Back and Home buttons. Nothing about it runs in the app, and the server needs no new form.
+
+| Step | What `slate` sends |
+| --- | --- |
+| `back`, `home` | `input keyevent KEYCODE_BACK`, `KEYCODE_HOME` |
+| `{"click": {…, "os": true}}`, `press` | `input tap` at the place, `count` times. Only the left button with no modifiers |
+| `{"long_press": {…, "os": true}}` | `input swipe` from the place to itself for `duration` ms (default 800) |
+| `{"drag": {…, "os": true}}` | `input swipe` from `from` to `to` or `from` + `by` for `duration` ms (default 300). No modifiers |
+| `{"scroll": {…, "dy": 200, "os": true}}` | `input swipe` from the place, or the window's middle, by `-dx`, `-dy` points over 500 ms, kept on the screen. Only `dx` and `dy` |
+
+For each one but `back` and `home`, `slate` reads `GET /tree` and the screen's size (`dumpsys window displays`, its `cur=`), finds the place in window points as it does for any step and turns it into device pixels with the tree's `window`: `((x + px) * scale, (y + py) * scale)`. A place outside the window's view or off the screen fails without touching anything.
+
+A step without `"os"` goes to the server first. It goes to the OS instead only when the server can't have run any of it:
+
+- `GET /info`'s `act` doesn't list its form, which would get `501 unsupported`;
+- or the server answers `501 unsupported`, `422 no_action` or `422 out_of_view`.
+
+Any other answer stands, `disabled` and `failed` among them, and so does one that never came, since the app may have run the gesture. Only a gesture the OS can play falls back: a left click with no modifiers, `press`, `long_press`, a drag without modifiers and a scroll by `dx` or `dy`. Without a phone connection, `back`, `home` and a step with `"os": true` are errors before anything plays.
 
 ## Versions
 

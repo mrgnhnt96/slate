@@ -127,7 +127,7 @@ fn app_block_problems() {
 #[test]
 fn every_pointer_step() {
     let click = |place, button, count, modifiers: Option<&str>| {
-        Step::Click(Click { place, button, count, modifiers: modifiers.map(Into::into) })
+        Step::Click(Click { place, button, count, modifiers: modifiers.map(Into::into), os: false })
     };
     let node = |name: &str| Place::node(id(name));
     assert_eq!(step("click #send"), click(node("send"), Button::Left, 1, None));
@@ -165,6 +165,7 @@ fn every_scroll() {
         to: None,
         until: None,
         timeout: steps::SCROLL_TIMEOUT,
+        os: false,
     };
     let rows = || Some(Place::node(id("rows")));
     assert_eq!(step("scroll #rows down 2"), Step::Scroll(Scroll { ticks: Some(2.), ..scroll(rows()) }));
@@ -180,6 +181,29 @@ fn every_scroll() {
     );
     let error = self::error("  scroll #rows to row-3");
     assert!(error.message.contains("scroll until #node"), "{}", error.message);
+}
+
+#[test]
+fn like_a_finger_goes_to_the_os() {
+    let parsed = |line: &str, json: &str| assert_eq!(step(line), self::json(&format!("[{json}]"))[0], "{line}");
+    parsed("tap #allow like a finger", r#"{"click": {"node": "allow", "os": true}}"#);
+    parsed("tap at 120, 40 like a finger", r#"{"click": {"x": 120, "y": 40, "os": true}}"#);
+    parsed("click #send like a finger", r#"{"click": {"node": "send", "os": true}}"#);
+    parsed("double click #pad like a finger", r#"{"click": {"node": "pad", "count": 2, "os": true}}"#);
+    parsed("long press #pad for 1s like a finger", r#"{"long_press": {"node": "pad", "duration": 1000, "os": true}}"#);
+    parsed("scroll #rows by 0, 300 like a finger", r#"{"scroll": {"node": "rows", "dy": 300, "os": true}}"#);
+    parsed(
+        "drag #chip to #bin over 400ms like a finger",
+        r#"{"drag": {"from": "chip", "to": "bin", "duration": 400, "os": true}}"#,
+    );
+    // Without it, tap stays the node's own press.
+    assert_eq!(step("tap #allow"), Step::Press(id("allow")));
+    assert_eq!(step("back"), Step::Back);
+    assert_eq!(step("home"), Step::Home);
+    assert!(error("  tap at 1, 2").message.contains("tap … like a finger"));
+    assert!(error("  right click #pad like a finger").message.contains("a tap: the left button"));
+    assert!(error("  scroll #rows down 2 like a finger").message.contains("by dx or dy"));
+    assert!(error("  click #a like a dog").message.contains("finger"));
 }
 
 #[test]

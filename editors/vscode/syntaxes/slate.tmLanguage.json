@@ -224,7 +224,7 @@
           "name": "keyword.control.slate"
         },
         {
-          "match": "^\\s*(click|double|triple|right|middle|hover|unhover|move|long|press|tap|focus|type|clear|set|choose|scroll|drag|drop|menu|resize|wait|expect|shot|tree|menus|compare|record|stop)\\b",
+          "match": "^\\s*(click|double|triple|right|middle|hover|unhover|move|long|press|tap|focus|type|clear|set|choose|scroll|drag|drop|menu|resize|wait|expect|shot|tree|menus|compare|record|stop|back|home)\\b",
           "name": "keyword.other.step.slate"
         },
         {
@@ -316,7 +316,7 @@
           "name": "keyword.other.selector.slate"
         },
         {
-          "match": "\\b(into|to|from|at|with|for|within|by|over|on|until|as|tolerance|allow|mask|times|up|down|top|bottom|left|right|between|and|or|not|is|contains|starts|matches|empty|shell|file|text|json|csv|result|input|env|http|get|post|put|patch|delete|headers|body|gif|mp4|desc|date|format|email|digits)\\b",
+          "match": "\\b(into|to|from|at|with|for|within|by|over|on|until|as|tolerance|allow|mask|times|up|down|top|bottom|left|right|between|and|or|not|is|contains|starts|matches|empty|shell|file|text|json|csv|result|input|env|http|get|post|put|patch|delete|headers|body|gif|mp4|desc|date|format|email|digits|like|finger)\\b",
           "name": "keyword.other.slate"
         },
         {

@@ -64,6 +64,8 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | `{"choose": {"node": "fruit", "option": {"role": "menu item", "label": "Pear"}}}` | Opens a popup or dropdown, waits for the option to show (up to 10 s, `"timeout"`) and chooses it. Each is pressed when it takes a press, else clicked. Without `"node"` it chooses in a popup that's already open. |
 | `{"until": "results"}` | Waits until a node is in the tree, or until a [check](#checks) on it holds (`{"until": {"node": "send", "is": "enabled"}}`), drawing a frame and looking every 250 ms, up to 10 s or `"timeout"` ms (`{"until": {"node": "results", "timeout": 2000}}`). When it runs out, it fails with what it saw last. |
 | `{"expect": {"node": "send", "is": "enabled"}}` | Checks a node once, now: a [check](#checks). Fails with what it saw instead. |
+| `{"click": {"node": "allow", "os": true}}` | `"os": true` on `click`, `long_press`, `scroll` or `drag` sends it as a real touch from the phone's OS instead of through the app ([touches the OS sends](#touches-the-os-sends)): a click is a tap (`count` taps, left button, no modifiers), a long press a swipe that doesn't move, a drag a swipe (default 300 ms), a scroll a swipe by `dx` and `dy` only. Only on a phone connection, with `slate drive --to`. |
+| `"back"`, `"home"` | Presses the phone's Back or Home button. Only on a phone connection. |
 
 After each step Slate waits 50 ms and draws a frame, so the next click lands on what the window shows now.
 
@@ -240,6 +242,8 @@ Each `test "name" { … }` block is a test, with its steps one to a line between
 | `shot "name"`, `tree "name"` | `shot`, `tree` |
 | `compare "home" of #card tolerance 8 allow 0.5% mask #clock mask #date` | `compare` ([screenshot baselines](#screenshot-baselines)) |
 | `record "typing" as gif` (or `mp4`), `stop record "typing"` | `record`, `stop_record` ([run reports](#run-reports)) |
+| `tap #allow like a finger`, `tap at 120, 40 like a finger`, `double click #pad like a finger`, `long press #pad for 1s like a finger`, `scroll #rows by 0, 300 like a finger`, `drag #chip to #bin over 400ms like a finger` | the step with `"os": true`: a real touch from the phone's OS ([touches the OS sends](#touches-the-os-sends)); `tap … like a finger` is a `click` |
+| `back`, `home` | `back`, `home`: the phone's buttons |
 
 A check is a node and what holds of it ([checks](#checks)):
 
@@ -604,6 +608,15 @@ slate disconnect --as phone                             # drops the forward and 
 
 `slate drive --to` checks first that the server does every step in the file (`GET /info` lists them) and plays none if it doesn't. Selectors never go to the server: slate reads the tree, picks the node and sends its `ref`, and an `until` with a selector watches the tree change until one matches. A node a step waits for on the server, a scroll's `until` or a choose's `option`, has to be given by id or by role and label. Connections live in `~/.slate/connections` (or `$SLATE_HOME/connections`), readable only by you, since each holds its app's token.
 
+### Touches the OS sends
+
+On a connection made with `slate connect --android`, slate can also touch the phone the way a finger does, from the Mac with `adb shell input`, never from inside the app. That reaches what the app's server can't: a permission prompt, a system dialog, the keyboard, a native view, and the Back and Home buttons.
+
+- A step asks for it with `like a finger` (`"os": true`), or is `back` or `home`. Played any other way (a Mac app, `slate drive` without `--to`), such a step is an error before anything plays.
+- A gesture the app doesn't do at all (it isn't in `GET /info`'s `act`) goes to the OS when the connection has OS touches, and so does one the app turns down without running it: `501 unsupported`, `422 no_action` or `422 out_of_view`. A gesture the app may have run part of (`failed`, `disabled`, no answer) is never sent again. A tap, long press, drag and a scroll by `dx` or `dy` can go to the OS; a right click, modifier keys and a scroll by ticks, to an edge or until a node shows can't.
+- A node is found in the app's tree as it is when the step plays, and touched in its middle (or where `at` says): `(window.x + x) * window.scale` device pixels across and `(window.y + y) * window.scale` down, the window being `GET /tree`'s. A place outside the window or off the screen fails, without touching anything.
+- A long press is a swipe that doesn't move, for its `duration`. A scroll swipes from its place (the window's middle without one) the other way by `dx` and `dy` points over 500 ms, kept on the screen, so a list can coast a little past it.
+
 ### Screenshot baselines
 
 A `compare` step checks what the app draws against a picture saved earlier. It takes the app's server: `--to`, slate.toml's app run as instances, or an app launched after `--` that serves.
@@ -868,6 +881,7 @@ scripts/prove.sh            # writes target/slate-proof/{render,screencapture}.p
 cargo test -p slate-cli --test shoot -- --ignored   # opens a hidden window
 cargo test -p slate-cli --test web -- --ignored     # the web view example; one test needs Screen Recording
 scripts/prove-servers.sh    # apps' own servers: an Android device, the booted simulator, a GPUI release build
+scripts/prove-os-taps.sh    # touches the OS sends, on an Android device
 crates/slate/examples/scripting/prove.sh --simulator <udid>   # the test language's scripting, on hello and slate_flutter
 ```
 

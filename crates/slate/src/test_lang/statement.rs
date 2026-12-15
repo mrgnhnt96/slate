@@ -11,6 +11,9 @@
 //! move to 10, 20                    the pointer to a point
 //! long press #pad for 1s            held down (800ms when it doesn't say)
 //! tap #clicker                      the node's own press action, without the pointer
+//! tap #allow like a finger          a real tap by the OS (a phone): also click, long
+//!                                   press, scroll by and drag end with like a finger
+//! back, home                        the phone's Back and Home buttons, by the OS
 //! focus #message
 //! type "hi"                         typed into what has focus
 //! type "hi" into #message           focus, then type
@@ -101,9 +104,24 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
             cursor.expect("press")?;
             let place = place(cursor)?;
             let duration = if cursor.eat("for") { cursor.duration("how long it holds")? } else { steps::LONG_PRESS };
-            step(Step::LongPress(LongPress { place, duration }))
+            let os = finger(cursor)?;
+            step(Step::LongPress(LongPress { place, duration, os }))
         }
-        "tap" => step(Step::Press(cursor.target()?)),
+        "tap" => {
+            let place = place(cursor)?;
+            if finger(cursor)? {
+                return step(Step::Click(Click { place, ..Click::at(0., 0.) }.by_finger()));
+            }
+            match place {
+                Place::Node { node, at: None } => step(Step::Press(node)),
+                _ => Err(cursor.error_at(
+                    at,
+                    "tap presses a node by its own action; a point, or a place in a node, needs click, or tap … like a finger",
+                )),
+            }
+        }
+        "back" => step(Step::Back),
+        "home" => step(Step::Home),
         "focus" => step(Step::Focus(cursor.target()?)),
         "type" => {
             // Text in quotes types as a step; any other value is worked out
@@ -155,7 +173,11 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
             let timeout = within(cursor)?.unwrap_or(steps::UNTIL_TIMEOUT);
             step(Step::Choose(Choose { node, option, timeout }))
         }
-        "scroll" => step(Step::Scroll(scroll(cursor)?)),
+        "scroll" => {
+            let mut scroll = scroll(cursor)?;
+            scroll.os = finger(cursor)?;
+            step(Step::Scroll(scroll))
+        }
         "drag" => step(Step::Drag(drag(cursor)?)),
         "drop" => {
             let mut paths = vec![cursor.string("a file's path in quotes, like drop \"notes.md\" on #files")?];
@@ -279,7 +301,7 @@ const VALUE_MARKS: &[&str] = &["==", "!=", ">", "<", "+", "-", "*", "/", "|", ".
 fn known() -> &'static str {
     "a line is let, click, double/triple/right/middle click, hover, unhover, move, long press, tap, focus, type, press, \
      clear, set, choose, scroll, drag, drop, menu, menus, resize, wait, wait for, expect, shot, tree, compare, \
-     record or stop record"
+     record, stop record, back or home"
 }
 
 /// A name in quotes after a step that saves something.
@@ -295,7 +317,18 @@ fn within(cursor: &mut Cursor) -> Result<Option<u64>, Error> {
 fn click(cursor: &mut Cursor, button: Button, count: u32) -> Result<Step, Error> {
     let place = place(cursor)?;
     let modifiers = modifiers(cursor)?;
-    Ok(Step::Click(Click { place, button, count, modifiers }))
+    let os = finger(cursor)?;
+    Ok(Step::Click(Click { place, button, count, modifiers, os }))
+}
+
+/// `like a finger` at a pointer step's end: the OS plays it, not the app.
+fn finger(cursor: &mut Cursor) -> Result<bool, Error> {
+    if !cursor.eat("like") {
+        return Ok(false);
+    }
+    cursor.expect("a")?;
+    cursor.expect("finger")?;
+    Ok(true)
 }
 
 /// `with cmd-shift`, when it's there.
@@ -341,8 +374,7 @@ fn scroll(cursor: &mut Cursor) -> Result<Scroll, Error> {
         Some(word) if ways.contains(&word) => None,
         _ => Some(place(cursor)?),
     };
-    let mut scroll =
-        Scroll { place, dx: 0., dy: 0., ticks: None, to: None, until: None, timeout: steps::SCROLL_TIMEOUT };
+    let mut scroll = Scroll { place, ..Scroll::at(0., 0., 0., 0.) };
     let way = cursor.word("which way: up 2, down 2, by 0, 120, to top or until #node")?;
     match way {
         "up" | "down" => {
@@ -379,7 +411,8 @@ fn scroll(cursor: &mut Cursor) -> Result<Scroll, Error> {
 
 fn drag(cursor: &mut Cursor) -> Result<Drag, Error> {
     let from = place(cursor)?;
-    let mut drag = Drag { from, to: None, by: None, moves: steps::DRAG_MOVES, duration: None, modifiers: None };
+    let mut drag =
+        Drag { from, to: None, by: None, moves: steps::DRAG_MOVES, duration: None, modifiers: None, os: false };
     if cursor.eat("to") {
         drag.to = Some(place(cursor)?);
     } else if cursor.eat("by") {
@@ -392,6 +425,8 @@ fn drag(cursor: &mut Cursor) -> Result<Drag, Error> {
             drag.duration = Some(cursor.duration("how long the drag takes")?);
         } else if cursor.peek_word() == Some("with") {
             drag.modifiers = modifiers(cursor)?;
+        } else if cursor.peek_word() == Some("like") {
+            drag.os = finger(cursor)?;
         } else {
             return Ok(drag);
         }

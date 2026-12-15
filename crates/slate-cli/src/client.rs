@@ -3,10 +3,13 @@
 //! carries it to a phone).
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use slate::wire::{ErrorBody, Info, SCALE_HEADER, TreeAnswer};
+
+use crate::touch::Touch;
 
 /// How long a request may take, unless it's a wait with a longer timeout.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -15,12 +18,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// server draws before its last look and the trip back.
 const WAIT_MARGIN: Duration = Duration::from_secs(30);
 
-/// A server that answers on `127.0.0.1:<port>` and takes `token`.
+/// A server that answers on `127.0.0.1:<port>` and takes `token`, and the
+/// OS touches for the device it runs on, when its connection has them.
 #[derive(Clone)]
 pub struct Client {
     agent: ureq::Agent,
     base: String,
     token: String,
+    touch: Option<Arc<dyn Touch>>,
 }
 
 /// Why a request didn't get the answer it wanted.
@@ -79,7 +84,17 @@ impl Client {
             .proxy(None)
             .timeout_global(Some(timeout))
             .build();
-        Self { agent: config.into(), base: format!("http://127.0.0.1:{port}"), token: token.to_owned() }
+        Self { agent: config.into(), base: format!("http://127.0.0.1:{port}"), token: token.to_owned(), touch: None }
+    }
+
+    /// The same client, with the OS's touches for its device.
+    pub fn with_touch(self, touch: Arc<dyn Touch>) -> Self {
+        Self { touch: Some(touch), ..self }
+    }
+
+    /// The OS's touches for the app's device: a phone connection has them.
+    pub fn touch(&self) -> Option<&dyn Touch> {
+        self.touch.as_deref()
     }
 
     pub fn info(&self) -> Result<Info, Failure> {
