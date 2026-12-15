@@ -4,7 +4,7 @@ The rules an app's built-in Slate server follows, so that `slate` can read and d
 
 This page is the spec that the Flutter package, the GPUI server and the `slate` client are built to. A GPUI app serves it from `slate::attach` (`crates/slate/src/server.rs`) and a Flutter app from `SlateServer.start()` (`packages/slate_flutter`), each by the rules in [When the server turns on](#when-the-server-turns-on). Where this page and the code disagree, one of them is a bug.
 
-**Contents:** [Where the server listens](#where-the-server-listens) · [When the server turns on](#when-the-server-turns-on) · [Launch an app with a token](#launch-an-app-with-a-token) · [Requests](#requests) · [Nodes](#nodes) · [Targets](#targets) · [`GET /info`](#get-info) · [`GET /tree`](#get-tree) · [`POST /act`](#post-act) · [`POST /wait`](#post-wait) · [`GET /shot`](#get-shot) · [Errors](#errors) · [How `slate drive` uses it](#how-slate-drive-uses-it) · [Versions](#versions) · [Launching store builds](#launching-store-builds-with-a-token) · [Limits](#limits)
+**Contents:** [Where the server listens](#where-the-server-listens) · [When the server turns on](#when-the-server-turns-on) · [Launch an app with a token](#launch-an-app-with-a-token) · [Requests](#requests) · [Nodes](#nodes) · [Targets](#targets) · [`GET /info`](#get-info) · [`GET /tree`](#get-tree) · [`POST /act`](#post-act) · [`POST /wait`](#post-wait) · [`GET /shot`](#get-shot) · [`GET /permissions`](#get-permissions) · [`POST /permissions`](#post-permissions) · [Errors](#errors) · [How `slate drive` uses it](#how-slate-drive-uses-it) · [Versions](#versions) · [Launching store builds](#launching-store-builds-with-a-token) · [Limits](#limits)
 
 ## Where the server listens
 
@@ -432,6 +432,63 @@ curl -H "Authorization: Bearer $TOKEN" -o shot.png http://127.0.0.1:7528/shot
 
 The body is `image/png`. The header `Slate-Scale` gives the pixels per point, so `slate` can scale the image to points as it does for a `shot` step today. A GPUI app built with the `render` feature draws the window as it does for `slate shoot`; one built without it, or whose render fails, takes the window with `screencapture -l` from inside the app, and answers `501 unsupported` only when that fails too. A Flutter app draws its root layer, which leaves out platform views such as web views and maps; they come out blank.
 
+## `GET /permissions`
+
+Reads the state of each permission Slate knows, the eight names [environments.md](environments.md#permissions) lists. A Flutter app answers it as soon as `SlateServer.start()` has run, so before the app signs in or shows its first screen. A GPUI app's server doesn't have it, and a `slate_flutter` older than this endpoint answers `404 no_endpoint`.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7528/permissions
+```
+
+```json
+{ "permissions": { "camera": { "state": "not-asked" }, "notifications": { "state": "provisional" }, "photos": { "state": "limited" } } }
+```
+
+Every name is there, in the order `camera`, `microphone`, `photos`, `location`, `notifications`, `contacts`, `calendar`, `bluetooth`. `state` is one of:
+
+| State | iOS | Android |
+| --- | --- | --- |
+| `not-asked` | The framework's `notDetermined` | Never: see `not-granted` |
+| `granted` | `authorized`; `authorizedWhenInUse` or `authorizedAlways` for `location`; `ephemeral` for `notifications` | `checkSelfPermission` is `PERMISSION_GRANTED`, or the OS version has no prompt for it (`notifications` before Android 13, `bluetooth` before 12) |
+| `not-granted` | Never | Anything else |
+| `denied` | `denied` | Never: see `not-granted` |
+| `provisional` | `notifications` only, `provisional` | Never |
+| `limited` | `photos` and `contacts` with `limited`, `calendar` with write-only access | Never |
+| `restricted` | `restricted`, which parental controls or a device profile set | Never |
+| `unavailable` | The framework didn't load, or answered a value this server doesn't know | Never |
+
+An Android app can only tell granted from not: the OS gives it no way to tell a permission it never asked from one the user turned down. Slate tells those apart with `dumpsys package`, as [environments.md](environments.md#reading-the-state) says. On Android each entry also has `rationale`, from `shouldShowRequestPermissionRationale`: `true` after the user turned the prompt down once, without "don't ask again". It's a hint for a person reading the answer, and left out while the app has no activity.
+
+On iOS the package loads AVFoundation, Photos, Contacts, EventKit, CoreLocation and CoreBluetooth when it first reads them, rather than linking them, and on Android its manifest asks for nothing. Adding `slate_flutter` to an app adds no permission, usage key or privacy API to it.
+
+## `POST /permissions`
+
+Makes the app's own request for one permission, the one a user would see, and answers once the prompt is answered.
+
+| Field | Meaning |
+| --- | --- |
+| `request` | The permission's name, one of the eight. Required. |
+| `provisional` | `true` asks iOS for provisional notifications, which shows no prompt, so the answer comes at once. Only for `notifications` on iOS; anywhere else it's `400 bad_request`. |
+| `timeout` | Milliseconds to wait for the prompt's answer, `30000` when it's left out and at most `120000`. When it runs out the answer is `408 timeout`, with the message `camera's prompt wasn't answered after 30000 ms`. |
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"request": "camera"}' http://127.0.0.1:7528/permissions
+```
+
+The answer has the same shape as [`GET /permissions`](#get-permissions), with only the permission asked for, read after the prompt was answered:
+
+```json
+{ "permissions": { "camera": { "state": "granted" } } }
+```
+
+- A permission that needs no prompt answers at once with its state: one already decided on iOS, which shows no prompt a second time, one already granted on Android, and one the Android version has no prompt for.
+- While the prompt is up the request holds the [queue](#requests), so other requests wait behind it. Answer the prompt from the computer with an OS touch ([How `slate drive` uses it](#how-slate-drive-uses-it)).
+- A request for a permission whose prompt is already up from an earlier request that timed out doesn't ask again; it waits on the same prompt.
+- On Android, `location` asks for fine and coarse location together, since Android 12 ignores a request for fine alone, and `photos` asks for `READ_MEDIA_IMAGES` from Android 13 and `READ_EXTERNAL_STORAGE` before it. The request goes through the app's activity; an app without one gets `422 failed`.
+- On iOS a request whose usage key is missing from the app's `Info.plist` gets `422 failed` naming the key, rather than being sent: iOS stops an app that asks without it.
+- On a platform other than Android or iOS, both endpoints answer `501 unsupported`.
+
 ## Errors
 
 Every error is a JSON body with an HTTP status:
@@ -449,15 +506,15 @@ Every error is a JSON body with an HTTP status:
 | 403 | `forbidden` | The `Host` isn't loopback, or the request has an `Origin`. | Request `127.0.0.1` without an `Origin` header. |
 | 404 | `no_endpoint` | No such path, or the wrong method for it. | Use an endpoint on this page. |
 | 404 | `no_node` | The target matches no node. | Wait for it with [`POST /wait`](#post-wait), or check the tree. |
-| 408 | `timeout` | A wait ran out. | Wait longer, or check the target. |
+| 408 | `timeout` | A wait ran out, or a permission's prompt wasn't answered in time. | Wait longer, check the target, or answer the prompt. |
 | 409 | `ambiguous` | The target matches several nodes. The message lists them. | Add a role, label or id, or send a `ref`. |
 | 409 | `stale` | The `ref` is from an older tree and the server can't vouch for it. | Read the tree and pick again. |
 | 413 | `too_large` | The body is over 1 MiB. | Send less. |
 | 422 | `no_action` | The node doesn't have that action. | Check its `actions`. A click at its middle may work where a press doesn't. |
 | 422 | `disabled` | The node is disabled. | Wait for it to be enabled. |
 | 422 | `out_of_view` | The node's middle is outside the window or scrolled out of a scroll area. | `show` it or scroll to it first. |
-| 422 | `failed` | The app turned the action down, such as a menu item that's disabled or not there. The message says why. | Read the message. |
-| 501 | `unsupported` | This server doesn't do that act form, or can't take a shot. | Check `act` in [`GET /info`](#get-info). |
+| 422 | `failed` | The app turned the action down, such as a menu item that's disabled or not there, or couldn't ask for a permission. The message says why. | Read the message. |
+| 501 | `unsupported` | This server doesn't do that act form, can't take a shot, or runs where there are no permissions to read. | Check `act` in [`GET /info`](#get-info). |
 | 500 | `internal` | The server failed. | Report it with the message. |
 
 ## How `slate drive` uses it

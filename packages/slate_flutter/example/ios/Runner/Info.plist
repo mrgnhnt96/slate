@@ -24,6 +24,12 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Slate's tests ask for the camera to check its prompt.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Slate's tests ask for your location to check its prompt.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Slate's tests ask for your photos to check its prompt.</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

@@ -283,6 +283,68 @@ struct ViewOrigin: Hashable, CustomStringConvertible {
   }
 }
 
+/// One permission as the OS has it, before the Dart side turns it into a
+/// state: see `lib/src/permissions.dart`.
+///
+/// Generated class from Pigeon that represents data sent in messages.
+struct PermissionReading: Hashable, CustomStringConvertible {
+  /// Slate's name for it, such as `camera`.
+  var name: String
+  /// iOS: the framework's own authorization status, as its raw value
+  /// (`AVAuthorizationStatus`, `PHAuthorizationStatus` and so on), or -1
+  /// when the framework can't be loaded. Android: 1 when granted, 0 when
+  /// not.
+  var status: Int64
+  /// Android: false when this API level has no runtime permission for it,
+  /// so the app has it from install. iOS: always true.
+  var exists: Bool
+  /// Android: `shouldShowRequestPermissionRationale`, null without an
+  /// activity. iOS: null.
+  var rationale: Bool? = nil
+
+
+  // swift-format-ignore: AlwaysUseLowerCamelCase
+  static func fromList(_ pigeonVar_list: [Any?]) -> PermissionReading? {
+    let name = pigeonVar_list[0] as! String
+    let status = pigeonVar_list[1] as! Int64
+    let exists = pigeonVar_list[2] as! Bool
+    let rationale: Bool? = nilOrValue(pigeonVar_list[3])
+
+    return PermissionReading(
+      name: name,
+      status: status,
+      exists: exists,
+      rationale: rationale
+    )
+  }
+  func toList() -> [Any?] {
+    return [
+      name,
+      status,
+      exists,
+      rationale,
+    ]
+  }
+  static func == (lhs: PermissionReading, rhs: PermissionReading) -> Bool {
+    if Swift.type(of: lhs) != Swift.type(of: rhs) {
+      return false
+    }
+    return MessagesPigeonInternal.deepEquals(lhs.name, rhs.name) && MessagesPigeonInternal.deepEquals(lhs.status, rhs.status) && MessagesPigeonInternal.deepEquals(lhs.exists, rhs.exists) && MessagesPigeonInternal.deepEquals(lhs.rationale, rhs.rationale)
+  }
+
+  func hash(into hasher: inout Hasher) {
+    hasher.combine("PermissionReading")
+    MessagesPigeonInternal.deepHash(value: name, hasher: &hasher)
+    MessagesPigeonInternal.deepHash(value: status, hasher: &hasher)
+    MessagesPigeonInternal.deepHash(value: exists, hasher: &hasher)
+    MessagesPigeonInternal.deepHash(value: rationale, hasher: &hasher)
+  }
+
+  public var description: String {
+    return "PermissionReading(name: \(String(describing: name)), status: \(String(describing: status)), exists: \(String(describing: exists)), rationale: \(String(describing: rationale)))"
+  }
+}
+
 private class MessagesPigeonCodecReader: FlutterStandardReader {
   override func readValue(ofType type: UInt8) -> Any? {
     switch type {
@@ -290,6 +352,8 @@ private class MessagesPigeonCodecReader: FlutterStandardReader {
       return AppInfo.fromList(self.readValue() as! [Any?])
     case 130:
       return ViewOrigin.fromList(self.readValue() as! [Any?])
+    case 131:
+      return PermissionReading.fromList(self.readValue() as! [Any?])
     default:
       return super.readValue(ofType: type)
     }
@@ -303,6 +367,9 @@ private class MessagesPigeonCodecWriter: FlutterStandardWriter {
       super.writeValue(value.toList())
     } else if let value = value as? ViewOrigin {
       super.writeByte(130)
+      super.writeValue(value.toList())
+    } else if let value = value as? PermissionReading {
+      super.writeByte(131)
       super.writeValue(value.toList())
     } else {
       super.writeValue(value)
@@ -343,6 +410,15 @@ protocol SlateHostApi {
   /// iOS: the Flutter view controller's view in its window, which fills the
   /// screen. Null when there's no view yet.
   func viewOrigin() throws -> ViewOrigin?
+  /// Every permission in [names], read without asking. Async because iOS
+  /// reads notifications' settings with a callback.
+  func permissions(names: [String], completion: @escaping (Result<[PermissionReading], Error>) -> Void)
+  /// Makes the app's own OS request for [name] and answers once the user
+  /// has, or at once when the OS shows no prompt: a permission already
+  /// answered, Android below the API level it starts at, or iOS
+  /// notifications with [provisional]. Fails with code `failed` when the
+  /// app can't ask, such as with no activity on Android.
+  func requestPermission(name: String, provisional: Bool, completion: @escaping (Result<PermissionReading, Error>) -> Void)
 }
 
 /// Generated setup class from Pigeon to handle messages through the `binaryMessenger`.
@@ -416,6 +492,48 @@ class SlateHostApiSetup {
       }
     } else {
       viewOriginChannel.setMessageHandler(nil)
+    }
+    /// Every permission in [names], read without asking. Async because iOS
+    /// reads notifications' settings with a callback.
+    let permissionsChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.slate_flutter.SlateHostApi.permissions\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      permissionsChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let namesArg = args[0] as! [String]
+        api.permissions(names: namesArg) { result in
+          switch result {
+          case .success(let res):
+            reply(wrapResult(res))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      permissionsChannel.setMessageHandler(nil)
+    }
+    /// Makes the app's own OS request for [name] and answers once the user
+    /// has, or at once when the OS shows no prompt: a permission already
+    /// answered, Android below the API level it starts at, or iOS
+    /// notifications with [provisional]. Fails with code `failed` when the
+    /// app can't ask, such as with no activity on Android.
+    let requestPermissionChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.slate_flutter.SlateHostApi.requestPermission\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      requestPermissionChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let nameArg = args[0] as! String
+        let provisionalArg = args[1] as! Bool
+        api.requestPermission(name: nameArg, provisional: provisionalArg) { result in
+          switch result {
+          case .success(let res):
+            reply(wrapResult(res))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      requestPermissionChannel.setMessageHandler(nil)
     }
   }
 }

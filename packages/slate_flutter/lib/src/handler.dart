@@ -6,6 +6,7 @@ import 'dart:typed_data' show BytesBuilder;
 import 'driver.dart';
 import 'errors.dart';
 import 'messages.g.dart';
+import 'permissions.dart';
 
 /// The largest request body the server reads.
 const int maxBody = 1024 * 1024;
@@ -15,10 +16,12 @@ const Set<String> _loopbackHosts = {'127.0.0.1', 'localhost', '[::1]'};
 /// Answers each request as docs/protocol.md says, one at a time in the
 /// order they arrive.
 class SlateHandler {
-  SlateHandler({required this.driver, required this.app, required String token}) : _token = utf8.encode(token);
+  SlateHandler({required this.driver, required this.app, required this.permissions, required String token})
+    : _token = utf8.encode(token);
 
   final SlateDriver driver;
   final AppInfo app;
+  final SlatePermissions permissions;
   final List<int> _token;
   Future<void> _last = Future.value();
 
@@ -40,6 +43,10 @@ class SlateHandler {
           await _json(response, await driver.act(await _body(request)));
         case ('POST', '/wait'):
           await _json(response, await driver.wait(await _body(request)));
+        case ('GET', '/permissions'):
+          await _json(response, await permissions.read());
+        case ('POST', '/permissions'):
+          await _json(response, await permissions.request(await _body(request)));
         case ('GET', '/shot'):
           final (png, scale) = await driver.shot();
           response.headers

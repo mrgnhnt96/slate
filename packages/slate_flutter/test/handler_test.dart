@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:slate_flutter/src/driver.dart';
 import 'package:slate_flutter/src/handler.dart';
 import 'package:slate_flutter/src/messages.g.dart';
+import 'package:slate_flutter/src/permissions.dart';
 import 'package:slate_flutter/src/server.dart';
 
 const String token = 'test-token-0123456789abcdef0123456789';
@@ -61,7 +62,14 @@ void main() {
     await tester.runAsync(() async {
       server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final app = AppInfo(id: 'dev.slate.test', name: 'Test', version: '1.0.0', build: '1');
-      server.listen(SlateHandler(driver: driver, app: app, token: token).call);
+      server.listen(
+        SlateHandler(
+          driver: driver,
+          app: app,
+          permissions: SlatePermissions(_Host(), platform: 'ios'),
+          token: token,
+        ).call,
+      );
       // Widget tests swap HttpClient for one that answers 400 to all.
       client = HttpOverrides.runWithHttpOverrides(HttpClient.new, _Real());
       try {
@@ -113,6 +121,28 @@ void main() {
         'error': {'code': 'no_endpoint', 'message': 'no endpoint is GET /nope'},
       });
       expect((await send('POST', '/tree')).status, 404);
+    });
+  });
+
+  testWidgets('GET /permissions reads and POST /permissions asks', (tester) async {
+    await serve(tester, () async {
+      final read = await send('GET', '/permissions');
+      expect(read.status, 200);
+      final states = (read.json! as Map)['permissions'] as Map;
+      expect(states['camera'], {'state': 'not-asked'});
+      expect(states['notifications'], {'state': 'provisional'});
+
+      final asked = await send('POST', '/permissions', json: {'request': 'camera'});
+      expect(asked.status, 200);
+      expect(asked.json, {
+        'permissions': {
+          'camera': {'state': 'granted'},
+        },
+      });
+
+      final unknown = await send('POST', '/permissions', json: {'request': 'teleport'});
+      expect(unknown.status, 400);
+      expect((unknown.json! as Map)['error'], containsPair('code', 'bad_request'));
     });
   });
 
@@ -177,3 +207,16 @@ void main() {
 
 /// HttpOverrides that override nothing, so HttpClient is the real one.
 class _Real extends HttpOverrides {}
+
+/// A platform side where the camera hasn't been asked, notifications are
+/// provisional, and every request is granted at once.
+class _Host extends SlateHostApi {
+  @override
+  Future<List<PermissionReading>> permissions(List<String> names) async => [
+    for (final name in names) PermissionReading(name: name, status: name == 'notifications' ? 3 : 0, exists: true),
+  ];
+
+  @override
+  Future<PermissionReading> requestPermission(String name, bool provisional) async =>
+      PermissionReading(name: name, status: 3, exists: true);
+}

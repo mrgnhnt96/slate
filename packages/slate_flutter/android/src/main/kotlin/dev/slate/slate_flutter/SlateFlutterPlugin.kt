@@ -27,6 +27,11 @@ class SlateFlutterPlugin :
     /** The activity the app shows, for where its Flutter view is on the screen. */
     private var activity: Activity? = null
 
+    /** The binding the permission listener is added to, while there's an activity. */
+    private var binding: ActivityPluginBinding? = null
+
+    private val access = Permissions { context }
+
     /** Whether the launch intent has been read; it's read once, from the first activity. */
     private var read = false
     private var token: String? = null
@@ -42,6 +47,7 @@ class SlateFlutterPlugin :
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         SlateHostApi.setUp(binding.binaryMessenger, null)
         context = null
+        access.cancel()
         answer(null)
     }
 
@@ -51,7 +57,7 @@ class SlateFlutterPlugin :
      * `onNewIntent` or another activity, never change it.
      */
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
-        activity = binding.activity
+        attach(binding)
         if (read) return
         val intent = binding.activity.intent
         val launched = intent?.getStringExtra(TOKEN_EXTRA)
@@ -59,16 +65,44 @@ class SlateFlutterPlugin :
         answer(launched)
     }
 
+    /** A request asked before a config change is answered to the activity that comes after it. */
     override fun onDetachedFromActivityForConfigChanges() {
-        activity = null
+        detach()
     }
 
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
-        activity = binding.activity
+        attach(binding)
     }
 
     override fun onDetachedFromActivity() {
+        detach()
+        access.cancel()
+    }
+
+    private fun attach(binding: ActivityPluginBinding) {
+        activity = binding.activity
+        access.activity = binding.activity
+        binding.addRequestPermissionsResultListener(access)
+        this.binding = binding
+    }
+
+    private fun detach() {
+        binding?.removeRequestPermissionsResultListener(access)
+        binding = null
         activity = null
+        access.activity = null
+    }
+
+    override fun permissions(names: List<String>, callback: (Result<List<PermissionReading>>) -> Unit) {
+        callback(runCatching { names.map(access::read) })
+    }
+
+    override fun requestPermission(name: String, provisional: Boolean, callback: (Result<PermissionReading>) -> Unit) {
+        try {
+            access.request(name, callback)
+        } catch (error: FlutterError) {
+            callback(Result.failure(error))
+        }
     }
 
     /** The FlutterView's top left on the screen, in pixels. */
