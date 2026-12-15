@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 use slate::steps::{self, Compare, NodeValue, SetValue, Step};
 use slate::test_lang::values::{Eval, Expr, Statement};
-use slate::test_lang::{Ask, Flow, Guard, Imported, Name, NameKind, Over, Param, When};
+use slate::test_lang::{Ask, Flow, Guard, Hole, Imported, Name, NameKind, Over, Param, RunVars, Values, When};
 use slate::wire::Info;
 
 use crate::DriveArgs;
@@ -79,6 +79,12 @@ pub enum Item {
         value: Option<Expr>,
         code: String,
     },
+    /// A `.slate` line with `${…}` in it: its item with the test's values
+    /// filled in as it plays.
+    Fill {
+        holes: Vec<Hole>,
+        item: Box<Item>,
+    },
 }
 
 impl Item {
@@ -89,7 +95,43 @@ impl Item {
             Item::StopRecord(name) => format!("stop_record {name:?}"),
             Item::Value(eval) => eval.code.clone(),
             Item::Call { code, .. } | Item::Block { code, .. } | Item::Return { code, .. } => code.clone(),
+            Item::Fill { holes, item } => {
+                holes.iter().fold(item.describe(), |text, hole| text.replace(&hole.token, &hole.written()))
+            }
         }
+    }
+
+    /// The item, a block's or a call's under its `${…}`.
+    fn inner(&self) -> &Item {
+        match self {
+            Item::Fill { item, .. } => item,
+            item => item,
+        }
+    }
+
+    /// The item with `values` where its `${…}` were. A block's own lines keep
+    /// theirs, to fill as they play.
+    fn filled(&self, values: &Values) -> Result<Item, String> {
+        Ok(match self {
+            Item::Step(step) => Item::Step(values.step(step)?),
+            Item::Record { name, encoding } => Item::Record { name: values.name(name), encoding: *encoding },
+            Item::StopRecord(name) => Item::StopRecord(values.name(name)),
+            Item::Value(eval) => Item::Value(values.eval(eval)?),
+            Item::Call { name, args, code, bind } => Item::Call {
+                name: name.clone(),
+                args: args.iter().map(|arg| values.expr(arg)).collect::<Result<_, _>>()?,
+                code: values.text(code),
+                bind: bind.clone(),
+            },
+            Item::Block { flow, code, lines } => {
+                Item::Block { flow: values.flow(flow)?, code: values.text(code), lines: lines.clone() }
+            }
+            Item::Return { value, code } => Item::Return {
+                value: value.as_ref().map(|value| values.expr(value)).transpose()?,
+                code: values.text(code),
+            },
+            Item::Fill { item, .. } => item.filled(values)?,
+        })
     }
 }
 
@@ -164,7 +206,7 @@ impl Test {
 
     /// Whether a step compares a picture, which `--to` alone can do.
     pub fn compares(&self) -> bool {
-        self.leaves(&self.lines).iter().any(|item| matches!(item, Item::Step(Step::Compare(_))))
+        self.leaves(&self.lines).iter().any(|item| matches!(item.inner(), Item::Step(Step::Compare(_))))
     }
 
     /// Whether a line is the runner's own: a recording, a value line, a
@@ -175,12 +217,12 @@ impl Test {
 
     /// Whether a line has values in it, which only the runner works out.
     pub fn has_values(&self) -> bool {
-        self.leaves(&self.lines).iter().any(|item| matches!(item, Item::Value(_)))
+        self.leaves(&self.lines).iter().any(|item| matches!(item, Item::Value(_) | Item::Fill { .. }))
     }
 
     /// Whether a line calls a function or is a block.
     pub fn has_flow(&self) -> bool {
-        self.lines.iter().any(|line| matches!(line.item, Item::Call { .. } | Item::Block { .. }))
+        self.lines.iter().any(|line| matches!(line.item.inner(), Item::Call { .. } | Item::Block { .. }))
     }
 
     /// The items `lines` play, blocks' and called functions' too, each
@@ -193,7 +235,7 @@ impl Test {
 
     fn walk<'t>(&'t self, lines: &'t [Line], called: &mut Vec<&'t str>, found: &mut Vec<&'t Item>) {
         for line in lines {
-            match &line.item {
+            match line.item.inner() {
                 Item::Block { lines, .. } => self.walk(lines, called, found),
                 Item::Call { name, .. } => {
                     if let Some((name, function)) = self.functions.get_key_value(name.as_str())
@@ -203,7 +245,7 @@ impl Test {
                         self.walk(&function.lines, called, found);
                     }
                 }
-                item => found.push(item),
+                _ => found.push(&line.item),
             }
         }
     }
@@ -221,8 +263,77 @@ impl Test {
     }
 }
 
+/// Fills a steps file's run variables in, and says which a `.slate` file
+/// may name.
+pub trait Expander {
+    /// The text of the file at `path` with its `${…}` filled in.
+    fn expand(&mut self, path: &Path, text: &str) -> Result<String, String>;
+
+    /// The run variables the `.slate` file at `path` may name: any, unless
+    /// it's known which.
+    fn run_vars(&mut self, path: &Path) -> RunVars {
+        let _ = path;
+        RunVars::Any
+    }
+}
+
+impl<F: FnMut(&Path, &str) -> Result<String, String>> Expander for F {
+    fn expand(&mut self, path: &Path, text: &str) -> Result<String, String> {
+        self(path, text)
+    }
+}
+
 /// Fills a steps file's `${…}` in: its path and text in, the text out.
-pub type Expand<'a> = &'a mut dyn FnMut(&Path, &str) -> Result<String, String>;
+pub type Expand<'a> = &'a mut dyn Expander;
+
+/// The run variables of the file at `path`: those slate.toml, its folder's
+/// file and `--var` declare, and slate's own. Any, when they can't be read.
+fn run_vars(explicit: Option<&Path>, path: &Path, flags: &config::Flags) -> RunVars {
+    match config::vars_for(explicit, path, flags) {
+        Ok(vars) => {
+            RunVars::Known(vars.0.into_keys().chain(config::BUILT_INS.iter().map(|name| (*name).to_owned())).collect())
+        }
+        Err(_) => RunVars::Any,
+    }
+}
+
+/// The run's variables filled into each file it reads, `.slate` files'
+/// leaving the test's values for their lines to fill.
+struct RunFill<'a> {
+    explicit: Option<&'a Path>,
+    flags: &'a config::Flags,
+    /// The variables of each file with a secret, for the report to hide.
+    secrets: Vec<Vars>,
+}
+
+impl Expander for RunFill<'_> {
+    fn expand(&mut self, path: &Path, text: &str) -> Result<String, String> {
+        let vars = config::vars_for(self.explicit, path, self.flags)?;
+        let expanded = if lang::is_test_file(path) { vars.expand_slate(text)? } else { vars.expand_json(text, &[])? };
+        if vars.has_secrets() {
+            self.secrets.push(vars);
+        }
+        Ok(expanded)
+    }
+
+    fn run_vars(&mut self, path: &Path) -> RunVars {
+        run_vars(self.explicit, path, self.flags)
+    }
+}
+
+/// `slate check`'s: the files as written, with the names of their run
+/// variables.
+struct Unfilled;
+
+impl Expander for Unfilled {
+    fn expand(&mut self, _: &Path, text: &str) -> Result<String, String> {
+        Ok(text.to_owned())
+    }
+
+    fn run_vars(&mut self, path: &Path) -> RunVars {
+        run_vars(None, path, &config::Flags::default())
+    }
+}
 
 /// Leaves a file's `${…}` as they are.
 pub fn unexpanded(_: &Path, text: &str) -> Result<String, String> {
@@ -236,16 +347,17 @@ enum Unread {
     Parse(String),
 }
 
-/// Reads a steps file as a test, or a `.slate` file as its tests.
+/// Reads a steps file as a test, or a `.slate` file as its tests, as
+/// written: each `${…}` naming a run variable or a test's value.
 pub fn read(path: &Path) -> Result<Vec<Test>, String> {
-    read_with(path, &mut unexpanded).map_err(|(Unread::Expand(problem) | Unread::Parse(problem))| problem)
+    read_with(path, &mut Unfilled).map_err(|(Unread::Expand(problem) | Unread::Parse(problem))| problem)
 }
 
 fn read_with(path: &Path, expand: Expand) -> Result<Vec<Test>, Unread> {
     let text =
         std::fs::read_to_string(path).map_err(|error| Unread::Parse(format!("reading {}: {error}", path.display())))?;
     let file = path.display().to_string();
-    let expanded = expand(path, &text).map_err(|problem| Unread::Expand(format!("{file}: {problem}")))?;
+    let expanded = expand.expand(path, &text).map_err(|problem| Unread::Expand(format!("{file}: {problem}")))?;
     if lang::is_test_file(path) {
         return lang::tests(path, &expanded, expand).map_err(Unread::Parse);
     }
@@ -593,7 +705,7 @@ impl Test {
         fn has(lines: &[Line], at: usize) -> bool {
             lines
                 .iter()
-                .any(|line| line.line == at || matches!(&line.item, Item::Block { lines, .. } if has(lines, at)))
+                .any(|line| line.line == at || matches!(line.item.inner(), Item::Block { lines, .. } if has(lines, at)))
         }
         let file = |path: &Path| std::fs::canonicalize(path).ok();
         let at = file(&breakpoint.file);
@@ -899,6 +1011,14 @@ impl<W: Write> Player<'_, '_, W> {
             Item::Call { name, args, code, bind } => self.call(line, name, args, code, bind.as_deref()),
             Item::Return { value, .. } => self.give(line, value.as_ref()),
             Item::Block { flow, lines, .. } => self.block(line, flow, lines),
+            Item::Fill { holes, item }
+                if matches!(**item, Item::Call { .. } | Item::Block { .. } | Item::Return { .. }) =>
+            {
+                match self.filled(holes, item) {
+                    Ok(item) => self.line(&Line { item, line: line.line }),
+                    Err(problem) => Err(self.failed(line, problem)),
+                }
+            }
             _ => self.leaf(line),
         };
         self.names.truncate(outer);
@@ -998,6 +1118,20 @@ impl<W: Write> Player<'_, '_, W> {
 
     fn described(&self, item: &Item) -> String {
         format!("{}{}", self.context.concat(), item.describe())
+    }
+
+    /// `item` with the values of its `${…}`, each worked out in the test's
+    /// scope as text.
+    fn filled(&mut self, holes: &[Hole], item: &Item) -> Result<Item, Problem> {
+        let mut values = Values::default();
+        for hole in holes {
+            let value = self.eval(&hole.path).and_then(|value| value.text()).map_err(|mut problem| {
+                problem.message = format!("{}: {}", hole.written(), problem.message);
+                problem
+            })?;
+            values.add(hole, value);
+        }
+        item.filled(&values).map_err(Problem::error)
     }
 
     /// Works out a value in the test's scope.
@@ -1148,13 +1282,24 @@ impl<W: Write> Player<'_, '_, W> {
             // steps told as `if #banner is visible › tap #close`.
             Flow::If => {
                 for branch in lines {
-                    let Item::Block { flow: Flow::Branch(guard), code, lines: inner } = &branch.item else {
-                        continue;
-                    };
                     // The first is on the if's line, which paused already.
                     if branch.line != line.line {
                         self.pause(branch)?;
                     }
+                    let filled;
+                    let item = match &branch.item {
+                        Item::Fill { holes, item } => match self.filled(holes, item) {
+                            Ok(item) => {
+                                filled = item;
+                                &filled
+                            }
+                            Err(problem) => return Err(self.failed(branch, problem)),
+                        },
+                        item => item,
+                    };
+                    let Item::Block { flow: Flow::Branch(guard), code, lines: inner } = item else {
+                        continue;
+                    };
                     let outer = self.names.len();
                     let names = self.names_of(branch);
                     self.names.extend(names);
@@ -1246,13 +1391,26 @@ impl<W: Write> Player<'_, '_, W> {
     /// A step, or a recording's or value line: played and told.
     fn leaf(&mut self, line: &Line) -> Result<(), Fail> {
         let index = self.report.steps.len() + 1;
-        let mut described = self.described(&line.item);
         let started = Instant::now();
+        // A line with `${…}` plays with the values in, and says it so.
+        let filled;
+        let (item, unfilled) = match &line.item {
+            Item::Fill { holes, item } => match self.filled(holes, item) {
+                Ok(item) => {
+                    filled = item;
+                    (&filled, None)
+                }
+                Err(problem) => (&line.item, Some(problem)),
+            },
+            item => (item, None),
+        };
+        let mut described = self.described(item);
         // What a step that failed saved, for the report to show.
         let mut kept = Vec::new();
         let (client, info, dir, options) = (self.client, self.info, self.dir, self.options);
         let left = self.left();
-        let result = match (self.overdue(), &line.item) {
+        // Past a timeout, or a value that didn't fill, it doesn't play.
+        let result = match (self.overdue().or(unfilled), item) {
             (Some(problem), _) => Err(problem),
             (None, Item::Step(Step::Compare(compare))) => {
                 let done = visual::compare(client, compare, self.baselines, dir);
@@ -1300,7 +1458,9 @@ impl<W: Write> Player<'_, '_, W> {
                     Err(problem) => Err(problem),
                 }
             }
-            (None, Item::Call { .. } | Item::Block { .. } | Item::Return { .. }) => unreachable!("played by line()"),
+            (None, Item::Call { .. } | Item::Block { .. } | Item::Return { .. } | Item::Fill { .. }) => {
+                unreachable!("played by line()")
+            }
         };
         // A step that ends past a timeout fails it.
         let result = match (result, self.overdue()) {
@@ -1378,7 +1538,9 @@ fn refused(info: &Info, test: &Test) -> Result<(), (usize, Problem)> {
     for (index, line) in test.lines.iter().enumerate() {
         // A block's or a called function's steps are its line's.
         for item in test.leaves(std::slice::from_ref(line)) {
-            // A value line plays as the step it says, with a value made up here.
+            // A value line plays as the step it says, with a value made up
+            // here; a line with `${…}` asks the same of the app filled or not.
+            let item = item.inner();
             let placeholder = match item {
                 Item::Value(Eval { statement: Statement::Type(_), .. }) => Some(Step::Type(String::new())),
                 Item::Value(Eval { statement: Statement::Set { node, .. }, .. }) => {
@@ -1518,16 +1680,10 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<Walk>>) -> Result<Code, Exi
     let explicit = args.project.config.as_deref();
     // A connection's app is its own: the folders' files can't disagree on it.
     let folders: &[PathBuf] = if args.to.is_some() { &[] } else { &args.steps };
-    let mut secrets: Vec<Vars> = Vec::new();
     // Read first: a file that doesn't read stops the run before anything else.
-    let tests = read_all_with(&args.steps, &mut |path, text| {
-        let vars = config::vars_for(explicit, path, &flags)?;
-        let expanded = vars.expand_json(text, &[])?;
-        if vars.has_secrets() {
-            secrets.push(vars);
-        }
-        Ok(expanded)
-    })?;
+    let mut fill = RunFill { explicit, flags: &flags, secrets: Vec::new() };
+    let tests = read_all_with(&args.steps, &mut fill)?;
+    let secrets = fill.secrets;
     let tests = picked(tests, &args.tag, &args.skip_tag, &args.test)?;
     let debug = debugging
         .then(|| Debugger::new(&args.break_at, Box::new(BufReader::new(std::io::stdin()))))
@@ -1817,7 +1973,7 @@ pub fn check(paths: &[PathBuf]) -> Result<Code, Exit> {
 pub(crate) fn server_ready(test: &Test) -> Result<(), String> {
     for (index, line) in test.lines.iter().enumerate() {
         for item in test.leaves(std::slice::from_ref(line)) {
-            if let Item::Step(step) = item {
+            if let Item::Step(step) = item.inner() {
                 let body = serde_json::to_value(step).map_err(|error| error.to_string())?;
                 if step.act_form().is_some() {
                     remote::selectors(&body)
@@ -2345,6 +2501,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod fill_tests;
 #[cfg(test)]
 mod flow_tests;
 #[cfg(test)]

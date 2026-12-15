@@ -84,6 +84,7 @@
 mod condition;
 mod cursor;
 mod defs;
+pub mod fill;
 mod statement;
 pub mod values;
 
@@ -100,6 +101,8 @@ use crate::steps::Step;
 use cursor::Cursor;
 use defs::{Defs, Ref, Sig};
 use values::{Expr, Names};
+
+pub use fill::{Fill, Hole, RunVars, Values};
 
 /// A `.slate` file, read.
 #[derive(Clone, Debug, PartialEq)]
@@ -225,6 +228,13 @@ pub struct Source {
 pub trait Loader {
     /// The file `import "path"` names, written in the file called `from`.
     fn load(&mut self, from: &str, path: &str) -> Result<Source, String>;
+
+    /// The run variables the file called `name` may name as `${name}`. None
+    /// by default.
+    fn run_vars(&mut self, name: &str) -> RunVars {
+        let _ = name;
+        RunVars::default()
+    }
 }
 
 /// A file read on its own: it imports nothing.
@@ -389,6 +399,8 @@ pub enum Action {
     Block(Block),
     /// `return`, in a function.
     Return(Return),
+    /// An action with `${…}` in it, filled in as it plays.
+    Fill(Fill),
 }
 
 /// How a recording is saved.
@@ -512,7 +524,13 @@ fn read(
     global: Option<Source>,
     importer: &mut Importer,
 ) -> (File, Defs, Vec<Error>) {
+    let name = importer.reading.last().cloned().unwrap_or_default();
+    let run = importer.loader.run_vars(&name);
+    let (mut holes, lift_errors) = fill::lift(text, run.clone());
+    let lifted = std::mem::take(&mut holes.text);
+    let text = lifted.as_str();
     let mut first = Reader::new(text, Defs::of(library.clone()));
+    first.defs.run = run;
     let mut imported = Vec::new();
     let mut hooks = Vec::new();
     if let Some(global) = global {
@@ -539,6 +557,7 @@ fn read(
     first.definitions();
     let mut reader = Reader::new(text, first.defs);
     reader.errors = first.errors;
+    reader.holes = holes;
     let mut file =
         File { app: None, tests: Vec::new(), functions: Vec::new(), hooks: Vec::new(), names: BTreeMap::new() };
     while let Some(mut cursor) = reader.next_line() {
@@ -627,18 +646,37 @@ fn read(
     hooks.append(&mut file.hooks);
     file.hooks = hooks;
     file.names = reader.defs.refs.used();
-    reader.errors.sort_by_key(|error| (error.line, error.column));
-    reader.errors.dedup();
-    (file, reader.defs, reader.errors)
+    // What the run fills in itself stays as written.
+    let holes = &reader.holes;
+    if let Some(app) = &mut file.app {
+        app.env.iter_mut().for_each(|(_, value)| holes.restore(value));
+        if let Some((program, args)) = &mut app.run {
+            holes.restore(program);
+            args.iter_mut().for_each(|arg| holes.restore(arg));
+        }
+    }
+    file.tests.iter_mut().for_each(|test| holes.restore(&mut test.name));
+    // The lift's own are at the text as written already.
+    let mut errors = lift_errors;
+    errors.append(&mut reader.holes.found);
+    errors.extend(reader.holes.untaken());
+    errors.extend(reader.errors.drain(..).map(|error| reader.holes.place(error)));
+    errors.sort_by_key(|error| (error.line, error.column));
+    errors.dedup();
+    (file, reader.defs, errors)
 }
 
 /// Whether `lines` have a `return` with a value, in blocks too.
 fn gives_value(lines: &[Line]) -> bool {
-    lines.iter().any(|line| match &line.action {
-        Action::Return(Return { value, .. }) => value.is_some(),
-        Action::Block(block) => gives_value(&block.lines),
-        _ => false,
-    })
+    fn gives(action: &Action) -> bool {
+        match action {
+            Action::Return(Return { value, .. }) => value.is_some(),
+            Action::Block(block) => gives_value(&block.lines),
+            Action::Fill(fill) => gives(&fill.action),
+            _ => false,
+        }
+    }
+    lines.iter().any(|line| gives(&line.action))
 }
 
 /// The calls in `lines`, in blocks too: each function's name and line.
@@ -648,6 +686,11 @@ fn calls(lines: &[Line]) -> Vec<(&str, usize)> {
         match &line.action {
             Action::Call(call) => found.push((call.name.as_str(), line.line)),
             Action::Block(block) => found.extend(calls(&block.lines)),
+            Action::Fill(fill) => match &*fill.action {
+                Action::Call(call) => found.push((call.name.as_str(), line.line)),
+                Action::Block(block) => found.extend(calls(&block.lines)),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -716,6 +759,8 @@ struct Reader<'a> {
     temps: usize,
     /// Each call whose value a line takes, and the problem if it has none.
     valued: Vec<(String, Error)>,
+    /// The `${…}` the file's lines have.
+    holes: fill::Lifted,
 }
 
 /// Where a test's or a function's lines are read.
@@ -740,6 +785,7 @@ impl<'a> Reader<'a> {
             defs,
             temps: 0,
             valued: Vec::new(),
+            holes: Default::default(),
         }
     }
     /// A problem with a whole line, pointing where its code starts.
@@ -1203,6 +1249,9 @@ impl<'a> Reader<'a> {
             return;
         }
         let code = cursor.code().to_owned();
+        let Some(holes) = self.holes.take(line, &|name| ctx.names.has(name)) else {
+            return;
+        };
         // A `shell` command's own `timeout 2m` is its option, not the line's.
         let timeout = match if has_shell(&code) { Ok(None) } else { cursor.timeout_suffix() } {
             Ok(timeout) => timeout,
@@ -1218,11 +1267,16 @@ impl<'a> Reader<'a> {
                 return;
             }
         };
-        let read = actions.into_iter().map(|action| Line { action, line });
+        let read = fill::wrap(actions, &holes).into_iter().map(|action| Line { action, line });
         match timeout {
             None => lines.extend(read),
             Some((_, ms)) => lines.push(Line {
-                action: Action::Block(Block { flow: Flow::Timeout(ms), code, lines: read.collect() }),
+                // Its line plays filled; what it says is as written.
+                action: Action::Block(Block {
+                    flow: Flow::Timeout(ms),
+                    code: holes.iter().fold(code, |code, hole| code.replace(&hole.token, &hole.written())),
+                    lines: read.collect(),
+                }),
                 line,
             }),
         }
@@ -1420,6 +1474,9 @@ impl<'a> Reader<'a> {
     fn block(&mut self, mut cursor: Cursor<'a>, ctx: &mut Ctx) -> Option<Line> {
         let line = cursor.line();
         let code = cursor.code().trim_end_matches('{').trim_end().to_owned();
+        // Its values are the lines' before it: a `for`'s own name isn't one
+        // yet. A problem with one is told, and its lines are still read.
+        let holes = self.holes.take(line, &|name| ctx.names.has(name)).unwrap_or_default();
         let opens = cursor.cut_brace();
         let flow = block_header(&mut cursor, ctx, &self.defs).and_then(|flow| {
             if opens {
@@ -1442,7 +1499,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         let lines = match flow {
-            Flow::Branch(_) => return Some(self.if_chain(line, code, flow, ctx)),
+            Flow::Branch(_) => return Some(self.if_chain(line, code, flow, holes, ctx)),
             Flow::Precondition => self.precondition(line, ctx),
             Flow::OnError => {
                 let was = std::mem::replace(&mut ctx.handler, true);
@@ -1455,24 +1512,28 @@ impl<'a> Reader<'a> {
                 self.lines(line, &what, ctx)
             }
         };
-        Some(Line { action: Action::Block(Block { flow, code, lines }), line })
+        let block = Action::Block(Block { flow, code, lines });
+        Some(Line { action: fill::wrap(vec![block], &holes).remove(0), line })
     }
 
     /// An `if` block, its first line read (`flow`, its first branch), and
     /// the `} else if` and `} else` blocks after it. A `let` in a branch is
-    /// known only in that branch, as it may not play.
-    fn if_chain(&mut self, start: usize, code: String, first: Flow, ctx: &mut Ctx) -> Line {
+    /// known only in that branch, as it may not play. Each branch's values
+    /// (`holes`, the first's) fill as it's asked.
+    fn if_chain(&mut self, start: usize, code: String, first: Flow, holes: Vec<fill::Hole>, ctx: &mut Ctx) -> Line {
         let mut branches = Vec::new();
-        let (mut flow, mut branch_code, mut at) = (first, code.clone(), start);
+        let (mut flow, mut branch_code, mut at, mut holes) = (first, code.clone(), start, holes);
         loop {
             let what = if at == start { "this if block".to_owned() } else { format!("the {branch_code} block") };
             let mut inner = Ctx { names: ctx.names.clone(), handler: ctx.handler, in_fn: ctx.in_fn };
             let (lines, closer) = self.lines_until(at, &what, &mut inner, true);
             let last = flow == Flow::Branch(None);
-            branches.push(Line { action: Action::Block(Block { flow, code: branch_code, lines }), line: at });
+            let branch = Action::Block(Block { flow, code: branch_code, lines });
+            branches.push(Line { action: fill::wrap(vec![branch], &holes).remove(0), line: at });
             let Some(mut closer) = closer else {
                 break;
             };
+            holes = self.holes.take(closer.line(), &|name| ctx.names.has(name)).unwrap_or_default();
             let opens = closer.code().ends_with('{');
             match self.else_header(&mut closer, ctx, last) {
                 Ok(next) => {
@@ -1784,6 +1845,8 @@ fn app_line(app: &mut App, cursor: &mut Cursor) -> Result<(), Error> {
     cursor.end()
 }
 
+#[cfg(test)]
+mod fill_tests;
 #[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
