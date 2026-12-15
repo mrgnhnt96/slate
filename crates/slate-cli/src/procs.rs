@@ -1087,6 +1087,9 @@ mod tests {
                 warm("fresh", 1, NOW - 10, "emulator-5554"),
                 warm("idle", 2, NOW - 601, "emulator-5554"),
                 warm("unplugged", 3, NOW - 10, "R5CT"),
+                // Stopped by something else, such as a terminal that stops
+                // what's left detached from it: forgotten, said nothing of.
+                warm("ended", 4, NOW - 10, "emulator-5554"),
             ],
         );
         let mut host = Fake {
@@ -1100,6 +1103,7 @@ mod tests {
         assert_eq!(host.signals, ["TERM -2", "TERM -3"]);
         assert!(lines[0].ends_with("unused for 10m1s"), "{lines:?}");
         assert!(lines[1].ends_with("android R5CT is gone"), "{lines:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
     }
 
     #[test]
