@@ -356,7 +356,7 @@ A `|` after a value passes it through stages, which work on each item of a list 
 
 #### Values in text, selectors and commands
 
-`${…}` puts a value into a string, a selector or a shell command, filled in as its line plays. Any line of a test, function or hook takes one: a step, a `let`, a call, a `return`, and the first line of a `for`, `if` or `else if`. Inside goes a name and its fields or indexes, `${who}`, `${who.name}`, `${users[0].id}`, `${row["first name"]}`, and nothing else: work anything more out with `let` first. The name is a `let`'s, a `for` loop's or a function's parameter from the lines before, or `test` in a `before each` or `after each` hook (`${test.name}`). `$$` is a `$`.
+`${…}` puts a value into a string, a selector or a shell command, filled in as its line plays. Any line of a test, function or hook takes one: a step, a `let`, a call, a `return`, and the first line of a `for`, `if` or `else if`. Inside goes a name and its fields or indexes, `${who}`, `${who.name}`, `${users[0].id}`, `${row["first name"]}`, and nothing else: work anything more out with `let` first. The name is a `let`'s, a `for` loop's or a function's parameter from the lines before, a `before all` block's `let` (below), or `test` in a `before each` or `after each` hook (`${test.name}`). `$$` is a `$`.
 
 ```text
 test "each row opens" {
@@ -485,6 +485,25 @@ after all {
 - `global.slate`'s `before all` and `after all` play once on each app, around everything it plays.
 - Blocks from `global.slate` and imported files play outside the file's own: the global file's first, then the imports', then the file's own before a test, and the other way round after it.
 - Their steps are in the test's report, as `before each › tap #home`. A failed before block fails the test, and its lines don't play. A failed `before all` also fails the rest of the file's tests on that app without playing them (the global file's: the rest of the run there); `after all` still plays. A failed after block fails a test that passed, and is a warning on one that failed.
+- A `let` at the top of `before all` (not one inside its `if` or `for`) is a value its file's tests and hooks read, as `id` or `${id}`, wherever in the file they are; `global.slate`'s are every file's. Each app has its own: they're set when the block plays on it, so with `--parallel` each app's tests read what its own `before all` made. A test or hook can't set one again (`let id = …` or `for id in …` is a problem in the file), and a function sees only its parameters. If the block fails, its values aren't set and the tests fail as above.
+
+```text
+before all {
+  let user = shell json "./seed-user.sh"
+}
+
+test "the seeded user signs in" {
+  type user.email into #email
+  tap text "${user.name}"
+  let signed = shell json "./last-login.sh ${user.id}"
+  expect signed.ok == true
+}
+
+after all {
+  let gone = shell text "./delete-user.sh ${user.id}"
+}
+```
+
 - They need the app's server: an app that plays the steps itself can't play them.
 
 A test's lines (and a function's) can sit in blocks:
