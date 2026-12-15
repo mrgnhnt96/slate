@@ -12,6 +12,7 @@
 //!                                        a record for each match, its fields read inside it
 //! let open = mail | filter .unread > 0 | sort by .subject | map .subject
 //! let users = shell json "scripts/users.sh"   also csv (records from the header) and text
+//! let r = shell result "exit 3" env { A: 1 } input users timeout 2m   {code, stdout, stderr}
 //! let user = random users                one of a list; random between 1 and 6
 //! let due = now + 3d | format "yyyy-MM-dd"   a date-time, plus or minus a span (ms s m h d w)
 //! let id = uuid                          random email, random name, random text 12, random digits 6
@@ -63,10 +64,17 @@ pub enum Expr {
         node: Target,
         fields: Option<Vec<(String, Expr)>>,
     },
-    /// `shell json "command"`.
+    /// `shell json "command"`, with `env { NAME: value }`, `input value`
+    /// and `timeout 2m` after it.
     Shell {
         format: Format,
         command: String,
+        /// The `env` record's fields, each a variable the command sees.
+        env: Vec<(String, Expr)>,
+        /// What the command reads from stdin.
+        input: Option<Box<Expr>>,
+        /// Its own time limit, in milliseconds (at most [`SHELL_MAX_MS`]).
+        timeout: Option<i64>,
     },
     /// `random list`.
     Random(Box<Expr>),
@@ -137,7 +145,12 @@ pub enum Format {
     Json,
     Csv,
     Text,
+    /// `shell result`: `{ code, stdout, stderr }`; a failing exit is no error.
+    Result,
 }
+
+/// The longest a `shell` command may be given: 10 minutes.
+pub const SHELL_MAX_MS: i64 = 600_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -512,18 +525,18 @@ fn primary(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
         }
         "shell" => {
             let format_at = cursor.here();
-            let format = match cursor.word("json, csv or text, like shell json \"scripts/users.sh\"")? {
+            let format = match cursor.word("json, csv, text or result, like shell json \"scripts/users.sh\"")? {
                 "json" => Format::Json,
                 "csv" => Format::Csv,
                 "text" => Format::Text,
+                "result" => Format::Result,
                 other => {
-                    return Err(
-                        cursor.error_at(format_at, format!("a command's output is json, csv or text, not {other}"))
-                    );
+                    return Err(cursor
+                        .error_at(format_at, format!("a command's output is json, csv, text or result, not {other}")));
                 }
             };
             let command = cursor.string("the command in quotes, like shell json \"scripts/users.sh\"")?;
-            return Ok(Expr::Shell { format, command });
+            return shell_options(cursor, place, format, command);
         }
         "now" => return Ok(Expr::Now),
         "uuid" => return Ok(Expr::Uuid),
@@ -582,6 +595,51 @@ fn fake(cursor: &mut Cursor, place: Place) -> Result<Option<Fake>, Error> {
 pub const FAKE_MOST: usize = 10_000;
 
 /// `{ name: value, ... }`.
+/// What follows a `shell` command: `env { NAME: value }`, `input value` and
+/// `timeout 2m`, each at most once, in any order.
+fn shell_options(cursor: &mut Cursor, place: Place, format: Format, command: String) -> Result<Expr, Error> {
+    let (mut env, mut input, mut timeout) = (None, None, None);
+    loop {
+        let at = cursor.here();
+        let Some(word) = cursor.peek_word().filter(|word| matches!(*word, "env" | "input" | "timeout")) else {
+            break;
+        };
+        cursor.eat(word);
+        let twice = |cursor: &Cursor| cursor.error_at(at, format!("shell takes {word} once"));
+        match word {
+            "env" => {
+                if env.is_some() {
+                    return Err(twice(cursor));
+                }
+                let Expr::Record(fields) = record(cursor, place)? else { unreachable!("a record reads as one") };
+                env = Some(fields);
+            }
+            "input" => {
+                if input.is_some() {
+                    return Err(twice(cursor));
+                }
+                input = Some(Box::new(unary(cursor, place)?));
+            }
+            _ => {
+                if timeout.is_some() {
+                    return Err(twice(cursor));
+                }
+                let number_at = cursor.here();
+                let number = cursor.number("a time, like timeout 2m")?;
+                let Some(scale) = cursor.unit_after(SPANS) else {
+                    return Err(cursor.error_at(number_at, "a timeout needs its unit, like 30s or 2m"));
+                };
+                let ms = number * scale as f64;
+                if !(ms >= 1. && ms <= SHELL_MAX_MS as f64) {
+                    return Err(cursor.error_at(number_at, "a timeout is 1ms to 10m"));
+                }
+                timeout = Some(ms.round() as i64);
+            }
+        }
+    }
+    Ok(Expr::Shell { format, command, env: env.unwrap_or_default(), input, timeout })
+}
+
 fn record(cursor: &mut Cursor, place: Place) -> Result<Expr, Error> {
     cursor.expect_mark("{")?;
     let fields = list_of(cursor, "}", |cursor| {
@@ -745,12 +803,14 @@ impl Expr {
             | Expr::Null
             | Expr::Var(_)
             | Expr::Item
-            | Expr::Shell { .. }
             | Expr::Now
             | Expr::Uuid
             | Expr::Duration(_)
             | Expr::Fake(_) => false,
             Expr::Read(..) | Expr::Find { .. } => true,
+            Expr::Shell { env, input, .. } => {
+                env.iter().any(|(_, value)| value.reads_tree()) || input.as_deref().is_some_and(Expr::reads_tree)
+            }
             Expr::List(items) => items.iter().any(Expr::reads_tree),
             Expr::Record(fields) => fields.iter().any(|(_, value)| value.reads_tree()),
             Expr::Field(value, _) | Expr::Random(value) | Expr::Negate(value) | Expr::Date(value) => value.reads_tree(),
@@ -988,10 +1048,29 @@ mod tests {
     }
 
     #[test]
+    fn reads_shell_options_in_any_order_and_points_at_a_wrong_one() {
+        let Expr::Shell { format, env, input, timeout, .. } =
+            read(r#"shell result "x" timeout 2m input user env { A: 1, B: "b" }"#, &["user"]).unwrap()
+        else {
+            panic!("a shell");
+        };
+        assert_eq!((format, env.len(), input.is_some(), timeout), (Format::Result, 2, true, Some(120_000)));
+        assert!(read(r#"shell text "x" timeout 11m"#, &[]).unwrap_err().message.contains("10m"));
+        assert!(read(r#"shell text "x" timeout 5"#, &[]).unwrap_err().message.contains("unit"));
+        assert!(read(r#"shell text "x" env { A: 1 } env { B: 2 }"#, &[]).unwrap_err().message.contains("once"));
+    }
+
+    #[test]
     fn reads_shell_data_and_random_picks() {
         assert_eq!(
             read(r#"shell csv "cat users.csv""#, &[]).unwrap(),
-            Expr::Shell { format: Format::Csv, command: "cat users.csv".into() }
+            Expr::Shell {
+                format: Format::Csv,
+                command: "cat users.csv".into(),
+                env: Vec::new(),
+                input: None,
+                timeout: None
+            }
         );
         assert_eq!(read("random users", &["users"]).unwrap(), Expr::Random(var("users")));
         assert_eq!(

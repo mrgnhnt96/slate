@@ -107,3 +107,10 @@ test('colours dates, spans, ids and made-up values', async () => {
   assert.ok(said.some((line) => /^email: .*keyword/.test(line)), said.join('\n'));
   assert.ok(said.some((line) => /^date: .*keyword/.test(line)), said.join('\n'));
 });
+
+test('colours shell options', async () => {
+  const said = tokens(await grammar(), 'let r = shell result "cat" env { A: 1 } input user timeout 2m');
+  for (const word of ['shell', 'result', 'env', 'input']) {
+    assert.ok(said.some((line) => new RegExp(`^${word}: .*keyword`).test(line)), said.join('\n'));
+  }
+});

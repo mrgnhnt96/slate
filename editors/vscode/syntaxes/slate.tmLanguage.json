@@ -285,7 +285,7 @@
           "name": "keyword.other.selector.slate"
         },
         {
-          "match": "\\b(into|to|from|at|with|for|within|by|over|on|until|as|tolerance|allow|mask|times|up|down|top|bottom|left|right|between|and|or|not|is|contains|starts|matches|empty|json|csv|gif|mp4|desc|date|format|email|digits)\\b",
+          "match": "\\b(into|to|from|at|with|for|within|by|over|on|until|as|tolerance|allow|mask|times|up|down|top|bottom|left|right|between|and|or|not|is|contains|starts|matches|empty|shell|json|csv|result|input|env|gif|mp4|desc|date|format|email|digits)\\b",
           "name": "keyword.other.slate"
         },
         {

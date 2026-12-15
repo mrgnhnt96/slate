@@ -61,6 +61,10 @@ fn value_word(text: &str, byte: usize) -> Option<(String, (usize, usize))> {
     if word == "null" {
         return Some((stages::NULL.to_owned(), (start, end)));
     }
+    let after = code[end..].trim_start();
+    if word == "shell" && ["json", "csv", "text", "result"].iter().any(|format| after.starts_with(format)) {
+        return Some((stages::SHELL.to_owned(), (start, end)));
+    }
     // A stage is the word right after a `|`.
     let before = text[..start].trim_end();
     (before.ends_with('|') && !before.ends_with("||"))
