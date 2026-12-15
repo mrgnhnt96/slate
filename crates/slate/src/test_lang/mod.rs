@@ -174,6 +174,9 @@ pub struct Hook {
     /// From the global file, or a file it imports: its `all` blocks go
     /// around the whole run, not each file's tests.
     pub global: bool,
+    /// A `before all` block's variables, known after it: what the tests and
+    /// the other hooks it goes around read. Empty for the other blocks.
+    pub lets: Vec<String>,
 }
 
 /// When a hook plays.
@@ -560,7 +563,34 @@ fn read(
     reader.holes = holes;
     let mut file =
         File { app: None, tests: Vec::new(), functions: Vec::new(), hooks: Vec::new(), names: BTreeMap::new() };
+    // The before all blocks first, the outer files' then the file's own:
+    // their variables are known to every test and hook, wherever they are.
+    for hook in hooks.iter().filter(|hook| hook.when == When::BeforeAll) {
+        reader.keep(hook);
+    }
     while let Some(mut cursor) = reader.next_line() {
+        if !before_all(&mut cursor) {
+            if starts_block(cursor.code()) {
+                reader.skip_block();
+            }
+            continue;
+        }
+        if let Some(hook) = reader.hook(cursor) {
+            if let Some(first) = file.hooks.first() {
+                let message = format!("a file has one before all block, and it's on line {}", first.line);
+                reader.errors.push(reader.line_error(hook.line, message));
+            }
+            reader.keep(&hook);
+            file.hooks.push(hook);
+        }
+    }
+    reader.lines = text.lines().enumerate().peekable();
+    while let Some(mut cursor) = reader.next_line() {
+        // Read already.
+        if before_all(&mut cursor) {
+            reader.skip_block();
+            continue;
+        }
         match cursor.peek_word() {
             // Read already.
             Some("import") => {}
@@ -761,6 +791,16 @@ struct Reader<'a> {
     valued: Vec<(String, Error)>,
     /// The `${…}` the file's lines have.
     holes: fill::Lifted,
+    /// The variables the before all blocks read so far leave, and where
+    /// each is set.
+    kept: Vec<Kept>,
+}
+
+/// A variable a `before all` block sets, which the tests after it read.
+struct Kept {
+    name: String,
+    /// `the before all block (line 2)`, `global.slate's before all block (line 2)`.
+    by: String,
 }
 
 /// Where a test's or a function's lines are read.
@@ -786,6 +826,7 @@ impl<'a> Reader<'a> {
             temps: 0,
             valued: Vec::new(),
             holes: Default::default(),
+            kept: Vec::new(),
         }
     }
     /// A problem with a whole line, pointing where its code starts.
@@ -903,7 +944,7 @@ impl<'a> Reader<'a> {
                 return None;
             }
         };
-        let lines = self.lines(line, "this test", &mut Ctx { names: Names::default(), handler: false, in_fn: false });
+        let lines = self.lines(line, "this test", &mut Ctx { names: self.kept_names(), handler: false, in_fn: false });
         if let Err((line, message)) = statement::check_names(&lines) {
             self.errors.push(self.line_error(line, message));
         }
@@ -1153,16 +1194,46 @@ impl<'a> Reader<'a> {
             self.skip_block();
             return None;
         }
-        let mut names = Names::default();
+        let mut names = self.kept_names();
         if when.each() {
             names.add("test");
         }
         let what = format!("this {} block", when.as_str());
-        let lines = self.lines(line, &what, &mut Ctx { names, handler: false, in_fn: false });
+        let mut ctx = Ctx { names, handler: false, in_fn: false };
+        let lines = self.lines(line, &what, &mut ctx);
         if let Err((line, message)) = statement::check_names(&lines) {
             self.errors.push(self.line_error(line, message));
         }
-        Some(Hook { when, line, lines, from: None, global: false })
+        let lets = match when {
+            When::BeforeAll => {
+                ctx.names.all().iter().filter(|name| !self.kept.iter().any(|kept| kept.name == **name)).cloned().collect()
+            }
+            _ => Vec::new(),
+        };
+        Some(Hook { when, line, lines, from: None, global: false, lets })
+    }
+
+    /// Takes in the variables a `before all` block leaves, for the lines
+    /// read after it.
+    fn keep(&mut self, hook: &Hook) {
+        let by = match &hook.from {
+            Some(from) => format!("{}'s before all block (line {})", from.file, hook.line),
+            None => format!("the before all block (line {})", hook.line),
+        };
+        for name in &hook.lets {
+            if !self.kept.iter().any(|kept| kept.name == *name) {
+                self.kept.push(Kept { name: name.clone(), by: by.clone() });
+            }
+        }
+    }
+
+    /// The before all blocks' variables, which a test or a hook starts with.
+    fn kept_names(&self) -> Names {
+        let mut names = Names::default();
+        for kept in &self.kept {
+            names.add(&kept.name);
+        }
+        names
     }
 
     /// `fn name(param, param = default) {` and its lines.
@@ -1293,6 +1364,9 @@ impl<'a> Reader<'a> {
                     let name = cursor.peek_word().unwrap_or_default();
                     return Err(cursor
                         .error_at(name_at, format!("`{name}` is {what} ({line}); call the variable something else")));
+                }
+                if let Some(problem) = cursor.peek_word().and_then(|name| shadows(&self.kept, ctx, name)) {
+                    return Err(cursor.error_at(name_at, problem));
                 }
                 if let Some(actions) = self.let_call(cursor, ctx)? {
                     return Ok(actions);
@@ -1478,7 +1552,7 @@ impl<'a> Reader<'a> {
         // yet. A problem with one is told, and its lines are still read.
         let holes = self.holes.take(line, &|name| ctx.names.has(name)).unwrap_or_default();
         let opens = cursor.cut_brace();
-        let flow = block_header(&mut cursor, ctx, &self.defs).and_then(|flow| {
+        let flow = block_header(&mut cursor, ctx, &self.defs, &self.kept).and_then(|flow| {
             if opens {
                 cursor.end()?;
             }
@@ -1667,6 +1741,22 @@ fn else_line(code: &str) -> bool {
     })
 }
 
+/// Whether a line is `before all`'s, the cursor left where it was.
+fn before_all(cursor: &mut Cursor) -> bool {
+    let at = cursor.here();
+    let found = cursor.eat("before") && cursor.peek_word() == Some("all");
+    cursor.rewind(at);
+    found
+}
+
+/// The problem with a test or a hook giving `name` a value when a before
+/// all block sets it: they read it as it is. A function's variables are
+/// its own.
+fn shadows(kept: &[Kept], ctx: &Ctx, name: &str) -> Option<String> {
+    let kept = kept.iter().find(|kept| kept.name == name).filter(|_| !ctx.in_fn)?;
+    Some(format!("`{name}` is set in {}, and the tests only read it; call the variable something else", kept.by))
+}
+
 /// Whether a line starts a block that goes at the top of a file.
 fn starts_block(code: &str) -> bool {
     matches!(code.split_whitespace().next(), Some("test" | "app" | "fn" | "screen" | "before" | "after"))
@@ -1714,7 +1804,7 @@ fn fn_header(cursor: &mut Cursor) -> Result<(usize, String, Vec<Param>), Error> 
 }
 
 /// A block's first line, up to its `{`.
-fn block_header(cursor: &mut Cursor, ctx: &mut Ctx, defs: &Defs) -> Result<Flow, Error> {
+fn block_header(cursor: &mut Cursor, ctx: &mut Ctx, defs: &Defs, kept: &[Kept]) -> Result<Flow, Error> {
     let at = cursor.here();
     let word = cursor.word("a block")?;
     Ok(match word {
@@ -1730,6 +1820,9 @@ fn block_header(cursor: &mut Cursor, ctx: &mut Ctx, defs: &Defs) -> Result<Flow,
                 return Err(
                     cursor.error_at(var_at, format!("`{var}` is {what} ({line}); call the variable something else"))
                 );
+            }
+            if let Some(problem) = shadows(kept, ctx, &var) {
+                return Err(cursor.error_at(var_at, problem));
             }
             cursor.expect("in")?;
             let over = if cursor.peek_mark("[") || values::starts_value(cursor, &ctx.names) {
