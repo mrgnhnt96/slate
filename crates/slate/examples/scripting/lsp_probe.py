@@ -126,6 +126,7 @@ for item, needle, offset, says in [
     ("hover a let in ${…}", "#row-${n}", 7, "let"),
     ("hover a row in a test's name", "${r.n}", 2, "row"),
     ("hover a data-driven test's for", "\" @rows for r in", 8, "row"),
+    ("hover node(…) names its frame", "node(#volume)", 0, "frame"),
 ]:
     said = hover(needle, offset)
     record(says.lower() in said.lower(), item, said or "nothing")
@@ -161,6 +162,8 @@ for item, text, after, wants in [
     ("complete a test's lines (if, log, save)", "  ", "let users = file json \"data/users.json\"",
      {"if", "if else", "log", "save", "let"}),
     ("complete return in a fn", "  ", "fn row_label(n) {", {"return"}),
+    ("complete a node's frame fields", "  expect slider.", "let slider = node(#volume)",
+     {"frame", "center", "x", "y", "width", "height"}),
     ("complete a data-driven test at the top", "", "^never^", {"test for"}),
 ]:
     if after == "^never^":
