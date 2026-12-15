@@ -51,13 +51,16 @@ impl Connection {
     /// The client for the app, with the OS's touches on an Android device
     /// (adb) or an iOS simulator (idb).
     pub fn client(&self) -> Client {
+        use crate::procs::Tracked;
         use crate::touch::{Android, Simulator};
         use std::sync::Arc;
         let client = Client::new(self.port, &self.token);
         match &self.link {
-            Link::Android { serial, .. } => client.with_touch(Arc::new(Android::new(serial.clone(), Box::new(System)))),
+            Link::Android { serial, .. } => {
+                client.with_touch(Arc::new(Android::new(serial.clone(), Box::new(Tracked::default()))))
+            }
             Link::Simulator { device, .. } => {
-                client.with_touch(Arc::new(Simulator::new(device.clone(), Box::new(System))))
+                client.with_touch(Arc::new(Simulator::new(device.clone(), Box::new(Tracked::default()))))
             }
             _ => client,
         }

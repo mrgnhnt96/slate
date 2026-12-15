@@ -15,6 +15,8 @@ clap = { version = "4.6", features = ["derive"] }
 image = { workspace = true, features = ["gif"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
+# Stops the processes a run started on Ctrl-C and SIGTERM, without unsafe code.
+signal-hook = "0.3"
 tempfile = "3"
 toml = "1"
 # HTTP to the app's loopback port, and a test's `http` requests: https with

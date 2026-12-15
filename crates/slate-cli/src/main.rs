@@ -13,6 +13,7 @@ mod drive;
 mod fake;
 mod lang;
 mod launch;
+mod procs;
 mod record;
 mod remote;
 mod report;
@@ -90,6 +91,11 @@ enum Command {
     Health(launch::HealthArgs),
     /// Quit the app instances slate launched and left running.
     Cleanup(launch::CleanupArgs),
+    /// List the processes slate started for the OS's touches (idb, adb, the
+    /// idb_companion idb starts for a simulator), or stop them all.
+    ///
+    /// Example: slate procs --clean
+    Procs(procs::ProcsArgs),
     /// Quits a run's instance when the run ends without quitting it.
     #[command(hide = true)]
     WatchInstance(launch::WatchArgs),
@@ -356,6 +362,9 @@ impl DriveArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Stops what a slate that's gone left running, and, when this one
+    // ends, what it started.
+    let _procs = (!matches!(cli.command, Command::WatchInstance(_))).then(procs::Session::begin);
     // Launching and reaching an app are what shoot, connect and disconnect do.
     let done = |result: Result<(), String>| result.map(|()| Code::Pass).map_err(Exit::connect);
     let result = match cli.command {
@@ -369,6 +378,7 @@ fn main() -> ExitCode {
         Command::Health(args) => done(launch::health_command(&args)),
         Command::Cleanup(args) => done(launch::cleanup_command(&args)),
         Command::WatchInstance(args) => done(launch::watch(&args.id, args.owner)),
+        Command::Procs(args) => procs::command(&args).map(|()| Code::Pass).map_err(Exit::connect),
         Command::Tree(args) => remote::tree_command(&args).map(|()| Code::Pass),
         Command::Act(args) => remote::act_command(&args).map(|()| Code::Pass),
         Command::Shot(args) => remote::shot_command(&args).map(|()| Code::Pass),
