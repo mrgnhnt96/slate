@@ -29,6 +29,11 @@ pub const STAGES: &[(&str, &str, &str)] = &[
     ("round", "round", "a number rounded; `round 2` keeps 2 places"),
     ("length", "length", "how many characters a text has, or items a list has"),
     ("flatten", "flatten", "a list of lists as one list"),
+    (
+        "format",
+        "format ${1:\"yyyy-MM-dd\"}",
+        "a date-time as text (each one of a list): `yyyy` `yy` `MM` `dd` `HH` `mm` `ss` `SSS`, `'text'` kept as it is",
+    ),
 ];
 
 /// What hovering a value word shows: `null` and `??`.
