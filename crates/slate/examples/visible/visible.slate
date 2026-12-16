@@ -1,0 +1,155 @@
+// The visible-state proof (docs/visible-state.md): every state the two apps
+// report, checked with `is`, the drawn text read with `shows`, `visible`
+// and `hidden`, and `assume` for the script values. The @hello tests play on
+// the hello example, a release build with slate's render feature; the
+// @flutter ones on the slate_flutter example, through its server.
+//
+//   scripts/prove-visible.sh [--simulator UDID]
+//
+// A state expect after the step that changed the state also checks that the
+// node's area changed on screen. `is disabled` and `is focused` on a node
+// that had the state from the start check the tree only. Neither app can
+// set busy or current: only a web view in a Mac app reports them. The
+// @flutter tests share one launch of the app, in order.
+
+test "a row's selection shows" @hello {
+  wait for #row-1 is visible within 3s
+  expect #row-1 is selected
+  click #row-3
+  expect #row-3 is selected
+  expect #row-1 is not selected
+  expect #row-3 shows "Row 3"
+  focus #rows
+  expect #rows is focused
+  press j
+  wait for #row-4 is selected
+  expect #row-3 is not selected
+}
+
+test "the checkbox and the dropdown show their states" @hello {
+  wait for #remember is visible within 3s
+  expect #remember is not checked
+  click #remember
+  expect #remember is checked
+  click #remember
+  expect #remember is not checked
+
+  expect #fruit is not expanded
+  expect #fruits is hidden
+  click #fruit
+  expect #fruit is expanded
+  expect #fruits is visible
+  click #fruit-plum
+  expect #fruit is not expanded
+  expect #fruits is hidden
+  expect #fruit shows "Fruit: Plum"
+}
+
+test "focus and the drawn text show" @hello {
+  wait for #message is visible within 3s
+  expect #clicker is enabled
+  expect #clicker is not disabled
+  expect #message is not focused
+  focus #message
+  // The caret blinks: wait until it shows.
+  wait for #message is focused within 3s
+  type "Seen by Slate"
+  wait for #message shows "Seen by Slate" within 3s
+  expect #clicker shows "Clicked 0 times"
+  tap #clicker
+  wait for #clicker shows "Clicked 1 times" within 3s
+}
+
+test "visible means in view" @hello {
+  wait for #row-1 is visible within 3s
+  expect #row-24 is hidden
+  expect #row-24 is not visible
+  expect #archive is hidden
+  scroll #rows until #row-24
+  expect #row-24 is visible
+  expect #row-24 shows "Row 24"
+  expect #row-1 is hidden
+}
+
+test "script values are assumed, the screen expected" @hello {
+  let ui = file json "data/hello.json"
+  assume ui.rows == 24
+  assume ui.first starts with "Row"
+  wait for #row-1 is visible within 3s
+  expect count([id^="row-"] in #rows) == ui.rows
+  expect text(#row-1) == ui.first
+  expect #row-1 shows "${ui.first}"
+}
+
+test "states show on the phone" @flutter {
+  wait for #add is visible within 10s
+  expect #disabled is disabled
+  expect #reset is disabled
+  tap #add
+  wait for #count shows "Count: 1" within 3s
+  expect #reset is enabled
+  expect #reset is not disabled
+
+  expect #dark is not checked
+  tap #dark
+  wait for #dark is checked within 3s
+
+  expect #more is not expanded
+  tap #more
+  wait for #more is expanded within 3s
+  tap #more
+  wait for #more is not expanded within 3s
+
+  expect #row-2 is not selected
+  tap #row-2
+  wait for #row-2 is selected within 3s
+  tap #row-5
+  wait for #row-5 is selected within 3s
+  expect #row-2 is not selected
+}
+
+test "visible means in view and uncovered" @flutter {
+  wait for #row-0 is visible within 10s
+  expect #row-40 is hidden
+  scroll #list until #row-40
+  expect #row-40 is visible
+  expect #row-40 shows "Row 40"
+  expect #row-0 is hidden
+  scroll #list to top
+  expect #row-0 is visible
+
+  tap #details
+  wait for #details-page is visible within 3s
+  expect #details-page shows "Nothing more to see"
+  expect #add is hidden
+  back
+  wait for #add is visible within 3s
+}
+
+test "phone script values are assumed, the screen expected" @flutter {
+  let ui = file json "data/flutter.json"
+  assume ui.rows == 50
+  assume ui.code matches /[a-z]/
+  wait for #row-0 is visible within 10s
+  tap #row-7
+  wait for #row-7 is selected within 3s
+  expect text(#row-7) == ui.picked
+  expect #row-7 shows "${ui.picked}"
+}
+
+// Last of the phone tests: the keyboard it brings up stays, and shrinks the list.
+test "a field shows focus and an invalid value" @flutter {
+  wait for #name is visible within 10s
+  expect #name is not focused
+  type "Ada" into #name
+  wait for #name is focused within 3s
+  wait for #name shows "Ada" within 3s
+
+  expect #code is not invalid
+  type "12" into #code
+  wait for #code is focused within 3s
+  expect #code is not invalid
+  type "a" into #code
+  wait for #code is invalid within 3s
+  expect #code shows "12a"
+}
