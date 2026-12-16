@@ -1517,7 +1517,9 @@ impl<'a> Reader<'a> {
 
     fn body_line(&mut self, mut cursor: Cursor<'a>, ctx: &mut Ctx, lines: &mut Vec<Line>) {
         let line = cursor.line();
-        if cursor.peek_word().is_some_and(|word| BLOCKS.contains(&word)) {
+        // `check accessibility` is a step; a `check {` block goes in a precondition.
+        let step = cursor.peek_word() == Some("check") && !cursor.code().ends_with('{');
+        if !step && cursor.peek_word().is_some_and(|word| BLOCKS.contains(&word)) {
             lines.extend(self.block(cursor, ctx));
             return;
         }

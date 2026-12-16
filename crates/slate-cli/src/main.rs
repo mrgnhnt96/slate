@@ -166,7 +166,18 @@ enum DoctorCommand {
     /// Example: slate doctor ids --to phone
     ///
     /// Example: slate doctor ids --steps tests/*.slate --skip ids.skip --json
-    Ids(doctor::IdsArgs),
+    Ids(doctor::DoctorArgs),
+    /// Report what a person using VoiceOver or a keyboard runs into: controls
+    /// with no label, controls Tab can't reach, Tab going against the reading
+    /// order, text too faint for WCAG AA and targets under 24x24 points. It
+    /// presses Tab through the window. docs/accessibility-checks.md says what
+    /// each check counts. Exits 1 when it finds any.
+    ///
+    /// Example: slate doctor accessibility --to app
+    ///
+    /// Example: slate doctor a11y --steps tests/*.slate --skip a11y.skip --json
+    #[command(visible_alias = "a11y")]
+    Accessibility(doctor::DoctorArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -427,6 +438,7 @@ fn main() -> ExitCode {
         Command::Shot(args) => remote::shot_command(&args).map(|()| Code::Pass),
         Command::Env { command: EnvCommand::Up(args) } => env::permissions::up_command(&args).map(|()| Code::Pass),
         Command::Doctor { command: DoctorCommand::Ids(args) } => doctor::ids(&args),
+        Command::Doctor { command: DoctorCommand::Accessibility(args) } => doctor::accessibility(&args),
         Command::Bench { command: BenchCommand::OsTaps(args) } => bench::os_taps(&args).map(|()| Code::Pass),
     };
     let code = match result {

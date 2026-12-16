@@ -525,6 +525,7 @@ fn endpoint(key: &str) -> Option<&'static str> {
         "until" => "use POST /wait",
         "expect" | "tree" => "use GET /tree",
         "shot" | "compare" => "use GET /shot",
+        "accessibility" => "use GET /tree and GET /shot, as slate doctor accessibility does",
         _ => return None,
     })
 }

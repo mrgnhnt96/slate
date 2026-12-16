@@ -166,6 +166,20 @@ pub enum Step {
     /// {"label": "Allow", "timeout": 5000}}`. Needs a phone connection
     /// (`slate drive --to`).
     TapOs(OsTap),
+    /// Checks the screen as `slate doctor accessibility` does and fails on
+    /// what it finds: `{"accessibility": {}}`, or with a skip file,
+    /// `{"accessibility": {"skip": "a11y.skip"}}`. The `slate` command does
+    /// the checking, over the app's server.
+    Accessibility(Accessibility),
+}
+
+/// An `accessibility` step.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Accessibility {
+    /// A file of what not to check, named from the test file's folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<String>,
 }
 
 /// A `tap_os` step: waits up to `timeout` for `label` on the OS's screen,
@@ -1101,6 +1115,8 @@ impl Step {
             Step::Back => "back".into(),
             Step::Home => "home".into(),
             Step::TapOs(tap) => format!("tap os {:?}", tap.label),
+            Step::Accessibility(Accessibility { skip: None }) => "check accessibility".into(),
+            Step::Accessibility(Accessibility { skip: Some(skip) }) => format!("check accessibility skip {skip:?}"),
         }
     }
 
@@ -1121,7 +1137,8 @@ impl Step {
 
     /// The `POST /act` form an in-app server plays the step as, by its key
     /// in `GET /info`'s `act` list (`docs/protocol.md`). None for `wait`,
-    /// `until`, `expect`, `shot`, `tree` and `compare`, which don't go to it.
+    /// `until`, `expect`, `shot`, `tree`, `compare` and `accessibility`,
+    /// which don't go to it.
     pub fn act_form(&self) -> Option<&'static str> {
         Some(match self {
             Step::Key(_) => "key",
@@ -1150,7 +1167,8 @@ impl Step {
             | Step::Expect(_)
             | Step::Back
             | Step::Home
-            | Step::TapOs(_) => {
+            | Step::TapOs(_)
+            | Step::Accessibility(_) => {
                 return None;
             }
         })
@@ -1248,6 +1266,9 @@ impl Step {
             Step::Until(until) => until.check().check(),
             Step::Shot(name) | Step::Menus(name) | Step::Tree(name) => check_shot_name(name),
             Step::Compare(compare) => compare.check(),
+            Step::Accessibility(Accessibility { skip: Some(skip) }) if skip.trim().is_empty() => {
+                Err("say which skip file, like check accessibility skip \"a11y.skip\"".into())
+            }
             _ => Ok(()),
         }
     }

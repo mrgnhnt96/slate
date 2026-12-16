@@ -398,7 +398,7 @@ These are the steps a steps file has today, with the same JSON and meaning as in
 | `{"menus": "name"}` | Yes | No |
 | `{"resize": "1024x700"}` | Yes | No |
 
-A form the server doesn't do gets `501 unsupported`, and [`GET /info`](#get-info) lists the ones it does. The steps `wait`, `until`, `expect`, `shot` and `tree` aren't act forms; [How `slate drive` uses it](#how-slate-drive-uses-it) says what takes their place. Sending one gets `400 bad_request`, naming the endpoint to use.
+A form the server doesn't do gets `501 unsupported`, and [`GET /info`](#get-info) lists the ones it does. The steps `wait`, `until`, `expect`, `shot`, `tree` and `accessibility` aren't act forms; [How `slate drive` uses it](#how-slate-drive-uses-it) says what takes their place. Sending one gets `400 bad_request`, naming the endpoint to use.
 
 ### Menus
 
@@ -548,6 +548,7 @@ Steps files stay as they are. `slate drive` launches the app with a token, a por
 | `wait` | Nothing: `slate` sleeps |
 | `shot` | `GET /shot`; `slate` saves it as `<out>/<name>.png`, scaled to points |
 | `tree` | `GET /tree`; `slate` saves its `nodes` as `<out>/<name>.json`, without `rev` and `window` |
+| `accessibility` | `GET /tree`, `GET /shot` and `POST /act` with `{"key": "tab"}` and `{"focus": …}`, checked on the computer ([accessibility checks](accessibility-checks.md)) |
 | `back`, `home`, `tap_os`, and a step with `"os": true` | Never the server: [touches the OS sends](#touches-the-os-sends) |
 
 When the steps are done or one fails, `slate` writes the [run report](../README.md#run-reports) and stops the app.

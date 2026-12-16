@@ -74,6 +74,9 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
             Step::Compare(_) => {
                 Err("compare needs the app's server: drive an app built with a slate that serves, or with --to".into())
             }
+            Step::Accessibility(_) => Err("check accessibility needs the app's server: drive an app built with a \
+                 slate that serves, or with --to"
+                .into()),
             step => act(handle, step, folder, cx).await,
         };
         if let Err(problem) = played {
@@ -120,7 +123,8 @@ pub(crate) async fn act(handle: AnyWindowHandle, step: &Step, folder: &Path, cx:
         | Step::Compare(_)
         | Step::Back
         | Step::Home
-        | Step::TapOs(_) => Err(format!("{} isn't something the app does", step.describe())),
+        | Step::TapOs(_)
+        | Step::Accessibility(_) => Err(format!("{} isn't something the app does", step.describe())),
     }
 }
 
@@ -404,7 +408,8 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
         | Step::Until(_)
         | Step::Back
         | Step::Home
-        | Step::TapOs(_) => {
+        | Step::TapOs(_)
+        | Step::Accessibility(_) => {
             unreachable!("played by `play`")
         }
     }

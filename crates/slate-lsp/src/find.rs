@@ -69,6 +69,8 @@ const WORDS: &[&str] = &[
     "times",
     "precondition",
     "check",
+    "accessibility",
+    "skip",
     "setup",
     "if",
     "else",

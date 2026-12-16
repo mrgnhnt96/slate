@@ -68,6 +68,7 @@ const STEPS: &[(&str, &str, &str)] = &[
     ("tree", "tree \"${1:name}\"", "the tree, saved"),
     ("menus", "menus \"${1:name}\"", "the menus, saved"),
     ("compare", "compare \"${1:name}\" of ${2:selector}", "against a baseline screenshot"),
+    ("check accessibility", "check accessibility", "fails on what slate doctor accessibility finds"),
     ("record", "record \"${1:name}\" as ${2|gif,mp4|}", "start a recording"),
     ("stop record", "stop record \"${1:name}\"", "end a recording"),
     ("let", "let ${1:name} = ${2:value}", "a variable"),

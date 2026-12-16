@@ -224,6 +224,15 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
             Checked::Value(cond, _) => eval(cursor, Statement::Expect { cond, within: None }),
         }]),
         "compare" => step(Step::Compare(compare(cursor)?)),
+        "check" => {
+            cursor.expect("accessibility")?;
+            let skip = if cursor.eat("skip") {
+                Some(cursor.string("a skip file's path in quotes, like check accessibility skip \"a11y.skip\"")?)
+            } else {
+                None
+            };
+            step(Step::Accessibility(steps::Accessibility { skip }))
+        }
         "record" => {
             let name = name(cursor, "record")?;
             let format = if cursor.eat("as") {
@@ -309,7 +318,7 @@ const VALUE_MARKS: &[&str] = &["==", "!=", ">", "<", "+", "-", "*", "/", "|", ".
 fn known() -> &'static str {
     "a line is let, click, double/triple/right/middle click, hover, unhover, move, long press, tap, focus, type, press, \
      clear, set, choose, scroll, drag, drop, menu, menus, resize, wait, wait for, expect, shot, tree, compare, \
-     record, stop record, back, home or tap os"
+     check accessibility, record, stop record, back, home or tap os"
 }
 
 /// A name in quotes after a step that saves something.

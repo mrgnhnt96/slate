@@ -267,6 +267,7 @@ Each `test "name" { … }` block is a test, with its steps one to a line between
 | `expect <check>` | `expect` |
 | `shot "name"`, `tree "name"` | `shot`, `tree` |
 | `compare "home" of #card tolerance 8 allow 0.5% mask #clock mask #date` | `compare` ([screenshot baselines](#screenshot-baselines)) |
+| `check accessibility`, `check accessibility skip "a11y.skip"` | `accessibility`: fails on what [the accessibility checks](#check-an-apps-accessibility) find |
 | `record "typing" as gif` (or `mp4`), `stop record "typing"` | `record`, `stop_record` ([run reports](#run-reports)) |
 | `tap #allow like a finger`, `tap at 120, 40 like a finger`, `double click #pad like a finger`, `long press #pad for 1s like a finger`, `scroll #rows by 0, 300 like a finger`, `drag #chip to #bin over 400ms like a finger` | the step with `"os": true`: a real touch from the phone's OS ([touches the OS sends](#touches-the-os-sends)); `tap … like a finger` is a `click` |
 | `back`, `home` | `back`, `home`: the phone's buttons |
@@ -848,6 +849,17 @@ no id: Button "Send" in #toolbar, at the start of sends mail
 ```
 
 A finding on several screens is told once, with the first. The skip file is one selector a line, `//` before a comment, and what they pick isn't checked. `--json` prints `{"screens", "unread", "duplicates", "missing", "skipped"}`. With `--steps`, the run itself is told on stderr, and its reports are thrown away unless `--out` names a folder; `--tags`, `--exclude-tags`, `-t`, `--var`, `--config` and `-- app` work as for `slate drive`. It exits 1 when it finds anything, else as the run did.
+
+## Check an app's accessibility
+
+`slate doctor accessibility` (or `a11y`) reports what a person using VoiceOver or a keyboard runs into: controls with no label, controls Tab can't reach, Tab going against the reading order, text under WCAG AA contrast and targets under 24x24 points. It presses Tab through the window and reads a shot of it. It takes the same flags as `slate doctor ids`, and a skip file line can name the one check it skips, `contrast: Label "Optional"`. It exits 1 when it finds anything, else as the run did:
+
+```sh
+slate doctor accessibility --to app
+slate doctor a11y --to app --steps tests/*.slate --skip a11y.skip --json
+```
+
+A `check accessibility` step runs the same checks on the screen a test is at and fails the test on findings. [Accessibility checks](docs/accessibility-checks.md) says what each check counts, how to skip a node, the JSON and the limits.
 
 ## A project file, app instances and parallel runs
 

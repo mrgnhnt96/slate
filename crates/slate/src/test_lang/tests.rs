@@ -270,6 +270,19 @@ fn every_other_step() {
 }
 
 #[test]
+fn check_accessibility_is_a_step() {
+    assert_eq!(step("check accessibility"), json(r#"[{"accessibility": {}}]"#)[0]);
+    assert_eq!(
+        step("check accessibility skip \"a11y.skip\""),
+        json(r#"[{"accessibility": {"skip": "a11y.skip"}}]"#)[0]
+    );
+    assert_eq!(step("check accessibility").describe(), "check accessibility");
+    assert!(error("check contrast").message.contains("accessibility"), "{}", error("check contrast").message);
+    assert!(error("check accessibility skip").message.contains("skip file"));
+    assert!(steps::parse(r#"[{"accessibility": {"skip": " "}}]"#).is_err());
+}
+
+#[test]
 fn recordings() {
     let file = parse("test \"t\" {\n  record \"run\" as gif\n  record \"b\"\n  stop record \"run\"\n}\n").unwrap();
     let actions: Vec<&Action> = file.tests[0].lines.iter().map(|line| &line.action).collect();
