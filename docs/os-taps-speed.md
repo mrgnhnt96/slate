@@ -112,6 +112,10 @@ iPhone 16 Pro, iOS 27.3, 402x874 points, on USB with Auto-Lock off. pymobiledevi
 | 2026-12-15 | e42d480 | CoreDevice HID, a worker kept warm between runs | 5.5 (13) | 56 | 59 / 65 | 116 / 120 | – | 7.8 / 13 | 333 / 354 | 51 / 52 |
 | 2026-12-15 | 7a5ceb0+ | CoreDevice HID, a worker kept warm; screen read a request at a time | 2837 (45) | 186 | 143 / 316 | 234 / 345 | 519 / 934 | 31 / 46 | 441 / 490 | 52 / 53 |
 | 2026-12-15 | 7a5ceb0+ | CoreDevice HID, a worker kept warm; screen read a level at a time | 4766 (52) | 213 | 124 / 255 | 184 / 349 | 311 / 545 | 34 / 51 | 426 / 478 | 52 / 53 |
+| 2026-12-15 | bf1ca83 | CoreDevice HID, a worker kept warm; the lock checked before each touch | 1396 (13) | 75 | 71 / 76 | 122 / 128 | 148 / 360 | 8.5 / 13 | 340 / 351 | 52 / 53 |
+| 2026-12-15 | bf1ca83 | CoreDevice HID, a worker kept warm; the lock checked before each touch | 7.0 (11) | 63 | 70 / 74 | 124 / 130 | 131 / 300 | 10 / 13 | 341 / 351 | 52 / 52 |
+| 2026-12-15 | f8e062e | CoreDevice HID, a worker kept warm; the lock checked with the turn | 1383 (16) | 73 | 62 / 65 | 114 / 121 | 155 / 399 | 9.5 / 12 | 337 / 347 | 52 / 52 |
+| 2026-12-15 | f8e062e | CoreDevice HID, a worker kept warm; the lock checked with the turn | 12 (9.8) | 58 | 64 / 74 | 119 / 125 | 139 / 325 | 11 / 13 | 334 / 348 | 51 / 52 |
 
 The first row is the baseline: the route as it was, timed with the bench's iPhone support on top (hence the `+`). Every connection started `uv run` with pymobiledevice3, which built its environment, started Python, opened a tunnel and a touch session, after `devicectl` had read the phone's iOS version and checked the developer disk image.
 
@@ -131,7 +135,18 @@ The last two rows time the screen read, both on Settings' first page (13 element
 - **A level at a time**: every request for a level of the tree is sent, up to 64, before the first answer is waited for, and the answers are matched to the requests by their order; the elements are then put in reading order as before. A read went to 311 ms at p50, 545 at p95, with the same elements in the same order. Walked straight on the session, without the socket, the same page took 155 to 181 ms, against 562 to 935 a request at a time.
 - **The first read** opens the session: 1740 ms before, 1113 after.
 
-The other columns of those two rows are slower than the two before them: tap about 130 ms, not 60. That's not the screen read, which they don't use. Since then each tap also checks that the screen is on and unlocked before it touches; which part of the tap takes the extra time hasn't been measured yet.
+The other columns of those two rows are slower than the two before them: tap about 130 ms, not 60, and screen size about 33, not 9. That didn't come back on main (bf1ca83), benched on the same phone later the same day: the next two rows, cold and then warm, have taps at 70 ms and screen size at 9 or 10. Since T4356 each tap, drag and key checks that the screen is on and unlocked before it touches, and timed inside the worker, 15 times each, that check is two reads of SpringBoard's state through the notification proxy, about 6 ms each. A warm tap was then three steps, one after the other:
+
+- **How SpringBoard is turned:** about 9 ms, which slate asks before each tap and drag, to turn the point into the touchscreen's place.
+- **The lock check:** about 13 ms, the two states read one after the other.
+- **The tap:** 51 ms, of which 50 is the finger held down.
+
+The last two rows are after two changes:
+
+- **Both states in one round trip:** the worker sends both requests before it waits for either answer, and matches each answer to its state by name, so the check takes about 8 ms. On its own this didn't show in the bench: 100 taps each, alternating with main, came out within 2 ms of main.
+- **The lock checked with the turn:** slate's request for how SpringBoard is turned now says a touch follows, and the worker checks the lock at the same time, on its own connection, and the touch that comes within 250 ms goes by that check rather than asking again. Screen size, which asks for the turn alone, doesn't check. Alternating with main, 100 taps and swipes each and twice over, tap went from 70 ms to 63 or 64 at p50 (77 or 78 to 68 or 70 at p95), swipe from between 123 and 126 ms to between 115 and 118, and screen size stayed at 10 or 11.
+
+A locked phone, or one whose screen is off, is still refused, by the same check. Their screen reads are of whatever app was in front, so they can't be set against the two rows above.
 
 ## Where a tap's time goes
 
@@ -148,7 +163,7 @@ These were timed by hand at the baseline, 15 runs each, p50, on the same devices
 
 - **Android:** adb itself costs about 17 ms a call. The rest of a 90 ms tap is `input`, which starts a Java process on the device for each command: a second tap in the same shell adds about 65 ms. slate's injector, which stays running on the device and injects every touch, removed both: a tap is now about 5 ms, the rest of the round trip through `adb forward`.
 - **Simulator:** starting idb's Python command line costs about 127 ms before it does anything, and reaching the companion and tapping costs the other 95 ms. Each new connection also asks `simctl` for the udid, which takes 141 ms. slate's one gRPC connection to the companion for the run removed the start-up, and `simctl` is asked only for a name or `booted`: a tap is now about 95 ms, almost all of it the companion's, and the screen's size about 5 ms.
-- **Real iPhone:** a warm tap is one round trip on the worker's socket for how SpringBoard is turned (about 10 ms), then the 50 ms press. Connecting cold is mostly the phone's touch session (about 800 ms), which a worker kept warm opens once.
+- **Real iPhone:** a warm tap is one round trip on the worker's socket for how SpringBoard is turned, with the lock checked at the same time (about 10 ms), then the 50 ms press. Connecting cold is mostly the phone's touch session (about 800 ms), which a worker kept warm opens once.
 - **Every tap, swipe, drag and scroll in a step** reads the screen's size first: about 130 ms on the simulator with `idb describe` (about 5 ms over the companion), on top of the tap itself. On Android it was 20 to 40 ms with `dumpsys`; the injector answers in 1 or 2 ms.
 
 ## Compared with quill

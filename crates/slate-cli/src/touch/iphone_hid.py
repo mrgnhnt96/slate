@@ -31,6 +31,7 @@
 # wda/<udid> next to the socket), and then it stops. Then:
 #
 #   {"op": "orientation"}                       -> {"orientation": 1..4}
+#   {"op": "orientation", "touch": true}        -> {"orientation": 1..4}
 #   {"op": "tap", "at": [x, y], "count": 2}     -> {"ok": true}
 #   {"op": "drag", "from": [x, y], "to": [x, y], "ms": 300} -> {"ok": true}
 #   {"op": "button", "page": 12, "code": 64, "hold": 0.05}  -> {"ok": true}
@@ -46,7 +47,9 @@
 # A tap, drag or key on a locked phone, or one whose screen is off, is
 # refused with {"error": "...", "locked": true}: iOS takes those touches and
 # drops them, or hands them to the lock screen, while the app, suspended,
-# stops answering. Buttons still go, so Home and the side button work.
+# stops answering. Buttons still go, so Home and the side button work. With
+# "touch": true, `orientation` checks the lock at the same time, and the
+# next request, if it's a touch within CHECKED_SECONDS, goes by that check.
 # Phones from iOS 27 to 27.1 can't say, and are touched as they are; one
 # touched through WebDriverAgent is asked through it.
 #
@@ -115,6 +118,10 @@ HEARTBEAT_TIMEOUT = 10
 # screen is off.
 LOCKED = "com.apple.springboard.lockstate"
 BLANKED = "com.apple.springboard.hasBlankedScreen"
+# slate asks how SpringBoard is turned just before each tap and drag; the
+# worker checks the lock alongside, and a touch this soon after goes by that
+# check instead of asking the phone again.
+CHECKED_SECONDS = 0.25
 # The accessibility session closes after this long without a screen read.
 AX_IDLE_SECONDS = 30
 
@@ -140,6 +147,25 @@ async def screen_points(rsd):
 async def mounted(rsd):
     async with MobileImageMounterService(rsd) as mounter:
         return await mounter.is_image_mounted("Personalized")
+
+
+async def states(notify, names):
+    """The notification states of `names`, in their order, asked for all at
+    once and then waited for: a round trip to the phone in all, not one a
+    name. Raises NotificationStateError when the phone can't read one, as
+    before iOS 27.2."""
+    for name in names:
+        await notify.service.send_request({"Command": "GetNotificationState", "Name": name}, wanting_reply=True)
+    found = {}
+    while len(found) < len(names):
+        answer = await notify.service.receive_response()
+        name = answer.get("Name")
+        if answer.get("Command") == "RelayNotificationState" and name in names:
+            found[name] = answer
+    for name in names:
+        if status := found[name].get("Status", 0):
+            raise NotificationStateError(name, status)
+    return [int(found[name]["State"]) for name in names]
 
 
 async def tap(hid, at, count):
@@ -939,6 +965,8 @@ class Phone:
         self.name = udid
         # Until the phone shows it can't say whether it's locked.
         self.tells_lock = True
+        # The lock check made alongside the last orientation: (when, why).
+        self.checked = None
         self.ax = None
         self.ax_used = 0
 
@@ -984,6 +1012,21 @@ class Phone:
             self.springboard = None
             raise
 
+    async def orientation_and_lock(self):
+        """How SpringBoard is turned, with the lock checked at the same time
+        on its own connection, for the touch that follows. A check that fails
+        is left for that touch to make itself."""
+        if self.wda is not None or not self.tells_lock:
+            return await self.orientation()
+        orientation, why = await asyncio.gather(self.orientation(), self.unseen(), return_exceptions=True)
+        if isinstance(orientation, BaseException):
+            raise orientation
+        if isinstance(why, BaseException):
+            log(f"checking the lock: {type(why).__name__}: {why}")
+        else:
+            self.checked = (time.monotonic(), why)
+        return orientation
+
     async def unseen(self):
         """Why a touch now wouldn't reach the app, or None when it would or
         the phone can't say: it's locked, or its screen is off."""
@@ -996,8 +1039,7 @@ class Phone:
         try:
             if self.notify is None:
                 self.notify = await self.stack.enter_async_context(RemoteNotificationProxyService(self.rsd))
-            locked = await self.notify.notify_get_state(LOCKED)
-            blanked = await self.notify.notify_get_state(BLANKED)
+            locked, blanked = await states(self.notify, (LOCKED, BLANKED))
         except NotificationStateError:
             # Before iOS 27.2: no state to read.
             self.tells_lock = False
@@ -1071,12 +1113,20 @@ class Phone:
 
     async def play(self, request):
         op = request.get("op")
+        checked, self.checked = self.checked, None
         if op == "orientation":
+            if request.get("touch"):
+                return {"orientation": await self.orientation_and_lock()}
             return {"orientation": await self.orientation()}
         if op == "elements":
             return {"elements": await self.elements()}
-        if op in ("tap", "drag", "key") and (why := await self.unseen()):
-            return {"error": why, "locked": True}
+        if op in ("tap", "drag", "key"):
+            if checked and time.monotonic() - checked[0] < CHECKED_SECONDS:
+                why = checked[1]
+            else:
+                why = await self.unseen()
+            if why:
+                return {"error": why, "locked": True}
         if self.wda is not None:
             return await self.play_wda(op, request)
         if op == "tap":
