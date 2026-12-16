@@ -573,6 +573,7 @@ fn android_setup_resets_with_pm_relaunches_asks_and_records_what_it_reached() {
         tools: &mut tools,
         token: TOKEN,
         port: app.port,
+        look: &const { BTreeMap::new() },
         settle: Duration::ZERO,
     };
     let record = setup.up(previous.clone()).unwrap();
@@ -677,6 +678,7 @@ fn simulator_setup_resets_photos_asks_and_says_what_needs_a_reinstall() {
         tools: &mut tools,
         token: TOKEN,
         port: app.port,
+        look: &const { BTreeMap::new() },
         settle: Duration::ZERO,
     };
     let record = setup.up(base(&env)).unwrap();
@@ -748,6 +750,7 @@ fn a_real_iphone_asks_and_taps_the_prompt_and_relaunches_the_app_on_its_port() {
         tools: &mut tools,
         token: TOKEN,
         port: app.port,
+        look: &const { BTreeMap::new() },
         settle: Duration::ZERO,
     };
     let record = setup.up(base(&env)).unwrap();
@@ -792,6 +795,7 @@ fn a_prompt_nobody_can_answer_is_not_applied_and_the_app_is_not_asked() {
         tools: &mut tools,
         token: TOKEN,
         port: app.port,
+        look: &const { BTreeMap::new() },
         settle: Duration::ZERO,
     };
     let record = setup.up(base(&env)).unwrap();
@@ -812,6 +816,7 @@ fn an_app_too_old_for_permissions_stops_setup() {
         tools: &mut tools,
         token: TOKEN,
         port: app.port,
+        look: &const { BTreeMap::new() },
         settle: Duration::ZERO,
     };
     let stop = setup.up(base(&env)).unwrap_err();
@@ -836,6 +841,7 @@ fn the_mac_resets_with_tccutil_and_takes_its_word() {
         tools: &mut tools,
         token: TOKEN,
         port: app.port,
+        look: &const { BTreeMap::new() },
         settle: Duration::ZERO,
     };
     let record = setup.up(base(&env)).unwrap();
@@ -923,6 +929,7 @@ fn an_undeclared_permission_stops_android_setup_before_any_command() {
         tools: &mut tools,
         token: TOKEN,
         port: app.port,
+        look: &const { BTreeMap::new() },
         settle: Duration::ZERO,
     };
     let stop = setup.up(base(&env)).unwrap_err();
@@ -953,6 +960,7 @@ fn an_undeclared_permission_stops_simulator_setup_before_any_command() {
         tools: &mut tools,
         token: TOKEN,
         port: app.port,
+        look: &const { BTreeMap::new() },
         settle: Duration::ZERO,
     };
     let stop = setup.up(base(&env)).unwrap_err();

@@ -300,8 +300,16 @@ app {
   shown false
   reuse true
   env MODE "test"
+  time 2026-03-14T09:26                 // the time and look, without quotes
+  zone Europe/Berlin
+  appearance dark
+  accent #1e88e5
+  text_size 1.5
+  locale de-DE
 }
 ```
+
+The last six are [the time and look](#the-time-and-look-a-run-sets).
 
 Every problem in a file is found before anything runs, and a file with one stops the whole run (exit 2), naming its line and column and pointing at it:
 
@@ -880,6 +888,12 @@ port = 7600                    # the first port to try; the next free one when i
 reuse = true                   # keep the app running after a run, and reuse it while it answers
 shown = false                  # hidden under SLATE=1 unless true
 env = { MODE = "test" }
+time = 2026-03-14T09:26:00     # the time and look; each left as the device has it when left out
+zone = "Europe/Berlin"
+appearance = "dark"
+accent = "#1e88e5"
+text_size = 1.5
+locale = "de-DE"
 
 [timeouts]                     # milliseconds
 launch = 30000                 # for the app's server to answer once launched
@@ -934,9 +948,24 @@ slate health           # does each instance answer? exits 3 when one doesn't; --
 slate cleanup          # quit the instances slate launched that no run is using; --all too, --data their data folders
 ```
 
-Named test environments, which put the app's permissions, build and device in a known state before the first test, are planned in [docs/environments.md](docs/environments.md); none of it is built yet.
+### The time and look a run sets
 
-Fixing the app's clock and choosing its look for a test (the time and time zone, light or dark, the accent colour, the text size and the language), so screenshot baselines match without masking the clock, is planned in [docs/time-and-look.md](docs/time-and-look.md); none of it is built yet.
+A run can fix the app's clock and choose its look. Set each in `slate.toml`'s `[app]`, in a `.slate` file's `app` block, or with a flag of `slate shoot`, `slate drive`, `slate up` or `slate connect`; each setting on its own comes from the first of the flag, the block and the file.
+
+| Key | Flag | Value |
+| --- | --- | --- |
+| `time` | `--time` | A date and time without an offset: `2026-03-14T09:26`, or with seconds |
+| `zone` | `--zone` | A time zone: `Europe/Berlin`, `UTC` |
+| `appearance` | `--appearance` | `light` or `dark` |
+| `accent` | `--accent` | A colour, `#rrggbb` |
+| `text_size` | `--text-size` | A scale from 0.5 to 3 |
+| `locale` | `--locale` | A language tag: `de-DE`, `fr`, `ar-EG` |
+
+`slate check` and the language server refuse a wrong value, and `slate config` prints each setting and where it came from. Slate launches the app with what's set as `SLATE_TIME`, `SLATE_ZONE`, `SLATE_APPEARANCE`, `SLATE_ACCENT`, `SLATE_TEXT_SIZE` and `SLATE_LOCALE`: in the environment (with `TZ` for the zone) on a Mac, an iOS simulator and an iPhone, and as activity extras on Android. `slate connect` reads them from the nearest `slate.toml`, or the one `--config` names, and takes no flag for them when it attaches to an app already running. An instance launched with one look is only reused by a run that asks for the same one.
+
+An app doesn't take these yet: that work, and checking that it did, is planned in [docs/time-and-look.md](docs/time-and-look.md).
+
+Named test environments, which put the app's permissions, build and device in a known state before the first test, are planned in [docs/environments.md](docs/environments.md); none of it is built yet.
 
 ## Add Slate to an app
 

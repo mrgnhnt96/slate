@@ -82,8 +82,10 @@ fn app(states: &Arc<Mutex<Value>>) -> Fake {
     })
 }
 
+static NO_LOOK: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+
 fn setup<'a>(env: &'a Environment, target: Target, client: &'a Client, tools: &'a mut Script) -> Setup<'a> {
-    Setup { env, target, client, tools, token: TOKEN, port: PORT, settle: Duration::ZERO }
+    Setup { env, target, client, tools, token: TOKEN, port: PORT, look: &NO_LOOK, settle: Duration::ZERO }
 }
 
 fn simulator_link() -> Link {

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use image::imageops::FilterType;
+use slate::look::Key;
 use slate::protocol::{ENV_DIR, ENV_ENABLED, ENV_SIZE, ENV_WAIT};
 use slate::{Shot, Size};
 
@@ -25,7 +26,10 @@ pub fn run(args: &ShootArgs) -> Result<(), String> {
         .prefix("slate-")
         .tempdir()
         .map_err(|error| format!("making a folder for the shot: {error}"))?;
-    let mut app = launch(&args.app, args.size, args.wait, &[(ENV_DIR, dir.path())])?;
+    let look = crate::config::look(None, &args.look.look())?.env();
+    let mut env: Vec<(&str, &Path)> = vec![(ENV_DIR, dir.path())];
+    env.extend(look.iter().map(|(name, value)| (name.as_str(), Path::new(value))));
+    let mut app = launch(&args.app, args.size, args.wait, &env)?;
     let shot = wait_for_shot(&mut app, dir.path(), Duration::from_millis(args.wait + args.timeout))?;
     let (image, source) = capture(&shot, dir.path())?;
     // The window is captured: the app can go before the image is written.
@@ -63,6 +67,10 @@ pub(crate) fn launch(app: &[String], size: Option<Size>, wait: u64, env: &[(&str
     let (program, rest) = app.split_first().ok_or("no app to launch")?;
     let mut command = Command::new(program);
     command.args(rest).env(ENV_ENABLED, "1").env(ENV_WAIT, wait.to_string());
+    // Only what this run sets, not what slate's own environment holds.
+    for key in Key::ALL {
+        command.env_remove(key.env());
+    }
     for (name, value) in env {
         command.env(name, value);
     }

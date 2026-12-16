@@ -20,6 +20,12 @@
 //! size = "1280x820"
 //! port = 7600          # the first port to try; a free one when it's taken
 //! reuse = true         # keep the app between runs, and reuse it while it answers
+//! time = 2026-03-14T09:26  # the time the app shows, and the look it gets
+//! zone = "Europe/Berlin"   # (docs/time-and-look.md); each left as the
+//! appearance = "dark"      # device has it when left out
+//! accent = "#1e88e5"
+//! text_size = 1.5
+//! locale = "de-DE"
 //!
 //! [timeouts]           # milliseconds
 //! launch = 30000       # for the app's server to answer
@@ -64,6 +70,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use slate::Size;
+use slate::look::{Key, Look};
 
 use crate::env::{EnvFile, Environment, Table};
 
@@ -115,6 +122,57 @@ pub struct AppFile {
     pub shown: Option<bool>,
     pub reuse: Option<bool>,
     pub env: Option<BTreeMap<String, String>>,
+    /// The time and look (`look.rs`): a string, or TOML's own date and time.
+    pub time: Option<toml::Value>,
+    pub zone: Option<String>,
+    pub appearance: Option<String>,
+    pub accent: Option<String>,
+    pub text_size: Option<toml::Value>,
+    pub locale: Option<String>,
+}
+
+impl AppFile {
+    /// The time and look it sets, each checked.
+    pub fn look(&self) -> Result<Look, String> {
+        let time = match &self.time {
+            None => None,
+            Some(toml::Value::String(text)) => Some(text.clone()),
+            Some(toml::Value::Datetime(at)) => Some(at.to_string()),
+            Some(other) => return Err(format!("app.time: a date and time like 2026-03-14T09:26, not {other}")),
+        };
+        let text_size = match &self.text_size {
+            None => None,
+            Some(toml::Value::Integer(scale)) => Some(scale.to_string()),
+            Some(toml::Value::Float(scale)) => Some(scale.to_string()),
+            Some(other) => return Err(format!("app.text_size: a scale like 1.5, not {other}")),
+        };
+        let mut look = Look::default();
+        let set = [
+            (Key::Time, time),
+            (Key::Zone, self.zone.clone()),
+            (Key::Appearance, self.appearance.clone()),
+            (Key::Accent, self.accent.clone()),
+            (Key::TextSize, text_size),
+            (Key::Locale, self.locale.clone()),
+        ];
+        for (key, value) in set {
+            if let Some(value) = value {
+                look.set(key, &value).map_err(|problem| format!("app.{}: {problem}", key.name()))?;
+            }
+        }
+        Ok(look)
+    }
+
+    /// Sets `key` from a value `look.rs` has checked.
+    pub fn set_look(&mut self, look: &Look) {
+        let get = |key| look.get(key).map(str::to_owned);
+        self.time = get(Key::Time).map(toml::Value::String);
+        self.zone = get(Key::Zone);
+        self.appearance = get(Key::Appearance);
+        self.accent = get(Key::Accent);
+        self.text_size = look.get(Key::TextSize).and_then(|scale| scale.parse().ok()).map(toml::Value::Float);
+        self.locale = get(Key::Locale);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
@@ -184,6 +242,7 @@ impl File {
         if let Some(size) = &self.app.size {
             Size::parse(size).map_err(|problem| format!("app.size: {problem}"))?;
         }
+        self.app.look()?.check().map_err(|problem| format!("app.time: {problem}"))?;
         if let Some(shots) = &self.run.shots
             && !SHOTS.contains(&shots.as_str())
         {
@@ -348,7 +407,12 @@ pub struct Flags {
     pub vars: Vec<(String, String)>,
     /// `--env name`: the test environment the run sets up.
     pub env: Option<String>,
+    /// `--time`, `--zone` and the rest of the time and look.
+    pub look: Look,
 }
+
+/// Each time and look setting a run sets, and where it came from.
+pub type Told = Vec<(Key, Set<String>)>;
 
 /// Where a setting came from, for `slate config`.
 #[derive(Clone, Debug, PartialEq)]
@@ -388,6 +452,8 @@ pub struct AppSettings {
     pub shown: bool,
     pub reuse: bool,
     pub env: BTreeMap<String, String>,
+    /// The time and look it's launched with.
+    pub look: Look,
     pub seed: Option<Seed>,
     /// The folder it runs in: the project file's, else the current one.
     pub cwd: PathBuf,
@@ -416,6 +482,8 @@ pub struct Settings {
     /// The most milliseconds it waits.
     pub settle_timeout: Set<u64>,
     pub vars: Vars,
+    /// The time and look the run sets, and where each setting came from.
+    pub look: Vec<(Key, Set<String>)>,
     /// The environment `--env` names.
     pub env: Option<Environment>,
     /// The files read, project file first.
@@ -456,7 +524,8 @@ impl Sources<'_> {
 
     /// Resolves every setting.
     pub fn resolve(&self, flags: &Flags) -> Result<Settings, String> {
-        let app = self.app(flags)?;
+        let (look, look_from) = self.look(&flags.look)?;
+        let app = self.app(flags, look)?;
         let parallel = self.pick(flags.parallel, |file| file.run.parallel, 1);
         check_parallel(parallel.value).map_err(|problem| format!("--parallel: {problem}"))?;
         Ok(Settings {
@@ -471,6 +540,7 @@ impl Sources<'_> {
             settle: self.pick(None, |file| file.run.settle, true),
             settle_timeout: self.pick(None, |file| file.timeouts.settle, slate::steps::SETTLE_TIMEOUT),
             vars: self.vars(&flags.vars)?,
+            look: look_from,
             env: self.environment(flags.env.as_deref())?,
             files: self.layers().map(|layer| layer.path.clone()).collect(),
         })
@@ -508,7 +578,28 @@ impl Sources<'_> {
         Environment::resolve(name, Table { path: &project.path, env: table }, local).map(Some)
     }
 
-    fn app(&self, flags: &Flags) -> Result<Option<Set<AppSettings>>, String> {
+    /// The time and look: each setting from the flags, else the first file
+    /// that sets it.
+    pub fn look(&self, flags: &Look) -> Result<(Look, Told), String> {
+        let mut look = flags.clone();
+        let mut from: BTreeMap<usize, Source> = flags.iter().map(|(key, _)| (key as usize, Source::Flag)).collect();
+        for layer in self.layers() {
+            let under = layer.file.app.look()?;
+            for (key, _) in under.iter() {
+                from.entry(key as usize).or_insert_with(|| Source::File(layer.path.clone()));
+            }
+            look.fill(&under);
+        }
+        // A time from one place and a zone from another are checked here.
+        look.check()?;
+        let told = look
+            .iter()
+            .map(|(key, value)| (key, Set { value: value.to_owned(), from: from[&(key as usize)].clone() }))
+            .collect();
+        Ok((look, told))
+    }
+
+    fn app(&self, flags: &Flags, look: Look) -> Result<Option<Set<AppSettings>>, String> {
         let cwd = match self.project {
             Some(project) => absolute(project.dir()),
             None => std::env::current_dir().map_err(|error| format!("the current folder: {error}"))?,
@@ -547,6 +638,7 @@ impl Sources<'_> {
             shown: self.pick(flags.shown, |file| file.app.shown, false).value,
             reuse: self.pick(flags.reuse, |file| file.app.reuse, false).value,
             env,
+            look,
             seed,
             cwd,
         };
@@ -804,6 +896,20 @@ impl Layers {
     }
 }
 
+/// The time and look of a launch that reads nothing else from slate.toml
+/// (`slate shoot` and `slate connect`): the flags, then the `[app]` of
+/// `--config`, or of the nearest slate.toml here or above.
+pub fn look(explicit: Option<&Path>, flags: &Look) -> Result<Look, String> {
+    let project = match explicit {
+        Some(path) => Some(path.to_owned()),
+        None => find_project(&std::env::current_dir().map_err(|error| format!("the current folder: {error}"))?),
+    };
+    let project = project.as_deref().map(Layer::read).transpose()?;
+    let env = |_: &str| None;
+    let sources = Sources { test: None, project: project.as_ref(), folder: None, local: None, env: &env };
+    Ok(sources.look(flags)?.0)
+}
+
 /// Resolves the settings for a run of `tests` (all of them must agree on
 /// the app: per-folder files that name different apps run apart).
 pub fn settings(explicit: Option<&Path>, tests: &[PathBuf], flags: &Flags) -> Result<Settings, String> {
@@ -877,6 +983,12 @@ pub fn describe(settings: &Settings) -> String {
             line("cwd", app.cwd.display().to_string(), from);
         }
         None => line("app", "none: give one after -- or set app.path".into(), &Source::Default),
+    }
+    for key in Key::ALL {
+        match settings.look.iter().find(|(set, _)| *set == key) {
+            Some((_, set)) => line(key.name(), set.value.clone(), &set.from),
+            None => line(key.name(), "the device's".into(), &Source::Default),
+        }
     }
     line("launch", format!("{} ms", settings.launch.value), &settings.launch.from);
     line("wait", format!("{} ms", settings.wait.value), &settings.wait.from);
@@ -963,6 +1075,44 @@ mod tests {
         assert!(File::parse("[vars.data]").unwrap_err().contains("slate's own"));
         assert!(File::parse("[vars.\"a-b\"]").is_err());
         assert!(File::parse("[seed]\ncopy = \"twice\"").is_err());
+    }
+
+    #[test]
+    fn the_time_and_look_come_setting_by_setting_from_the_nearest_place() {
+        let project = layer(
+            "/p/slate.toml",
+            "[app]\npath = \"a\"\ntime = 2026-03-14T09:26:00\nzone = \"Europe/Berlin\"\nappearance = \"light\"\ntext_size = 2\n",
+        );
+        let block = layer("/p/t/t.slate", "[app]\nappearance = \"dark\"\nlocale = \"fr\"\n");
+        let mut flags = Flags::default();
+        flags.look.set(Key::Locale, "de-DE").unwrap();
+        let sources = Sources { test: Some(&block), project: Some(&project), folder: None, local: None, env: &no_env };
+        let settings = sources.resolve(&flags).unwrap();
+        let look = settings.app.as_ref().unwrap().value.look.clone();
+        assert_eq!(
+            look.values().map(|(_, value)| value).collect::<Vec<_>>(),
+            ["2026-03-14T09:26:00", "Europe/Berlin", "dark", "2", "de-DE"]
+        );
+        let told = describe(&settings);
+        for (name, value) in [("appearance", "dark"), ("accent", "the device's"), ("text_size", "2")] {
+            assert!(told.lines().any(|line| line.starts_with(name) && line.contains(value)), "{name}: {told}");
+        }
+        assert!(told.contains("/p/t/t.slate") && told.contains("command line"), "{told}");
+    }
+
+    #[test]
+    fn a_bad_time_or_look_names_its_key() {
+        for (text, said) in [
+            ("time = 2026-03-14T09:26:00+01:00", "without an offset"),
+            ("time = \"2026-03-14\"", "app.time"),
+            ("zone = \"Mars/Base\"", "app.zone"),
+            ("text_size = \"big\"", "app.text_size"),
+            ("locale = \"de_DE\"", "de-DE"),
+            ("time = 2026-03-29T02:30:00\nzone = \"Europe/Berlin\"", "doesn't exist"),
+        ] {
+            let problem = File::parse(&format!("[app]\n{text}")).unwrap_err();
+            assert!(problem.contains(said), "{text}: {problem}");
+        }
     }
 
     #[test]

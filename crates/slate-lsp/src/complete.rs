@@ -33,6 +33,12 @@ const APP: &[(&str, &str, &str)] = &[
     ("shown", "shown ${1:selector}", "a node that shows once the app is up"),
     ("reuse", "reuse", "drive an app already running"),
     ("env", "env ${1:NAME} = \"${2:value}\"", "an environment variable for the app"),
+    ("time", "time ${1:2026-03-14T09:26}", "the time the app's clock shows"),
+    ("zone", "zone ${1:Europe/Berlin}", "the app's time zone"),
+    ("appearance", "appearance ${1|light,dark|}", "light or dark"),
+    ("accent", "accent ${1:#1e88e5}", "the accent colour"),
+    ("text_size", "text_size ${1:1.5}", "the text size, as a scale of the default"),
+    ("locale", "locale ${1:de-DE}", "the language and region"),
 ];
 
 /// What a test's or function's line can start with.
@@ -490,6 +496,9 @@ mod tests {
     #[test]
     fn a_line_starts_with_what_its_block_holds() {
         assert!(labels(1, None).contains(&"run".to_owned()));
+        for setting in slate::look::Key::ALL {
+            assert!(labels(1, None).contains(&setting.name().to_owned()), "{}", setting.name());
+        }
         assert!(labels(7, None).contains(&"click".to_owned()));
         assert!(labels(10, None).contains(&"wait for".to_owned()));
         assert!(labels(10, None).contains(&"wait for idle".to_owned()));

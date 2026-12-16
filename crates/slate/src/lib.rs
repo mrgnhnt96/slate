@@ -56,6 +56,7 @@ pub mod check;
 pub mod idle;
 pub mod keys;
 pub mod loading;
+pub mod look;
 pub mod menus;
 pub mod pixels;
 pub mod protocol;

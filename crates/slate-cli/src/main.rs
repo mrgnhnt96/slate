@@ -17,6 +17,7 @@ mod env;
 mod fake;
 mod lang;
 mod launch;
+mod look;
 mod procs;
 mod record;
 mod remote;
@@ -196,6 +197,8 @@ pub struct ShootArgs {
     /// Give up when there's no shot this many milliseconds after the wait.
     #[arg(long, default_value_t = 30_000)]
     pub timeout: u64,
+    #[command(flatten)]
+    pub look: look::LookArgs,
     /// The app and its arguments, after `--`.
     #[arg(last = true, required = true, value_name = "APP")]
     pub app: Vec<String>,
@@ -249,6 +252,11 @@ pub struct ConnectArgs {
     /// Milliseconds to wait for the app's server to answer.
     #[arg(long, default_value_t = 30_000)]
     pub timeout: u64,
+    #[command(flatten)]
+    pub look: look::LookArgs,
+    /// The slate.toml whose [app] gives the time and look, instead of the nearest one.
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
     /// The Mac app and its arguments, after `--`.
     #[arg(last = true, value_name = "APP", conflicts_with_all = ["android", "simulator", "ios"])]
     pub app: Vec<String>,
@@ -386,6 +394,8 @@ pub struct DriveArgs {
     /// isn't; tests that need what it doesn't provide (needs in a .slate file) are skipped.
     #[arg(long, value_name = "NAME")]
     pub env: Option<String>,
+    #[command(flatten)]
+    pub look: look::LookArgs,
     /// Play only the tests whose name has this in it, any case; give it again for any of several.
     #[arg(short = 't', long = "test", value_name = "NAME")]
     pub test: Vec<String>,
@@ -411,6 +421,7 @@ impl DriveArgs {
             video: self.video.and_then(|video| name(video.to_possible_value())),
             parallel: self.parallel.map(usize::from),
             env: self.env.clone(),
+            look: self.look.look(),
             ..self.project.flags()
         }
     }

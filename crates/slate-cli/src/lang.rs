@@ -215,7 +215,7 @@ pub fn app_layer(path: &Path) -> Option<Layer> {
     let text = std::fs::read_to_string(path).ok()?;
     let app = parse(path, &text, &mut unexpanded).ok()?.app?;
     let (program, args) = app.run.unzip();
-    let app = AppFile {
+    let mut file = AppFile {
         path: program,
         args,
         size: app.size.map(|size| format!("{}x{}", size.width, size.height)),
@@ -223,8 +223,10 @@ pub fn app_layer(path: &Path) -> Option<Layer> {
         shown: app.shown,
         reuse: app.reuse,
         env: (!app.env.is_empty()).then(|| app.env.into_iter().collect::<BTreeMap<_, _>>()),
+        ..AppFile::default()
     };
-    Some(Layer { path: path.to_owned(), file: File { app, ..File::default() } })
+    file.set_look(&app.look);
+    Some(Layer { path: path.to_owned(), file: File { app: file, ..File::default() } })
 }
 
 #[cfg(test)]
@@ -267,7 +269,7 @@ mod tests {
     fn the_app_block_is_a_layer_read_from_the_file_s_folder() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.slate");
-        let text = "app {\n  run \"bin/app\" \"--sample\"\n  size 800x500\n  env A \"1\"\n}\ntest \"t\" {\n}\n";
+        let text = "app {\n  run \"bin/app\" \"--sample\"\n  size 800x500\n  env A \"1\"\n  locale fr\n  text_size 2\n}\ntest \"t\" {\n}\n";
         std::fs::write(&path, text).unwrap();
         let layer = app_layer(&path).unwrap();
         assert_eq!(layer.path, path);
@@ -275,6 +277,8 @@ mod tests {
         assert_eq!(layer.file.app.args, Some(vec!["--sample".to_owned()]));
         assert_eq!(layer.file.app.size.as_deref(), Some("800x500"));
         assert_eq!(layer.file.app.env, Some(BTreeMap::from([("A".to_owned(), "1".to_owned())])));
+        let look = layer.file.app.look().unwrap();
+        assert_eq!(look.values().collect::<Vec<_>>(), [("SLATE_TEXT_SIZE", "2"), ("SLATE_LOCALE", "fr")]);
         // A file that imports still has its app block read.
         std::fs::write(dir.path().join("h.slate"), "fn f() {\n  tap #a\n}\n").unwrap();
         std::fs::write(&path, format!("import \"h.slate\"\n{text}")).unwrap();

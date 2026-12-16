@@ -13,9 +13,14 @@ use super::defs::Refs;
 /// and regexes.
 pub(super) fn code_end(line: &str) -> usize {
     let mut chars = line.char_indices().peekable();
+    // Whether the character before ends a word, as in `zone Europe/Berlin`.
+    let mut worded = false;
     while let Some((at, c)) = chars.next() {
+        let after_word = std::mem::replace(&mut worded, c.is_alphanumeric() || c == '_');
         match c {
             '/' if chars.peek().is_some_and(|(_, next)| *next == '/') => return at,
+            // Nor does one straight after a word.
+            '/' if after_word => {}
             // `a / b` divides: a regex's opening `/` has no space after it.
             '/' if chars.peek().is_some_and(|(_, next)| next.is_whitespace()) => {}
             '"' | '/' => {

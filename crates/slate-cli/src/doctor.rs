@@ -361,6 +361,7 @@ fn drive_args(args: &DoctorArgs, thrown_away: &Path) -> DriveArgs {
         fresh: false,
         to: args.to.clone(),
         env: None,
+        look: Default::default(),
         format: Format::Text,
         shots: None,
         record: false,
