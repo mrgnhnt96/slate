@@ -212,9 +212,13 @@ impl Iphone {
     }
 
     /// How SpringBoard is turned now, the upright screen, and how the
-    /// worker takes places.
-    fn turned(&self) -> Result<Places, String> {
-        let (answer, upright, wda) = self.ask(json!({ "op": "orientation" }))?;
+    /// worker takes places. `touch` says a touch follows straight away: the
+    /// worker then checks the lock at the same time, and the touch goes by
+    /// that check instead of asking the phone again.
+    fn turned(&self, touch: bool) -> Result<Places, String> {
+        let request =
+            if touch { json!({ "op": "orientation", "touch": true }) } else { json!({ "op": "orientation" }) };
+        let (answer, upright, wda) = self.ask(request)?;
         Ok(Places { orientation: Orientation::from(answer["orientation"].as_u64().unwrap_or(1)), upright, wda })
     }
 }
@@ -229,17 +233,17 @@ impl Touch for Iphone {
     }
 
     fn screen(&self) -> Result<(u32, u32), String> {
-        let Places { orientation, upright: (width, height), .. } = self.turned()?;
+        let Places { orientation, upright: (width, height), .. } = self.turned(false)?;
         Ok(if orientation.is_landscape() { (height, width) } else { (width, height) })
     }
 
     fn tap(&self, x: i32, y: i32, count: u32) -> Result<(), String> {
-        let at = self.turned()?.of((x, y));
+        let at = self.turned(true)?.of((x, y));
         self.ask(json!({ "op": "tap", "at": at, "count": count.max(1) })).map(drop)
     }
 
     fn swipe(&self, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<(), String> {
-        let places = self.turned()?;
+        let places = self.turned(true)?;
         self.ask(json!({ "op": "drag", "from": places.of(from), "to": places.of(to), "ms": ms })).map(drop)
     }
 
@@ -642,10 +646,12 @@ mod tests {
     }
 
     /// Answers like the worker, turned to `orientation`, and records each
-    /// request but `orientation`, and each time it's stopped.
+    /// request but `orientation`, whether each `orientation` said a touch
+    /// follows, and each time it's stopped.
     struct Fake {
         orientation: u64,
         sent: Arc<Mutex<Vec<Value>>>,
+        turned: Arc<Mutex<Vec<bool>>>,
         fail: Option<&'static str>,
         stops: Arc<Mutex<u32>>,
     }
@@ -653,6 +659,7 @@ mod tests {
     impl Worker for Fake {
         fn ask(&mut self, request: &Value, _: Duration) -> Result<Value, String> {
             if request["op"] == "orientation" {
+                self.turned.lock().unwrap().push(request["touch"] == true);
                 return Ok(json!({ "orientation": self.orientation }));
             }
             self.sent.lock().unwrap().push(request.clone());
@@ -676,6 +683,7 @@ mod tests {
     struct Phone {
         iphone: Iphone,
         sent: Arc<Mutex<Vec<Value>>>,
+        turned: Arc<Mutex<Vec<bool>>>,
         starts: Arc<Mutex<u32>>,
         stops: Arc<Mutex<u32>>,
         xcrun: Arc<Mutex<Vec<String>>>,
@@ -685,22 +693,24 @@ mod tests {
     /// last again for every start after; devicectl says it runs `listed`.
     fn phone_saying(readies: Vec<Value>, listed_version: &str, fail: Option<&'static str>) -> Phone {
         let sent = Arc::new(Mutex::new(Vec::new()));
+        let turned = Arc::new(Mutex::new(Vec::new()));
         let starts = Arc::new(Mutex::new(0));
         let stops = Arc::new(Mutex::new(0));
         let xcrun = Xcrun(Arc::default(), listed(listed_version));
-        let (to, counted, stopped) = (sent.clone(), starts.clone(), stops.clone());
+        let (to, turns, counted, stopped) = (sent.clone(), turned.clone(), starts.clone(), stops.clone());
         let start: Start = Box::new(move |udid| {
             assert_eq!(udid, UDID);
             let mut count = counted.lock().unwrap();
             let ready = readies[(*count as usize).min(readies.len() - 1)].clone();
             *count += 1;
             let orientation = ready["orientation"].as_u64().unwrap_or(1);
-            let worker = Fake { orientation, sent: to.clone(), fail, stops: stopped.clone() };
+            let worker = Fake { orientation, sent: to.clone(), turned: turns.clone(), fail, stops: stopped.clone() };
             Ok((Box::new(worker) as Box<dyn Worker>, ready))
         });
         Phone {
             iphone: Iphone::with_worker(UDID.into(), Box::new(xcrun.clone()), start),
             sent,
+            turned,
             starts,
             stops,
             xcrun: xcrun.0,
@@ -740,6 +750,12 @@ mod tests {
                 json!({"op": "button", "page": 12, "code": 64, "hold": 0.05}),
                 json!({"op": "key", "usage": 40}),
             ]
+        );
+        let turned = phone.turned.lock().unwrap().clone();
+        assert_eq!(
+            turned,
+            [false, true, true, true],
+            "tap and swipe have the lock checked as the screen's turn is read"
         );
         assert_eq!(*phone.starts.lock().unwrap(), 1, "one worker for every touch");
         assert!(phone.xcrun.lock().unwrap().is_empty(), "the worker checks the phone, not devicectl");
@@ -907,7 +923,13 @@ mod tests {
     #[test]
     fn a_worker_that_cant_start_says_why() {
         let start: Start = Box::new(|_| {
-            let fake = Fake { orientation: 1, sent: Arc::default(), fail: None, stops: Arc::default() };
+            let fake = Fake {
+                orientation: 1,
+                sent: Arc::default(),
+                turned: Arc::default(),
+                fail: None,
+                stops: Arc::default(),
+            };
             Ok((Box::new(fake) as Box<dyn Worker>, json!({"error": "TimeoutError: touch session", "ios": "27.3"})))
         });
         let iphone = Iphone::with_worker(UDID.into(), Box::new(Xcrun(Arc::default(), listed("27.3"))), start);

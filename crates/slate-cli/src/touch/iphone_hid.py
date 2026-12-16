@@ -31,6 +31,7 @@
 # wda/<udid> next to the socket), and then it stops. Then:
 #
 #   {"op": "orientation"}                       -> {"orientation": 1..4}
+#   {"op": "orientation", "touch": true}        -> {"orientation": 1..4}
 #   {"op": "tap", "at": [x, y], "count": 2}     -> {"ok": true}
 #   {"op": "drag", "from": [x, y], "to": [x, y], "ms": 300} -> {"ok": true}
 #   {"op": "button", "page": 12, "code": 64, "hold": 0.05}  -> {"ok": true}
@@ -46,7 +47,9 @@
 # A tap, drag or key on a locked phone, or one whose screen is off, is
 # refused with {"error": "...", "locked": true}: iOS takes those touches and
 # drops them, or hands them to the lock screen, while the app, suspended,
-# stops answering. Buttons still go, so Home and the side button work.
+# stops answering. Buttons still go, so Home and the side button work. With
+# "touch": true, `orientation` checks the lock at the same time, and the
+# next request, if it's a touch within CHECKED_SECONDS, goes by that check.
 # Phones from iOS 27 to 27.1 can't say, and are touched as they are; one
 # touched through WebDriverAgent is asked through it.
 #
@@ -115,6 +118,10 @@ HEARTBEAT_TIMEOUT = 10
 # screen is off.
 LOCKED = "com.apple.springboard.lockstate"
 BLANKED = "com.apple.springboard.hasBlankedScreen"
+# slate asks how SpringBoard is turned just before each tap and drag; the
+# worker checks the lock alongside, and a touch this soon after goes by that
+# check instead of asking the phone again.
+CHECKED_SECONDS = 0.25
 # The accessibility session closes after this long without a screen read.
 AX_IDLE_SECONDS = 30
 
@@ -958,6 +965,8 @@ class Phone:
         self.name = udid
         # Until the phone shows it can't say whether it's locked.
         self.tells_lock = True
+        # The lock check made alongside the last orientation: (when, why).
+        self.checked = None
         self.ax = None
         self.ax_used = 0
 
@@ -1002,6 +1011,21 @@ class Phone:
         except Exception:
             self.springboard = None
             raise
+
+    async def orientation_and_lock(self):
+        """How SpringBoard is turned, with the lock checked at the same time
+        on its own connection, for the touch that follows. A check that fails
+        is left for that touch to make itself."""
+        if self.wda is not None or not self.tells_lock:
+            return await self.orientation()
+        orientation, why = await asyncio.gather(self.orientation(), self.unseen(), return_exceptions=True)
+        if isinstance(orientation, BaseException):
+            raise orientation
+        if isinstance(why, BaseException):
+            log(f"checking the lock: {type(why).__name__}: {why}")
+        else:
+            self.checked = (time.monotonic(), why)
+        return orientation
 
     async def unseen(self):
         """Why a touch now wouldn't reach the app, or None when it would or
@@ -1089,12 +1113,20 @@ class Phone:
 
     async def play(self, request):
         op = request.get("op")
+        checked, self.checked = self.checked, None
         if op == "orientation":
+            if request.get("touch"):
+                return {"orientation": await self.orientation_and_lock()}
             return {"orientation": await self.orientation()}
         if op == "elements":
             return {"elements": await self.elements()}
-        if op in ("tap", "drag", "key") and (why := await self.unseen()):
-            return {"error": why, "locked": True}
+        if op in ("tap", "drag", "key"):
+            if checked and time.monotonic() - checked[0] < CHECKED_SECONDS:
+                why = checked[1]
+            else:
+                why = await self.unseen()
+            if why:
+                return {"error": why, "locked": True}
         if self.wda is not None:
             return await self.play_wda(op, request)
         if op == "tap":
