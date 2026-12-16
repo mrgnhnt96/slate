@@ -767,6 +767,10 @@ pub fn play<W: Write>(
             }
             let stopped = player.around(around, refused.is_none());
             paused = player.paused;
+            // A test that ends mid-drag lets go, so the next starts clean.
+            if let Some(warning) = remote::let_go(client) {
+                player.report.warnings.push(warning);
+            }
             if let Some(warning) = unsettled(&player.unsettled) {
                 player.report.warnings.push(warning);
             }

@@ -391,10 +391,28 @@ pub fn play_step(client: &Client, info: &Info, step: &Step, out: &Path) -> Resul
         }
         _ => {
             let body = serde_json::to_value(step).map_err(|error| Problem::error(error.to_string()))?;
-            gesture(client, info, step, &body)?;
+            let played = gesture(client, info, step, &body);
+            match step {
+                Step::PressAt(_) if played.is_ok() => client.hold(true),
+                Step::Release(_) => client.hold(false),
+                _ => {}
+            }
+            played?;
         }
     }
     Ok(Vec::new())
+}
+
+/// Lets go of a button a `press_at` left held down, so the app isn't left
+/// mid-drag after a test or a drive. Gives a warning when it couldn't.
+pub fn let_go(client: &Client) -> Option<String> {
+    if !client.held() {
+        return None;
+    }
+    client.hold(false);
+    act(client, &json!({ "release": {} }))
+        .err()
+        .map(|problem| format!("letting go of the button a press left held: {problem}"))
 }
 
 /// Whether a scroll plays here as pages over `scroll_node`: the server
@@ -774,6 +792,53 @@ mod tests {
         assert_eq!(resolve(&mut body, &tree()).unwrap(), 2);
         assert_eq!(body["drag"]["from"], json!({"node": {"ref": 51}, "at": 10}));
         assert_eq!(body["drag"]["to"], json!({"node": {"ref": 41}}));
+    }
+
+    #[test]
+    fn a_press_and_move_pick_their_nodes_by_ref() {
+        let mut body = json!({"press_at": {"node": {"select": "listitem first"}, "at": 10, "modifiers": "alt"}});
+        assert_eq!(resolve(&mut body, &tree()).unwrap(), 1);
+        assert_eq!(body, json!({"press_at": {"node": {"ref": 51}, "at": 10, "modifiers": "alt"}}));
+        let mut body = json!({"move_to": {"node": {"select": "#send"}, "duration": 300}});
+        resolve(&mut body, &tree()).unwrap();
+        assert_eq!(body, json!({"move_to": {"node": {"ref": 41}, "duration": 300}}));
+    }
+
+    #[test]
+    fn a_button_left_held_is_let_go_and_only_then() {
+        let fake = server(&["press_at", "move_to", "release"]);
+        let client = Client::new(fake.port, "t");
+        let info = client.info().unwrap();
+        assert_eq!(let_go(&client), None);
+        play_step(&client, &info, &step(json!({"press_at": {"x": 1, "y": 2}})), Path::new("unused")).unwrap();
+        play_step(&client, &info, &step(json!({"move_to": {"x": 5, "y": 2}})), Path::new("unused")).unwrap();
+        assert_eq!(let_go(&client), None);
+        assert_eq!(let_go(&client), None, "let go once");
+        play_step(&client, &info, &step(json!({"press_at": {"x": 1, "y": 2}})), Path::new("unused")).unwrap();
+        play_step(&client, &info, &step(json!({"release": {}})), Path::new("unused")).unwrap();
+        assert_eq!(let_go(&client), None);
+        let acts: Vec<Value> =
+            fake.requests().iter().filter(|request| request.line() == "POST /act").map(fake::Request::json).collect();
+        assert_eq!(
+            acts,
+            [
+                json!({"press_at": {"x": 1.0, "y": 2.0}}),
+                json!({"move_to": {"x": 5.0, "y": 2.0, "moves": 10}}),
+                json!({"release": {}}),
+                json!({"press_at": {"x": 1.0, "y": 2.0}}),
+                json!({"release": {}}),
+            ]
+        );
+
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /info" => Reply::json(200, fake::info(&["press_at", "release"])),
+            _ if request.json().get("release").is_some() => Reply::error(500, "gone", "the window is gone"),
+            _ => Reply::json(200, json!({})),
+        });
+        let client = Client::new(fake.port, "t");
+        play_step(&client, &info, &step(json!({"press_at": {"x": 1, "y": 2}})), Path::new("unused")).unwrap();
+        let warning = let_go(&client).unwrap();
+        assert!(warning.contains("the window is gone"), "{warning}");
     }
 
     #[test]
