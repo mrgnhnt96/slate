@@ -33,9 +33,18 @@ pub fn application() -> Application {
 
 /// Makes an app built some other way start as an accessory app under Slate,
 /// in the appearance it was launched with, as [`application`] does.
+///
+/// Under Slate, every window the app opens from then on (popouts, panels,
+/// settings, second windows) opens hidden below the desktop, is never key to
+/// macOS, and keeps drawing, and the app never activates.
 pub fn hidden(app: Application) -> Application {
     crate::apply::build();
-    if enabled() { app.with_windowing(WindowingRequest::Headless) } else { app }
+    if !enabled() {
+        return app;
+    }
+    #[cfg(target_os = "macos")]
+    crate::windows::hide_every_window();
+    app.with_windowing(WindowingRequest::Headless)
 }
 
 /// The main window's options. Under Slate the window doesn't take focus, and
@@ -86,6 +95,9 @@ pub fn attach(window: &mut Window, cx: &mut App) {
     // Backs up `application()` for apps that start some other way. Set after
     // launch, it can show a Dock icon for a moment first.
     cx.set_activation_policy(ActivationPolicy::Accessory);
+    // Backs up `application()` too: the app's other windows open hidden.
+    #[cfg(target_os = "macos")]
+    crate::windows::hide_every_window();
     #[cfg(target_os = "macos")]
     if let Err(problem) = crate::mac::hide(window) {
         eprintln!("slate: couldn't hide the window: {problem}");

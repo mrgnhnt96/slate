@@ -1,6 +1,7 @@
 //! The AppKit calls that hide a window, read and choose its menus, and send
-//! events to the native views an app lays over GPUI's. This, the web views'
-//! pages in `page.rs` and their pictures in `snapshot.rs` are the only unsafe
+//! events to the native views an app lays over GPUI's. This, the hooks that
+//! hide every other window in `windows.rs`, the web views' pages in
+//! `page.rs` and their pictures in `snapshot.rs` are the only unsafe
 //! code in Slate, so apps that forbid `unsafe_code` can still run hidden.
 
 #![allow(unsafe_code)]
@@ -19,7 +20,7 @@ use crate::page::{Act, PageElement};
 use crate::steps::NodeValue;
 use crate::tree::{Frame, Node, Tree};
 
-type Id = *mut Object;
+pub(crate) type Id = *mut Object;
 
 /// `kCGDesktopWindowLevelKey` from CoreGraphics' `CGWindowLevel.h`.
 const DESKTOP_WINDOW_LEVEL_KEY: i32 = 2;
@@ -36,7 +37,7 @@ unsafe extern "C" {
 
 #[link(name = "objc")]
 unsafe extern "C" {
-    fn object_setClass(object: Id, class: *const Class) -> *const Class;
+    pub(crate) fn object_setClass(object: Id, class: *const Class) -> *const Class;
     fn sel_getName(selector: *const c_void) -> *const c_char;
 }
 
@@ -77,8 +78,19 @@ pub fn below_desktop_level() -> i32 {
 /// back until a strip of it shows, even from (-20000, -20000).
 pub fn hide(window: &impl HasWindowHandle) -> Result<u32, String> {
     let ns_window = ns_window(window)?;
-    // SAFETY: `ns_window` is the live NSWindow behind a GPUI window, and these
-    // are plain NSWindow setters called on the main thread GPUI runs on.
+    // SAFETY: `ns_window` is the live NSWindow behind a GPUI window, on the
+    // main thread GPUI runs on.
+    unsafe { conceal(ns_window) };
+    window_number(window)
+}
+
+/// What [`hide`] does to a window, for any NSWindow.
+///
+/// # Safety
+///
+/// `ns_window` must be a live NSWindow, and this called on the main thread.
+pub(crate) unsafe fn conceal(ns_window: Id) {
+    // SAFETY: plain NSWindow setters, as the caller promised.
     unsafe {
         let _: () = msg_send![ns_window, setLevel: below_desktop_level() as isize];
         let _: () = msg_send![ns_window, setIgnoresMouseEvents: YES];
@@ -87,7 +99,6 @@ pub fn hide(window: &impl HasWindowHandle) -> Result<u32, String> {
         let _: () = msg_send![ns_window, setCollectionBehavior: behavior];
         let _: () = msg_send![ns_window, setExcludedFromWindowsMenu: YES];
     }
-    window_number(window)
 }
 
 /// Makes GPUI treat the window as the key window, without macOS making it
@@ -478,7 +489,7 @@ pub fn bundle_info() -> [String; 4] {
     }
 }
 
-fn ns_string(text: &str) -> Id {
+pub(crate) fn ns_string(text: &str) -> Id {
     let text = CString::new(text.replace('\0', "")).expect("no NUL is left");
     // SAFETY: `stringWithUTF8String:` copies the C string.
     unsafe { msg_send![class!(NSString), stringWithUTF8String: text.as_ptr()] }
