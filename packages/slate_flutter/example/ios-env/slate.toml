@@ -1,4 +1,4 @@
-# Environments for the slate_flutter example on a real iPhone (iOS 27 or
+# Environments for the slate_flutter example on a real iPhone (iOS 17 or
 # later, for the OS's touches): each sets the example's permissions before
 # the first test of permissions.slate. Build the release app and copy it
 # where the envs name it, from the example's folder:
@@ -40,12 +40,13 @@ build = "../build/ios/env-b2/Runner.app"
 permissions = { camera = "granted", notifications = "provisional", photos = "denied" }
 provides = ["camera-granted"]
 
-# Camera changed from start's: the phone can't take it back, so with
-# reinstall never setup stops before the first test, naming it.
+# Camera changed from rebuilt's, on its build 2: the phone can't take it
+# back, so with reinstall never setup stops before the first test, naming
+# it. (Build 1 over build 2 would stop first, as a downgrade.)
 [env.camera-denied]
 device = { ios = "00000000-0000000000000000" }
 app = "dev.slate.slateFlutterExample"
-build = "../build/ios/env-b1/Runner.app"
+build = "../build/ios/env-b2/Runner.app"
 permissions = { camera = "denied", notifications = "provisional", photos = "denied" }
 provides = ["camera-denied"]
 
@@ -53,7 +54,7 @@ provides = ["camera-denied"]
 [env.camera-denied-reinstall]
 device = { ios = "00000000-0000000000000000" }
 app = "dev.slate.slateFlutterExample"
-build = "../build/ios/env-b1/Runner.app"
+build = "../build/ios/env-b2/Runner.app"
 permissions = { camera = "denied", notifications = "provisional", photos = "denied" }
 reinstall = "if-needed"
 provides = ["camera-denied"]
@@ -63,7 +64,7 @@ provides = ["camera-denied"]
 [env.limited]
 device = { ios = "00000000-0000000000000000" }
 app = "dev.slate.slateFlutterExample"
-build = "../build/ios/env-b1/Runner.app"
+build = "../build/ios/env-b2/Runner.app"
 permissions = { camera = "denied", notifications = "provisional", photos = "limited" }
 reinstall = "if-needed"
 provides = ["photos-limited"]
