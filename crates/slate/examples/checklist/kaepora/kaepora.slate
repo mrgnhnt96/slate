@@ -191,9 +191,9 @@ test "values and data" @values {
   wait for count(listitem in threads) < all within 2s
   all_mail()
   let theme = random ["Familiar Theme", "Aurora Theme", "Night Watch Theme"]
-  expect theme matches /Theme$/
+  assume theme matches /Theme$/
   let seeded = shell text "ls -a seed/no-mail | wc -l" | trim | as number
-  expect seeded >= 3
+  assume seeded >= 3
 }
 
 test "reuse and control flow" @flow {

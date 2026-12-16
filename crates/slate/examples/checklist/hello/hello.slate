@@ -13,7 +13,7 @@ before each {
 }
 
 after each {
-  expect test.status == "passed"
+  assume test.status == "passed"
 }
 
 test "baselines" @visual {
@@ -202,7 +202,7 @@ test "values and data" @values {
   let last = found | sort by .name desc | first
   expect last.id == "row-9"
   let doubled = [1, 2, 3] | map it * 2
-  expect doubled == [2, 4, 6]
+  assume doubled == [2, 4, 6]
 
   tap counter
   clicks()
@@ -213,25 +213,25 @@ test "values and data" @values {
   expect number(#volume) == volume / 2
 
   let words = "  Mixed Case  " | trim
-  expect words | upper == "MIXED CASE"
-  expect words | lower == "mixed case"
-  expect words | replace /Case/ with "Up" == "Mixed Up"
-  expect "a\nb\n\nc" | lines | count == 3
-  expect 12 | as text == "12"
+  assume words | upper == "MIXED CASE"
+  assume words | lower == "mixed case"
+  assume words | replace /Case/ with "Up" == "Mixed Up"
+  assume "a\nb\n\nc" | lines | count == 3
+  assume 12 | as text == "12"
 
   let record = {name: "Ann", age: 31}
-  expect record.age + 1 == 32
+  assume record.age + 1 == 32
   let people = shell json "cat data/people.json"
-  expect people | filter .team == "blue" | map .name == ["Bo", "Cy"]
+  assume people | filter .team == "blue" | map .name == ["Bo", "Cy"]
   let teams = shell csv "printf 'name,team\nAnn,red\nBo,blue\n'"
-  expect teams | filter .team == "red" | map .name == ["Ann"]
+  assume teams | filter .team == "red" | map .name == ["Ann"]
   let echoed = shell text "printf 'hello'"
-  expect echoed == "hello"
+  assume echoed == "hello"
 
   let greeting = random ["Hi", "Hello", "Hey"]
   let roll = random between 1 and 6
   let who = random people
-  expect roll between 1 and 6
+  assume roll between 1 and 6
   type greeting + " " + who.name + " #" + roll into #message
   expect text(#message) starts with greeting
 

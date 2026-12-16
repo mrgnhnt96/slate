@@ -101,15 +101,15 @@ fn ifs_go_in_functions_and_hooks_and_see_the_test() {
 #[test]
 fn a_branch_s_let_is_its_own() {
     // Known in its branch.
-    test_lines("  if #a {\n    let n = 1\n    expect n == 1\n  }");
+    test_lines("  if #a {\n    let n = 1\n    assume n == 1\n  }");
     // Not after it, nor in the next branch: it may not have played.
     let said =
-        messages("test \"t\" {\n  if #a {\n    let n = 1\n  } else {\n    expect n == 1\n  }\n  expect n == 1\n}\n");
+        messages("test \"t\" {\n  if #a {\n    let n = 1\n  } else {\n    assume n == 1\n  }\n  assume n == 1\n}\n");
     assert_eq!(said.len(), 2, "{said:?}");
     assert!(said[0].starts_with("5:12: `n` isn't a variable"), "{said:?}");
     assert!(said[1].starts_with("7:10: `n` isn't a variable"), "{said:?}");
     // One from before the if is known in it.
-    test_lines("  let n = 1\n  if n == 1 {\n    expect n == 1\n  }");
+    test_lines("  let n = 1\n  if n == 1 {\n    assume n == 1\n  }");
 }
 
 #[test]

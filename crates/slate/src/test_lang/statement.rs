@@ -34,6 +34,7 @@
 //! wait 300ms
 //! wait for <check> within 3s        until it holds (10s when it doesn't say)
 //! expect <check>                    it holds now
+//! assume <condition>                a script's value holds: the run stops as an error if not
 //! log value                         a value into the report
 //! save users to "users.json"        a value into a file of the run's folder
 //! shot "name", tree "name", menus "name"
@@ -223,6 +224,7 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
             Checked::Node(check, _) => Action::Step(Step::Expect(check)),
             Checked::Value(cond, _) => eval(cursor, Statement::Expect { cond, within: None }),
         }]),
+        "assume" => Ok(vec![assume(cursor, names)?]),
         "compare" => step(Step::Compare(compare(cursor)?)),
         "check" => {
             cursor.expect("accessibility")?;
@@ -253,6 +255,27 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
         }
         _ => Err(cursor.error_at(at, format!("`{word}` isn't a step: {}", known()))),
     }
+}
+
+/// `assume <condition>`, after `assume`: on values only, and it doesn't
+/// wait.
+fn assume(cursor: &mut Cursor, names: &Names) -> Result<Action, Error> {
+    let start = cursor.here();
+    let code = cursor.code().to_owned();
+    let cond = match values::condition(cursor, names).and_then(|cond| cursor.end().map(|()| cond)) {
+        Ok(cond) => cond,
+        Err(error) => {
+            // A check on a node is the screen's: say so, not that it isn't a value.
+            cursor.rewind(start);
+            if check(cursor).is_ok() && cursor.end().is_ok() {
+                let rest = code.strip_prefix("assume ").unwrap_or(&code);
+                let message = format!("assume checks a script value, and this reads the screen: write expect {rest}");
+                return Err(cursor.error_at(start, message));
+            }
+            return Err(error);
+        }
+    };
+    Ok(Action::Value(Eval { statement: Statement::Assume(cond), code }))
 }
 
 /// Text in quotes and nothing after it but `into`.
@@ -317,7 +340,7 @@ const VALUE_MARKS: &[&str] = &["==", "!=", ">", "<", "+", "-", "*", "/", "|", ".
 
 fn known() -> &'static str {
     "a line is let, click, double/triple/right/middle click, hover, unhover, move, long press, tap, focus, type, press, \
-     clear, set, choose, scroll, drag, drop, menu, menus, resize, wait, wait for, expect, shot, tree, compare, \
+     clear, set, choose, scroll, drag, drop, menu, menus, resize, wait, wait for, expect, assume, shot, tree, compare, \
      check accessibility, record, stop record, back, home or tap os"
 }
 

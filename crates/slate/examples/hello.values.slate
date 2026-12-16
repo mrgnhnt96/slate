@@ -31,5 +31,5 @@ test "values" @values {
   type greeting + " from Slate" into #message
   expect text(#message) == greeting + " from Slate"
   let people = shell csv "printf 'name,team\nAnn,red\nBo,blue\n'"
-  expect people | filter .team == "blue" | map .name == ["Bo"]
+  assume people | filter .team == "blue" | map .name == ["Bo"]
 }

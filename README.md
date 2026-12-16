@@ -346,7 +346,7 @@ test "marking one read" {
 | `shell … timeout 2m` | Its own time limit instead of 30 s, at most `10m`. On a `shell` line this is the command's option, not a line-level `timeout`. Options come after the command, in any order, once each. |
 | `file json "<path>"` (`csv`, `text`) | A file read as data, like `shell json` but with no command: the path is from the test file's folder, `${…}` is filled in, and it may be 1 MiB (`json`, `csv` as records by the header row, `text` as text). A missing or unreadable file, or one that isn't what it's read as, stops the line. |
 | `env("NAME")`, `env("NAME", "default")` | A variable of the environment `slate` runs in. With no default, a variable that isn't set stops the line; the default is any value, and only worked out when it's needed. |
-| `http get "<url>"` (`post`, `put`, `patch`, `delete`) | A request: `{ status, headers, body }`. The URL starts with `http://` or `https://`; https checks the server's certificate against the usual public roots. Header names are lowercase, and a header sent twice is one value joined with `, `. The body is read as JSON when the reply's `content-type` says JSON (`application/json`, `…+json`; empty is `null`), else as text, up to 10 MiB. Any status is a reply: a `404` or a `500` doesn't stop the test, so check it with `expect r.status == 200`. A redirect isn't followed: its `3xx` and `location` header are the reply. No reply in time, a host that isn't found, a refused connection or a bad certificate stops the test. |
+| `http get "<url>"` (`post`, `put`, `patch`, `delete`) | A request: `{ status, headers, body }`. The URL starts with `http://` or `https://`; https checks the server's certificate against the usual public roots. Header names are lowercase, and a header sent twice is one value joined with `, `. The body is read as JSON when the reply's `content-type` says JSON (`application/json`, `…+json`; empty is `null`), else as text, up to 10 MiB. Any status is a reply: a `404` or a `500` doesn't stop the test, so check it with `assume r.status == 200`. A redirect isn't followed: its `3xx` and `location` header are the reply. No reply in time, a host that isn't found, a refused connection or a bad certificate stops the test. |
 | `http … headers { Name: value }` | Headers to send; a name with anything but letters, digits and `-` goes in quotes: `headers { "X-Api-Key": key, Accept: "application/json" }`. |
 | `http … body <value>` | What to send: a record or a list as JSON (with `content-type: application/json` unless the headers say another), text as it is (`text/plain`), a number or boolean as text. |
 | `http … timeout 10s` | Its own time limit instead of 30 s, at most `10m`; like `shell`'s, not a line-level `timeout`. Options come after the URL, in any order, once each. |
@@ -370,7 +370,7 @@ A `|` after a value passes it through stages, which work on each item of a list 
 | `trim`, `upper`, `lower`, `replace /re/ with "x"`, `replace "a" with "b"` | The text changed. |
 | `lines`, `first`, `last`, `count` | The text's non-empty lines; a list's first or last item; how many items. |
 | `keys`, `values` | A record's field names, or its values, as a list, in the order the record has them (a JSON object's order is the file's). |
-| `has "key"` | `true` when a record has that key, or a list has that item: `expect user | has "email"`. |
+| `has "key"` | `true` when a record has that key, or a list has that item: `assume user | has "email"`. |
 | `join ", "`, `split ","` | A list's items as one text with the separator between; a text cut at each separator into a list. |
 | `unique`, `flatten` | A list without repeats (the first of each stays); a list of lists as one list, one level down. |
 | `sum`, `min`, `max` | The total, least or most of a list of numbers (text that reads as a number counts). `sum` of nothing is 0; `min` or `max` of nothing fails the line. |
@@ -390,6 +390,8 @@ A `|` after a value passes it through stages, which work on each item of a list 
 `null` is no value, as JSON has it: a `null` in a command's JSON stays `null` (it used to read as empty text), and a report shows it as `null`. It equals only `null`, `is empty` holds for it, `+` joins it into text as nothing, and a value written back out as JSON writes it as `null`. `a ?? b` is `b` when `a` is a missing field, a key a record lacks or `null`, else `a`: `let nick = user.nick ?? user.name`. Without it a missing field still stops the line. `??` binds looser than `+` and tighter than `|`, and `a ?? b ?? c` tries each in turn. Any other problem in `a`, like an index past a list's end, still stops the line.
 
 `expect` and `wait for` take a condition on values as well as a [check](#checks): `==`, `!=`, `>`, `<`, `>=`, `<=`, `between … and …`, `contains`, `starts with`, `matches /re/`, `is empty`, each test also after `not`. Two numbers, or a number and text that reads as one, compare as numbers; lists and records compare item by item. `type` and `set` take a value too. In the report each `let`, `type` and `set` line shows what it worked out (`let unread = number(#unread-badge) → 3`), cut short past 200 characters.
+
+A check judges the screen: the subject of `expect` or `wait for`, its left side, has to come from the app, as a node check, `text()`, `number()`, `count()`, `node()` or `find` does, or a value worked out from one. A script's value (a shell line, a file, a request, `env()`, made-up data, or a `let` of one) is fine on the right, and `slate check` flags it on the left. To check one for itself, say `assume r.status == 200`: it takes the same conditions, never counts as a UI check, doesn't wait, and stops the test as an error (exit `3`), not a failure, when it doesn't hold. See [the visible-state rules](docs/visible-state.md#screen-values-and-script-values).
 
 #### Values in text, selectors and commands
 
@@ -570,7 +572,7 @@ test "the seeded user signs in" {
   type user.email into #email
   tap text "${user.name}"
   let signed = shell json "./last-login.sh ${user.id}"
-  expect signed.ok == true
+  assume signed.ok == true
 }
 
 after all {

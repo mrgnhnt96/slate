@@ -20,5 +20,5 @@ fn greet(who, greeting = "Hi") {
 }
 
 before each {
-  expect test.file matches /hello\.slate$/
+  assume test.file matches /hello\.slate$/
 }

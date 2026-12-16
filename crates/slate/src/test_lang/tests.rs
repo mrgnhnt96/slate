@@ -465,7 +465,7 @@ fn value_lines() {
   let names = ["Ann", "Bo"]
   type names | first into #to
   set #volume to unread * 10
-  expect [1, 2] contains 2"#,
+  assume [1, 2] contains 2"#,
     );
     let badge = || Expr::Read(Read::Number, Target::Id("unread-badge".into()));
     let unread = || Box::new(Expr::Var("unread".into()));
@@ -487,7 +487,7 @@ fn value_lines() {
     assert!(matches!(lines[2], Statement::Expect { within: Some(2000), .. }));
     assert!(matches!(&lines[4], Statement::Type(Expr::Pipe(..))));
     assert!(matches!(&lines[5], Statement::Set { node: Target::Id(id), value: Expr::Math(..) } if id == "volume"));
-    assert!(matches!(&lines[6], Statement::Expect { cond: Cond { left: Expr::List(_), .. }, .. }));
+    assert!(matches!(&lines[6], Statement::Assume(Cond { left: Expr::List(_), .. })));
     assert_eq!(lines.len(), 7);
 
     // `type into` focuses first; text in quotes and plain checks stay steps.

@@ -3,6 +3,9 @@
 // shell env/input/result, file/env/log/save, dates and made-up data, node
 // frames, http, before-all values and a test for each row of data.
 //
+// `expect` judges what the screen shows; what a script, a file or a request
+// gives is checked with `assume`.
+//
 // prove.sh runs it against the hello example (macOS) and the slate_flutter
 // example (iOS simulator). It starts api.py for the http lines first (a shell
 // line's command can't outlive its line) and says where in SCRIPTING_API, and
@@ -58,46 +61,46 @@ fn press_counter(ui) {
 
 test "lists and records index" @data {
   let users = file json "data/users.json"
-  expect users[0]["first name"] == "Ann"
-  expect users[-1]["first name"] == "Cy"
-  expect users[1..2] | map .id == [2, 3]
+  assume users[0]["first name"] == "Ann"
+  assume users[-1]["first name"] == "Cy"
+  assume users[1..2] | map .id == [2, 3]
   let last = users | count
-  expect users[last - 1].tags[-1] == "green"
-  expect users | map .tags[0] == ["admin", "blue", "red"]
+  assume users[last - 1].tags[-1] == "green"
+  assume users | map .tags[0] == ["admin", "blue", "red"]
   let nested = {items: [{tags: ["a", "b", "c"]}]}
-  expect nested.items[0].tags[-1] == "c"
-  expect nested.items[0].tags[0..1] == ["a", "b"]
-  expect "${users[2]["first name"]}" == "Cy"
+  assume nested.items[0].tags[-1] == "c"
+  assume nested.items[0].tags[0..1] == ["a", "b"]
+  assume "${users[2]["first name"]}" == "Cy"
 }
 
 test "data stages and ??" @data {
   let users = file json "data/users.json"
   let ages = users | map .age
-  expect ages | sum == 102
-  expect ages | min == 27
-  expect ages | max == 41
+  assume ages | sum == 102
+  assume ages | min == 27
+  assume ages | max == 41
   let mean = ages | sum
-  expect mean / 3 | round 2 == 34
-  expect 2 / 3 | round 2 == 0.67
-  expect users | map .tags | flatten | unique == ["admin", "red", "blue", "green"]
-  expect users | map .email | join ", " == "ann@example.com, bo@example.com, cy@example.com"
-  expect "a,b,c" | split "," | length == 3
-  expect "  Hi there  " | trim | upper == "HI THERE"
-  expect users[0] | has "nick"
+  assume mean / 3 | round 2 == 34
+  assume 2 / 3 | round 2 == 0.67
+  assume users | map .tags | flatten | unique == ["admin", "red", "blue", "green"]
+  assume users | map .email | join ", " == "ann@example.com, bo@example.com, cy@example.com"
+  assume "a,b,c" | split "," | length == 3
+  assume "  Hi there  " | trim | upper == "HI THERE"
+  assume users[0] | has "nick"
   let cy_has_nick = users[2] | has "nick"
-  expect cy_has_nick == false
-  expect users | map .tags | flatten | has "green"
-  expect users[0] | keys == ["id", "first name", "email", "age", "tags", "nick"]
-  expect users[1] | values | length == 6
+  assume cy_has_nick == false
+  assume users | map .tags | flatten | has "green"
+  assume users[0] | keys == ["id", "first name", "email", "age", "tags", "nick"]
+  assume users[1] | values | length == 6
   let nick_ann = users[0].nick ?? "none"
   let nick_bo = users[1].nick ?? users[1]["first name"]
   let nick_cy = users[2].nick ?? null ?? "last"
-  expect nick_ann == "Annie"
-  expect nick_bo == "Bo"
-  expect nick_cy == "last"
-  expect users[1].nick is empty
-  expect "Row 12 of 50" | capture /(\d+)/ | as number == 12
-  expect users | filter .age > 30 | sort by .age desc | map .id == [3, 1]
+  assume nick_ann == "Annie"
+  assume nick_bo == "Bo"
+  assume nick_cy == "last"
+  assume users[1].nick is empty
+  assume "Row 12 of 50" | capture /(\d+)/ | as number == 12
+  assume users | filter .age > 30 | sort by .age desc | map .id == [3, 1]
 }
 
 test "values in text, selectors and commands" @strings {
@@ -109,9 +112,9 @@ test "values in text, selectors and commands" @strings {
   // A value full of shell syntax goes into the command as one word of data.
   let evil = "$(touch pwned.txt); echo `id` \"quoted\" it's"
   let echoed = shell text "printf '%s' ${evil}"
-  expect echoed == evil
+  assume echoed == evil
   let there = shell result "test -e pwned.txt"
-  expect there.code == 1
+  assume there.code == 1
   let users = file json "data/users.json"
   // The field is empty in a freshly launched app; contains keeps a rerun on
   // the same app passing.
@@ -122,9 +125,9 @@ test "values in text, selectors and commands" @strings {
 
 test "if, else if and else" @logic {
   if #not-in-either-app is visible {
-    expect 1 == 2
+    assume 1 == 2
   } else if ui.app == "nowhere" {
-    expect 1 == 3
+    assume 1 == 3
   } else {
     let pressed = press_counter(ui)
     let now_shows = count_in(text(#${ui.counter}))
@@ -134,58 +137,58 @@ test "if, else if and else" @logic {
     let first = text(#row-1)
     expect first == "Row 1"
   } else {
-    expect 1 == 4
+    assume 1 == 4
   }
   if ui.rows > 30 {
-    expect ui.app == "flutter"
+    assume ui.app == "flutter"
   } else if ui.rows > 20 {
-    expect ui.app == "hello"
+    assume ui.app == "hello"
   }
 }
 
 test "functions return values" @logic {
   let label = row_label(3)
-  expect label == "Row 3"
+  assume label == "Row 3"
   let tag = first_tag({tags: ["x", "y"]})
-  expect tag == "x"
+  assume tag == "x"
   let none = first_tag({tags: []})
-  expect none == "none"
+  assume none == "none"
   let twice = row_label(count_in("Count: 4"))
-  expect twice == "Row 4"
+  assume twice == "Row 4"
 }
 
 test "shell env, input, result and timeout" @shell {
   let who = "Ann O'Neil"
   let greeting = shell text "printf 'hi %s, %s' \"$WHO\" \"$N\"" env {WHO: who, N: 3}
-  expect greeting == "hi Ann O'Neil, 3"
+  assume greeting == "hi Ann O'Neil, 3"
   let back = shell json "cat" input {name: who, tags: ["a", "b"]}
-  expect back.name == who
-  expect back.tags[1] == "b"
+  assume back.name == who
+  assume back.tags[1] == "b"
   let words = shell text "wc -w | tr -d ' '" input "one two three"
-  expect words | trim | as number == 3
+  assume words | trim | as number == 3
   let r = shell result "echo out; echo err >&2; exit 3" timeout 5s
-  expect r.code == 3
-  expect r.stdout | trim == "out"
-  expect r.stderr | trim == "err"
+  assume r.code == 3
+  assume r.stdout | trim == "out"
+  assume r.stderr | trim == "err"
   let ok = shell result "true" env {UNUSED: 1} timeout 1m
-  expect ok.code == 0
+  assume ok.code == 0
   let people = shell csv "cat data/people.csv"
-  expect people | filter .team == "red" | map .name == ["Ann", "Cy"]
+  assume people | filter .team == "red" | map .name == ["Ann", "Cy"]
 }
 
 test "files, env, log and save" @io {
   let users = file json "data/users.json"
   let people = file csv "data/people.csv"
   let notes = file text "data/notes.txt"
-  expect people | count == 3
-  expect people[1].team == "blue"
-  expect notes | lines == ["first line", "second line"]
+  assume people | count == 3
+  assume people[1].team == "blue"
+  assume notes | lines == ["first line", "second line"]
   let mine = file json "data/ui-${ui.app}.json"
-  expect mine == ui
+  assume mine == ui
   let home = env("HOME")
-  expect home starts with "/"
+  assume home starts with "/"
   let fallback = env("SCRIPTING_NOT_SET", "fallback")
-  expect fallback == "fallback"
+  assume fallback == "fallback"
   log users | map .email
   log people[0]
   save users to "users-${ui.app}.json"
@@ -197,21 +200,21 @@ test "dates and made-up data" @dates {
   // The first line to read now says what it was: "(now is …)".
   let later = now + 3d
   let start = now
-  expect later - start == 3d
-  expect later > start
-  expect now between now - 1h and now + 1h
-  expect date "2026-01-05" + 1w | format "yyyy-MM-dd" == "2026-01-12"
-  expect date "2026-01-05T09:30" | format "dd/MM/yyyy HH:mm" == "05/01/2026 09:30"
-  expect date "2026-01-05 09:30:15" - date "2026-01-05" == 9.5h + 15s
-  expect 1.5h == 90m
-  expect 2h / 2 == 1h
+  assume later - start == 3d
+  assume later > start
+  assume now between now - 1h and now + 1h
+  assume date "2026-01-05" + 1w | format "yyyy-MM-dd" == "2026-01-12"
+  assume date "2026-01-05T09:30" | format "dd/MM/yyyy HH:mm" == "05/01/2026 09:30"
+  assume date "2026-01-05 09:30:15" - date "2026-01-05" == 9.5h + 15s
+  assume 1.5h == 90m
+  assume 2h / 2 == 1h
   let id = uuid
-  expect id matches /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-  expect random email matches /^[a-z.]+[0-9]*@example\.com$/
-  expect random name matches /^[A-Z][a-z]+ [A-Z][a-z]+$/
-  expect random text 12 | length == 12
-  expect random digits 6 matches /^[0-9]{6}$/
-  expect random between 1 and 6 between 1 and 6
+  assume id matches /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+  assume random email matches /^[a-z.]+[0-9]*@example\.com$/
+  assume random name matches /^[A-Z][a-z]+ [A-Z][a-z]+$/
+  assume random text 12 | length == 12
+  assume random digits 6 matches /^[0-9]{6}$/
+  assume random between 1 and 6 between 1 and 6
   log now | format "yyyy-MM-dd'T'HH:mm"
 }
 
@@ -231,48 +234,48 @@ test "node frames" @frames {
 
 test "http requests" @http {
   let users = http get "${api}/users"
-  expect users.status == 200
-  expect users.headers["content-type"] == "application/json"
-  expect users.body[0].name == "Ann"
-  expect users.body | map .name | has "Bo"
+  assume users.status == 200
+  assume users.headers["content-type"] == "application/json"
+  assume users.body[0].name == "Ann"
+  assume users.body | map .name | has "Bo"
   let odd = "a b/c?"
   let one = http get "${api}/users/${odd}"
-  expect one.body.name == odd
+  assume one.body.name == odd
   let echo = http post "${api}/echo?q=${odd}" headers {"X-Trace": "t-1", Accept: "application/json"} body {name: "Ann", tags: ["a"]} timeout 10s
-  expect echo.status == 200
-  expect echo.body.method == "POST"
-  expect echo.body.query.q == odd
-  expect echo.body.headers["x-trace"] == "t-1"
-  expect echo.body.headers["content-type"] == "application/json"
-  expect echo.body.body.tags[0] == "a"
+  assume echo.status == 200
+  assume echo.body.method == "POST"
+  assume echo.body.query.q == odd
+  assume echo.body.headers["x-trace"] == "t-1"
+  assume echo.body.headers["content-type"] == "application/json"
+  assume echo.body.body.tags[0] == "a"
   let plain = http post "${api}/echo" body "just text"
-  expect plain.body.body == "just text"
-  expect plain.body.headers["content-type"] starts with "text/plain"
+  assume plain.body.body == "just text"
+  assume plain.body.headers["content-type"] starts with "text/plain"
   let moved = http get "${api}/old"
-  expect moved.status == 302
-  expect moved.headers.location == "/users"
+  assume moved.status == 302
+  assume moved.headers.location == "/users"
   let missing = http get "${api}/nothing-here"
-  expect missing.status == 404
-  expect missing.body == "no such page"
+  assume missing.status == 404
+  assume missing.body == "no such page"
   let no_user = http delete "${api}/users/999"
-  expect no_user.status == 404
+  assume no_user.status == 404
   let made = http post "${api}/users" body {name: "Temp", password: "pw-not-for-reports"}
-  expect made.status == 201
-  expect made.body.session_token starts with "tok-"
+  assume made.status == 201
+  assume made.body.session_token starts with "tok-"
   save made.body to "made.json"
   log made
   let removed = http delete "${api}/users/${made.body.id}"
-  expect removed.status == 204
+  assume removed.status == 204
 }
 
 test "before-all values reach the tests" @seeded {
-  expect seeded.status == 201
-  expect seeded.body.name starts with "Seeded "
+  assume seeded.status == 201
+  assume seeded.body.name starts with "Seeded "
   let listed = http get "${api}/users"
-  expect listed.body | map .id | has seeded.body.id
-  expect listed.body[-1].email == seeded.body.email
+  assume listed.body | map .id | has seeded.body.id
+  assume listed.body[-1].email == seeded.body.email
   let by_name = http get "${api}/users/${seeded.body.name}"
-  expect by_name.body.name == seeded.body.name
+  assume by_name.body.name == seeded.body.name
 }
 
 // One test a row: three rows from a file, two from a range, two from a command.
@@ -287,5 +290,5 @@ test "range row" @rows for n in 1..2 {
 }
 
 test "shell row ${word}" @rows for word in shell text "printf 'alpha\nbeta\n'" | lines {
-  expect word matches /^(alpha|beta)$/
+  assume word matches /^(alpha|beta)$/
 }

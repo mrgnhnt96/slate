@@ -484,6 +484,11 @@ impl Scope {
                     }
                 }
             }
+            // The test never got to judge the app: an error, not a failure.
+            Statement::Assume(cond) => {
+                Env::new(self, tree).holds(cond, code).map_err(|problem| Problem { kind: Kind::Error, ..problem })?;
+                Ok(Done::Shown(None))
+            }
             Statement::Type(value) => {
                 let value = Env::new(self, tree).value(value)?;
                 let text = value.text()?;
@@ -1773,25 +1778,25 @@ let by = users[i].name"#,
     fn expect_on_stored_values() {
         values(
             r#"  let names = ["Ann", "Bo"]
-  expect names contains "Bo"
-  expect names not contains "Cy"
-  expect names | count == 2
-  expect "4" == 4
-  expect 3 between 1 and 5
-  expect "" + "" is empty
-  expect [] is empty
-  expect "Lunch" starts with "Lu"
-  expect "Lunch" matches /^l/i
-  expect node(#inbox).enabled
-  expect {a: 1} == {a: 1}"#,
+  assume names contains "Bo"
+  assume names not contains "Cy"
+  assume names | count == 2
+  assume "4" == 4
+  assume 3 between 1 and 5
+  assume "" + "" is empty
+  assume [] is empty
+  assume "Lunch" starts with "Lu"
+  assume "Lunch" matches /^l/i
+  expect node(#inbox).width >= 0
+  assume {a: 1} == {a: 1}"#,
         );
         let missed = problem("  let unread = number(#unread-badge)\n  expect number(#unread-badge) == unread - 1");
         assert_eq!(missed.kind, Kind::Failure);
         assert_eq!(missed.message, "number(#unread-badge) == unread - 1: 3 isn't 2");
         assert_eq!((missed.expected.as_deref(), missed.actual.as_deref()), (Some("== 2"), Some("3")));
-        assert!(problem("  expect [1] not contains 1").message.contains("not"));
-        assert_eq!(problem("  expect 3").kind, Kind::Error);
-        assert_eq!(problem(r#"  expect [1] > "a""#).kind, Kind::Error);
+        assert!(problem("  assume [1] not contains 1").message.contains("not"));
+        assert_eq!(problem("  assume 3").kind, Kind::Error);
+        assert_eq!(problem(r#"  assume [1] > "a""#).kind, Kind::Error);
     }
 
     #[test]
@@ -1849,12 +1854,12 @@ let vals = {a: 1, b: "x"} | values"#,
             r#"let data = shell json "echo '{\"a\": null, \"b\": 1}'"
 let a = data.a
 let joined = "x" + data.a + "y"
-expect data.a == null
-expect data.a is empty
-expect data.b != null
-expect "" != null
-expect data.a != ""
-expect null == null
+assume data.a == null
+assume data.a is empty
+assume data.b != null
+assume "" != null
+assume data.a != ""
+assume null == null
 let len = data.a | length"#,
         );
         assert_eq!(said[1], "null");
@@ -1862,7 +1867,10 @@ let len = data.a | length"#,
         assert_eq!(said[3], "0");
         assert_eq!(Value::Null.show(), "null");
         assert_eq!(Value::Null.text().unwrap(), "");
-        assert_eq!(problem("expect 1 == null").kind, Kind::Failure);
+        // A script's value that doesn't hold is an error: the app wasn't judged.
+        let missed = problem("assume 1 == null");
+        assert_eq!(missed.kind, Kind::Error);
+        assert_eq!((missed.expected.as_deref(), missed.actual.as_deref()), (Some("== null"), Some("1")));
     }
 
     #[test]
@@ -2047,10 +2055,10 @@ let g = user.age ?? 1 + 1"#,
 
     #[test]
     fn now_is_fixed_and_said_once() {
-        let said = play_at("  let a = now\n  let b = now\n  expect a == b\n  expect b + 0s == a").unwrap();
+        let said = play_at("  let a = now\n  let b = now\n  assume a == b\n  assume b + 0s == a").unwrap();
         assert_eq!(said[0].as_deref(), Some("2026-12-15T10:20:30Z"));
         assert_eq!(said[1].as_deref(), Some("2026-12-15T10:20:30Z"));
-        let said = play_at("  let n = 1\n  let a = now - 2h\n  expect a < now").unwrap();
+        let said = play_at("  let n = 1\n  let a = now - 2h\n  assume a < now").unwrap();
         assert_eq!(said[0].as_deref(), Some("1"));
         assert_eq!(said[1].as_deref(), Some("2026-12-15T08:20:30Z (now is 2026-12-15T10:20:30Z)"));
         assert_eq!(said[2], None, "said once, not on every line");
@@ -2061,8 +2069,8 @@ let g = user.age ?? 1 + 1"#,
         let said = play_at(
             "  let soon = now + 3d\n  let day = soon | format \"yyyy-MM-dd\"\n  let gap = soon - now\n  \
              let since = now - date \"2026-12-14\"\n  let both = [now, soon] | format \"HH:mm\"\n  \
-             expect date \"2026-01-05\" < now\n  expect date \"2026-12-15T10:20:30Z\" == now\n  \
-             expect now between date \"2026-12-01\" and date \"2026-12-31\"\n  let twice = 90m * 2",
+             assume date \"2026-01-05\" < now\n  assume date \"2026-12-15T10:20:30Z\" == now\n  \
+             assume now between date \"2026-12-01\" and date \"2026-12-31\"\n  let twice = 90m * 2",
         )
         .unwrap();
         assert_eq!(said[1].as_deref(), Some(r#""2026-12-18""#));
@@ -2104,7 +2112,7 @@ let g = user.age ?? 1 + 1"#,
         assert_eq!(text(3).chars().count(), 12);
         assert!(text(4).len() == 6 && text(4).bytes().all(|b| b.is_ascii_digit()));
         // Two in a row differ.
-        let two = play_seeded("  let a = uuid\n  let b = uuid\n  expect a != b", &inbox(), 1).unwrap();
+        let two = play_seeded("  let a = uuid\n  let b = uuid\n  assume a != b", &inbox(), 1).unwrap();
         assert_ne!(two[0], two[1]);
     }
 
@@ -2140,7 +2148,7 @@ let g = user.age ?? 1 + 1"#,
         let said = play_in(
             dir.path(),
             "let a = file json \"users.json\"\nlet b = file csv \"users.csv\"\nlet c = file text \"note.txt\"\n\
-             expect a[1].name == \"Bo\"\nexpect b[0].age == \"3\"\nexpect c == \"hello\"",
+             assume a[1].name == \"Bo\"\nassume b[0].age == \"3\"\nassume c == \"hello\"",
         )
         .unwrap();
         assert_eq!(said[0].as_deref(), Some(r#"[{name: "Ann"}, {name: "Bo"}]"#));

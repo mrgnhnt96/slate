@@ -2,7 +2,7 @@
 
 The rules for what a Slate test may judge: only what the screen shows, so a test passes only when a person looking at the app could see the result.
 
-This page is the spec the checks are built to. Parts of it aren't built yet: [Where it stands](#where-it-stands) says which are. The tree's states and `shows` are built; the stricter `visible`, the script-value rule with `assume` and the report's state changes all follow it. Where this page and the code disagree, one of them is a bug.
+This page is the spec the checks are built to. Parts of it aren't built yet: [Where it stands](#where-it-stands) says which are. The tree's states, `shows` and the script-value rule with `assume` are built; the stricter `visible` and the report's state changes follow it. Where this page and the code disagree, one of them is a bug.
 
 **Contents:** [The rule](#the-rule) · [Screen values and script values](#screen-values-and-script-values) · [Checking a script value with assume](#checking-a-script-value-with-assume) · [The states the tree reports](#the-states-the-tree-reports) · [A state change has to show](#a-state-change-has-to-show) · [Visible](#visible) · [Reading the drawn text with shows](#reading-the-drawn-text-with-shows) · [What Slate ignores](#what-slate-ignores) · [The run report](#the-run-report) · [Where it stands](#where-it-stands)
 
@@ -57,8 +57,6 @@ expect r.status == 200                         // flagged: nothing on screen is 
 A check written in a JSON steps file is always on a node, so the rule never fires there.
 
 ## Checking a script value with assume
-
-Not built yet: see [Where it stands](#where-it-stands).
 
 `assume` checks a script value: that a fixture loaded, that the server answered, that a command worked. It takes any condition `expect` takes on values (`==`, `!=`, `>`, `<`, `>=`, `<=`, `between … and …`, `contains`, `starts with`, `matches /re/`, `is empty`, each also after `not`):
 
@@ -206,5 +204,5 @@ A node that came into the tree, or left it, during the step is listed as added o
 | `is <state>` | All eight check the tree only, and there's no pixel check. |
 | `is visible` | Its middle is in the window and not scrolled out of its scroll area. Covered, transparent and unpainted nodes count as visible. |
 | `shows` | Built: on the Mac and on a phone connection's shot, read with Vision on the Mac. |
-| Script values | An `expect` takes a script value as its subject, and there's no `assume`. |
+| Script values | Built as written above: `slate check` and slate-lsp flag them, and `assume` checks them. |
 | The report | Shows each step's time, expected and actual, and the shots it saved, but no state changes. |
