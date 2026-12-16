@@ -101,6 +101,8 @@ Every `is` takes `not` (`"is": "not focused"`) and every text test a `not_` (`{"
 
 A check that fails says what it saw: `Button "Send" (id "send") at 24,245 is disabled`, or `24 nodes are row in #inbox: …`, or, when no node matched, the nodes most like what it named: `no node is "clickr" after 600 ms; nearest: Button "Clicked 0 times" (id "clicker") at 24,245.5`.
 
+A check judges only what the screen shows. [docs/visible-state.md](docs/visible-state.md) has the rules the checks are being built to, most of them not built yet: the states the tree reports, a state change that has to show in the node's pixels, `visible`, reading the drawn text with `shows`, and `assume` for script values.
+
 ### Drive it by its accessibility tree
 
 GPUI builds an accessibility tree with AccessKit from the elements that have both an `.id(...)` and a `.role(...)`, the tree VoiceOver reads. Slate reads it the same way, inside the app's own process, so a drive can find a control by name rather than by where it is on screen, and wait for it to show up rather than for a fixed time:
