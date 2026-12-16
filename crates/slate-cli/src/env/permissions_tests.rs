@@ -352,6 +352,85 @@ fn each_prompt_is_answered_by_the_labels_its_os_versions_use() {
     assert!(labels(&simulator(), Photos, Answer::Limit).contains(&"Limit Access…"));
 }
 
+/// A phone whose screen goes to its next one at each tap, recording
+/// the label tapped.
+struct Screens {
+    screens: Mutex<Vec<Vec<&'static str>>>,
+    tapped: Mutex<Vec<String>>,
+}
+
+impl Screens {
+    fn of(screens: &[&[&'static str]]) -> Self {
+        Self { screens: Mutex::new(screens.iter().map(|screen| screen.to_vec()).collect()), tapped: Mutex::default() }
+    }
+
+    fn now(&self) -> Vec<crate::touch::Element> {
+        let screens = self.screens.lock().unwrap();
+        let shown = screens.first().cloned().unwrap_or_default();
+        let frame = |row: usize| slate::tree::Frame { x: 0., y: row as f32 * 50., width: 100., height: 44. };
+        shown
+            .into_iter()
+            .enumerate()
+            .map(|(row, label)| crate::touch::Element { label: label.into(), frame: frame(row) })
+            .collect()
+    }
+}
+
+impl crate::touch::Touch for Screens {
+    fn name(&self) -> String {
+        "phone".into()
+    }
+    fn units(&self) -> crate::touch::Units {
+        crate::touch::Units::Points
+    }
+    fn screen(&self) -> Result<(u32, u32), String> {
+        Ok((402, 874))
+    }
+    fn tap(&self, _: i32, y: i32, _: u32) -> Result<(), String> {
+        let label = self.now()[(y / 50) as usize].label.clone();
+        self.tapped.lock().unwrap().push(label);
+        self.screens.lock().unwrap().remove(0);
+        Ok(())
+    }
+    fn swipe(&self, _: (i32, i32), _: (i32, i32), _: u64) -> Result<(), String> {
+        unreachable!()
+    }
+    fn key(&self, _: &str) -> Result<(), String> {
+        unreachable!()
+    }
+    fn back(&self) -> Result<(), String> {
+        unreachable!()
+    }
+    fn home(&self) -> Result<(), String> {
+        unreachable!()
+    }
+    fn elements(&self) -> Result<Vec<crate::touch::Element>, String> {
+        Ok(self.now())
+    }
+}
+
+#[test]
+fn ios_18s_photos_intro_is_continued_past_to_the_prompt() {
+    let intro = ["Privacy for Your Photos", "Continue"];
+    let prompt =
+        ["“Slate Flutter” Would Like to Access Your Photos", "Limit Access…", "Allow Full Access", "Don't Allow"];
+    let phone = Screens::of(&[&intro, &prompt, &[]]);
+    let how = answer_prompt(&phone, &iphone(Some(7528)), Photos, Answer::Deny, 1_000, Duration::ZERO).unwrap();
+    assert_eq!(how, "Continue on the photos intro, then Don't Allow");
+    assert_eq!(*phone.tapped.lock().unwrap(), ["Continue", "Don't Allow"]);
+
+    // Without the intro, the prompt is answered straight away.
+    let phone = Screens::of(&[&prompt, &[]]);
+    let how = answer_prompt(&phone, &simulator(), Photos, Answer::Limit, 1_000, Duration::ZERO).unwrap();
+    assert_eq!(how, "Limit Access…");
+
+    // Another permission's Continue isn't the photos intro.
+    let phone = Screens::of(&[&["Continue"]]);
+    let missed = answer_prompt(&phone, &iphone(Some(7528)), Camera, Answer::Allow, 0, Duration::ZERO);
+    assert!(missed.is_err_and(|why| why.contains("nothing labelled")));
+    assert_eq!(*phone.tapped.lock().unwrap(), Vec::<String>::new());
+}
+
 /// What a scripted call does besides being recorded.
 type Also = Arc<dyn Fn(&[String]) + Send + Sync>;
 

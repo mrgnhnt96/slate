@@ -25,7 +25,7 @@ use super::{Applied, Environment, NotApplied, Permission, Record, Reinstall, Sta
 use crate::client::{Client, Failure};
 use crate::connect::{Connection, Link, Tools};
 use crate::report::Exit;
-use crate::touch::tap_os_any;
+use crate::touch::{Touch, tap_os_any};
 
 /// What the record says of a state the Mac doesn't read back.
 const NOT_READ: &str = "not read";
@@ -33,6 +33,9 @@ const NOT_READ: &str = "not read";
 const REQUEST_TIMEOUT: u64 = 20_000;
 /// How long Slate waits for the prompt to show.
 const PROMPT_TIMEOUT: u64 = 15_000;
+/// The button of the intro iOS 18 shows before an app's first photos
+/// prompt ("Privacy for Your Photos"), with the prompt behind it.
+pub const PHOTOS_INTRO: &str = "Continue";
 /// How long the app has to serve again after setup relaunches it.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -679,12 +682,15 @@ impl Setup<'_> {
         let Some(touch) = self.client.touch() else {
             return Err("slate can't answer the OS's prompt on this device".into());
         };
+        // The first read starts the touches (WebDriverAgent takes seconds,
+        // more when it's first built): start them before the app's request,
+        // whose timeout would run out waiting for them.
+        touch.elements().map_err(|why| format!("answering the prompt: {}: {why}", touch.name()))?;
         let asking = {
             let client = self.client.clone();
             thread::spawn(move || client.request_permission(&body))
         };
-        let tapped = tap_os_any(touch, labels(&self.target, permission, answer), PROMPT_TIMEOUT, self.settle)
-            .map_err(|problem| format!("answering the prompt: {}", problem.message));
+        let tapped = answer_prompt(touch, &self.target, permission, answer, PROMPT_TIMEOUT, self.settle);
         if answer == Answer::Limit
             && let Ok(label) = &tapped
         {
@@ -796,6 +802,32 @@ impl Setup<'_> {
             .map(|_| ())
             .map_err(|why| Exit::connect(format!("after setup relaunched the app: {why}")))
     }
+}
+
+/// Taps the button of `permission`'s prompt on `target` that gives
+/// `answer`, waiting up to `timeout` milliseconds for each screen, and
+/// gives the label tapped. On iOS 18 the first photos prompt comes behind
+/// an intro, whose [`PHOTOS_INTRO`] is tapped first.
+pub fn answer_prompt(
+    touch: &dyn Touch,
+    target: &Target,
+    permission: Permission,
+    answer: Answer,
+    timeout: u64,
+    settle: Duration,
+) -> Result<String, String> {
+    let wanted = labels(target, permission, answer);
+    let answering = |problem: crate::report::Problem| format!("answering the prompt: {}", problem.message);
+    if permission != Permission::Photos || matches!(target, Target::Android { .. } | Target::Mac { .. }) {
+        return tap_os_any(touch, wanted, timeout, settle).map_err(answering);
+    }
+    let or_intro: Vec<&str> = wanted.iter().copied().chain([PHOTOS_INTRO]).collect();
+    let label = tap_os_any(touch, &or_intro, timeout, settle).map_err(answering)?;
+    if label != PHOTOS_INTRO {
+        return Ok(label);
+    }
+    let label = tap_os_any(touch, wanted, timeout, settle).map_err(answering)?;
+    Ok(format!("{PHOTOS_INTRO} on the photos intro, then {label}"))
 }
 
 fn asked(failure: Failure) -> String {
