@@ -50,6 +50,9 @@ pub const ROWS: &str = "**test \"name\" for row in value**: a test played once p
 own with its own report. The value is a list, a range, `file json` or `shell json`, worked out once before any test \
 (so it can't read the app's tree). The row's `${…}` in the name name each one; without any they're `name [0]`, \
 `name [1]`. The tags are every row's.";
+pub const SHOWS: &str = "**node shows \"text\"**: the text drawn in the node's area contains it, case and all. Slate \
+reads it from a fresh shot with the Mac's Vision text recognition, not from the tree, so it's slower than a tree check \
+and only runs where a test asks. A miss says what it read. Needs the slate command and the app's server.";
 pub const LOG: &str = "**log value**: puts the value in the report, and in `--format verbose` and `ndjson`. Secrets are \
 masked.";
 pub const SAVE: &str = "**save value to \"name.json\"**: writes the value to a file in the run folder, listed in the \
