@@ -417,7 +417,8 @@ pub struct Line {
     pub line: usize,
 }
 
-/// A step for the app, or a recording the runner starts or stops.
+/// A step for the app, or a recording the runner starts or stops, or how it
+/// settles.
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant, reason = "a test has tens of lines, not thousands")]
 pub enum Action {
@@ -429,6 +430,9 @@ pub enum Action {
     },
     /// `stop record "name"`.
     StopRecord(String),
+    /// `settle off` or `settle on`: whether the runner waits for the app to
+    /// be idle after each step that acts, from here to the end of the test.
+    Settle(bool),
     /// A line with values in it: `let`, or an `expect`, `wait for`, `type`
     /// or `set` on one. The runner works it out as the test plays.
     Value(values::Eval),

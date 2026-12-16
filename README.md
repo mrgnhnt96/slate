@@ -69,7 +69,7 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | `"back"`, `"home"` | Presses the phone's Back or Home button. On iOS, which has no Back button, `back` swipes in from the left edge. Only on an Android, simulator or iPhone connection. |
 | `{"tap_os": "Allow"}`, `{"tap_os": {"label": "Allow", "timeout": 5000}}` | Taps something the phone's OS draws, which the app's tree never has, such as a permission prompt's button, found by its label on the OS's own screen ([OS labels](#tapping-what-the-os-draws-by-its-label)). Waits up to `timeout` ms (default 10 s) for it, then 1 s more for it to settle. Only on an Android, simulator or iPhone connection. |
 
-After each step Slate waits 50 ms and draws a frame, so the next click lands on what the window shows now.
+After each step Slate draws a frame, so the next click lands on what the window shows now. Before that it waits for the app to [settle](#settle-after-every-step) after a step that acts, up to 2 s, and 50 ms after any other step.
 
 #### Places
 
@@ -271,6 +271,7 @@ Each `test "name" { … }` block is a test, with its steps one to a line between
 | `compare "home" of #card tolerance 8 allow 0.5% mask #clock mask #date` | `compare` ([screenshot baselines](#screenshot-baselines)) |
 | `check accessibility`, `check accessibility skip "a11y.skip"` | `accessibility`: fails on what [the accessibility checks](#check-an-apps-accessibility) find |
 | `record "typing" as gif` (or `mp4`), `stop record "typing"` | `record`, `stop_record` ([run reports](#run-reports)) |
+| `settle off`, `settle on` | `settle`: whether each step that acts waits for the app to be idle after it, for the rest of the test ([settle after every step](#settle-after-every-step)) |
 | `tap #allow like a finger`, `tap at 120, 40 like a finger`, `double click #pad like a finger`, `long press #pad for 1s like a finger`, `scroll #rows by 0, 300 like a finger`, `drag #chip to #bin over 400ms like a finger` | the step with `"os": true`: a real touch from the phone's OS ([touches the OS sends](#touches-the-os-sends)); `tap … like a finger` is a `click` |
 | `back`, `home` | `back`, `home`: the phone's buttons |
 | `tap os "Allow"`, `tap os "Don't Allow" within 5s` | `tap_os`: what the phone's OS draws, by its label (10 s when it doesn't say `within`) |
@@ -800,7 +801,7 @@ A steps file can record part of a test itself, with two steps slate plays rather
 ]
 ```
 
-`{"record": "typing"}` starts a recording saved as `<name>.gif` or `.mp4` next to the test's shots (`{"record": {"name": "typing", "format": "gif"}}` picks the kind), and `{"stop_record": "typing"}` stops it. One left running stops at the end of the test. Recordings are made from the shots the app's server draws, about ten a second, so they show what the app drew, not the device's screen. GIFs are scaled to points and at most 800 wide.
+`{"record": "typing"}` starts a recording saved as `<name>.gif` or `.mp4` next to the test's shots (`{"record": {"name": "typing", "format": "gif"}}` picks the kind), and `{"stop_record": "typing"}` stops it. One left running stops at the end of the test. `{"settle": false}` stops the wait for idle after each step that acts, and `{"settle": true}` starts it again ([settle after every step](#settle-after-every-step)). Recordings are made from the shots the app's server draws, about ten a second, so they show what the app drew, not the device's screen. GIFs are scaled to points and at most 800 wide.
 
 `slate check` reads steps files and `.slate` files without an app, every `.json` and `.slate` in a folder given, and says what's wrong with each and on which line. It also notes a selector in a step that waits on the server (`until`, a choose's `option`), which a server can't take. It exits 2 when a file doesn't read:
 
@@ -884,6 +885,7 @@ env = { MODE = "test" }
 launch = 30000                 # for the app's server to answer once launched
 wait = 1000                    # from launching to the first step
 test = 30000                   # for each test of an app launched after --
+settle = 2000                  # for the app to be idle after a step that acts
 
 [seed]
 dir = "fixtures/data"          # copied into the instance's own data folder, ${data}
@@ -894,6 +896,7 @@ shots = "failure"              # failure, every or never
 record = false
 video = "auto"                 # auto, gif or mp4
 parallel = 2                   # at most 10
+settle = true                  # wait for the app to be idle after each step that acts
 
 [vars.user]
 description = "The test account"
@@ -974,6 +977,24 @@ cx.spawn(async move |this, cx| {
 ```
 
 A wait that runs out names it: `still busy after 10000 ms: the app is loading the inbox`. The mark costs a lock and a map entry, and it's there with or without `SLATE=1`. [`GET /idle`](docs/protocol.md#get-idle) says how slate tells a frame or an animation is due.
+
+#### Settle after every step
+
+A test seldom needs `wait for idle` of its own: after each step that acts (a click, a key, a type, a scroll, a drag, a menu, a press, a touch the OS sends) slate waits for the app to be idle before the next step plays, for up to 2 s. A step that only looks (`expect`, `wait for`, `shot`) doesn't wait. The app must say when it's idle, as a GPUI app with this slate and a `slate_flutter` app do; with an older server the step plays as it always did.
+
+The wait never fails the step: the step did what it does, and an app that shows a spinner for good would fail every step otherwise. When the app is still busy after the 2 s, the next step plays anyway, and the test gets one warning naming those steps and what was busy: `the app wasn't idle after steps 3 and 7: still busy after 2000 ms: an animation is running; the next step played anyway (settle off stops the wait)`. A test that has to wait longer says so with `wait for idle within 10s`, which fails when it runs out.
+
+Turn it off for a whole project with `settle = false` under `[run]` in slate.toml, or set how long it waits with `settle` under `[timeouts]`. In a test, `settle off` turns it off for the lines after it, and `settle on` turns it on again:
+
+```
+test "the spinner spins" {
+  click #refresh
+  settle off            // the spinner never stops, so don't wait for it
+  expect #spinner is busy
+}
+```
+
+The run report shows the time each step spent settling, which counts in its time: `report.json` has `settle_ms` on the step, the test and the run, `--format verbose` and JUnit say `(1.20s, 300ms settling)`, and `report.html` shows it under the step's time. An app that plays its steps itself, without its server, waits for idle after each step that acts too, and can't leave it out: with `settle off` or `settle = false` its test gets a warning saying so.
 
 ## Two ways to capture
 

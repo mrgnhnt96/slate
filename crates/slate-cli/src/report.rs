@@ -291,9 +291,13 @@ pub struct StepReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     pub status: Status,
-    /// How long it took, when Slate timed it.
+    /// How long it took, when Slate timed it, its settle included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// How long of that the app was given to be idle after it, when it acted
+    /// and Slate waited for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<Problem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -317,6 +321,7 @@ impl StepReport {
             file: None,
             status,
             duration_ms: None,
+            settle_ms: None,
             problem: None,
             saved: Vec::new(),
             resolved: Vec::new(),
@@ -352,6 +357,9 @@ pub struct TestReport {
     pub template: Option<String>,
     pub status: Status,
     pub duration_ms: u64,
+    /// How long of that its steps waited for the app to be idle after them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub settle_ms: u64,
     /// The app it ran against, as `GET /info` describes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
@@ -381,6 +389,7 @@ impl TestReport {
             template: None,
             status: Status::Passed,
             duration_ms: 0,
+            settle_ms: 0,
             app: None,
             steps: Vec::new(),
             problem: None,
@@ -481,6 +490,10 @@ pub struct Run {
     /// When it started, in UTC: `2026-12-14T19:27:00Z`.
     pub started: String,
     pub duration_ms: u64,
+    /// How long its tests' steps waited for the app to be idle after them,
+    /// all told: more than `duration_ms` when tests play side by side.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub settle_ms: u64,
     /// The run folder.
     pub out: String,
     pub summary: Summary,
@@ -496,6 +509,7 @@ impl Run {
             slate: format!("slate {}", env!("CARGO_PKG_VERSION")),
             started: utc(started),
             duration_ms: millis(duration),
+            settle_ms: tests.iter().map(|test| test.settle_ms).sum(),
             out: out.display().to_string(),
             summary: Summary::of(&tests),
             seed: None,
@@ -514,6 +528,19 @@ impl Run {
         write("report.json", serde_json::to_string_pretty(self).map_err(|error| error.to_string())? + "\n")?;
         write("junit.xml", junit(self))?;
         write("report.html", html(self))
+    }
+}
+
+fn is_zero(ms: &u64) -> bool {
+    *ms == 0
+}
+
+/// ` (1.20s)`, or ` (1.20s, 300ms settling)` for a step or test that waited
+/// for the app to be idle.
+fn took(ms: u64, settle_ms: Option<u64>) -> String {
+    match settle_ms.filter(|settle| *settle > 0) {
+        Some(settle) => format!(" ({}, {} settling)", seconds(ms), seconds(settle)),
+        None => format!(" ({})", seconds(ms)),
     }
 }
 
@@ -671,7 +698,7 @@ impl<'a, W: Write> Reporter<'a, W> {
                 self.event(event);
             }
             Format::Verbose => {
-                let time = step.duration_ms.map(|ms| format!(" ({})", seconds(ms))).unwrap_or_default();
+                let time = step.duration_ms.map(|ms| took(ms, step.settle_ms)).unwrap_or_default();
                 let file = step.file.as_ref().map(|file| format!(" of {file}")).unwrap_or_default();
                 let line = step.line.map(|line| format!("  line {line}{file}")).unwrap_or_default();
                 let _ = writeln!(self.out, "  {} {}. {}{time}{line}", step.status.mark(), step.index, step.step);
@@ -711,7 +738,7 @@ impl<'a, W: Write> Reporter<'a, W> {
             Format::Text | Format::Verbose => {
                 let verbose = self.format == Format::Verbose;
                 let head = if verbose { "  =" } else { test.status.mark() };
-                let _ = writeln!(self.out, "{head} {} ({})", test.name, seconds(test.duration_ms));
+                let _ = writeln!(self.out, "{head} {}{}", test.name, took(test.duration_ms, Some(test.settle_ms)));
                 if let Some(problem) = &test.problem {
                     if !verbose && let Some(place) = test.place() {
                         let _ = writeln!(self.out, "    {place}:");
@@ -843,7 +870,7 @@ fn junit_case(test: &TestReport, suite: &str) -> String {
         };
         let mut body = problem_text(problem);
         for step in &test.steps {
-            let time = step.duration_ms.map(|ms| format!(" ({})", seconds(ms))).unwrap_or_default();
+            let time = step.duration_ms.map(|ms| took(ms, step.settle_ms)).unwrap_or_default();
             body.push_str(&format!("\n{} {}. {}{time}", step.status.mark(), step.index, step.step));
         }
         xml.push_str(&format!(
@@ -946,6 +973,34 @@ mod tests {
         }
         reporter.run_end(run, Some(Path::new("run/report.html")));
         String::from_utf8(reporter.into_inner()).unwrap()
+    }
+
+    #[test]
+    fn settling_is_told_per_step_and_summed_per_test_and_run() {
+        let mut settled = passed();
+        settled.steps[0].duration_ms = Some(1200);
+        settled.steps[0].settle_ms = Some(300);
+        settled.settle_ms = 300;
+        let run = run(vec![settled, failed()]);
+        assert_eq!(run.settle_ms, 300);
+
+        let json = serde_json::to_value(&run).unwrap();
+        assert_eq!(json["settle_ms"], 300);
+        assert_eq!(json["tests"][0]["settle_ms"], 300);
+        assert_eq!(json["tests"][0]["steps"][0]["settle_ms"], 300);
+        assert!(json["tests"][0]["steps"][1].get("settle_ms").is_none(), "a step that didn't settle leaves it out");
+        assert!(json["tests"][1].get("settle_ms").is_none(), "so does a test");
+        let back: Run = serde_json::from_value(json).unwrap();
+        assert_eq!(back, run);
+
+        let verbose = told(Format::Verbose, &run);
+        assert!(verbose.contains("press \"s1\" (1.20s, 300ms settling)"), "{verbose}");
+        assert!(verbose.contains("press \"s2\" (120ms)"), "{verbose}");
+        assert!(verbose.contains("login (1.50s, 300ms settling)"), "{verbose}");
+        let mut failed = failed();
+        failed.steps[0].settle_ms = Some(40);
+        let junit = told(Format::Junit, &super::tests::run(vec![failed]));
+        assert!(junit.contains("1. press &quot;s1&quot; (120ms, 40ms settling)"), "{junit}");
     }
 
     #[test]

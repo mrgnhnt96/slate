@@ -82,8 +82,15 @@ use crate::tree::{Frame, Target};
 /// the steps (or stopped at one that failed), just before it quits.
 pub const DRIVE_FILE: &str = "drive.json";
 
-/// The pause after every step, for the app to handle it and draw.
+/// The pause after a step, for the app to handle it and draw: after each
+/// step that doesn't act, and after one that acts where the app can't say
+/// when it's idle. It's also how often a wait looks again.
 pub const SETTLE: Duration = Duration::from_millis(50);
+
+/// The most a step that acts waits for the app to be idle after it, in
+/// milliseconds, before the next step plays anyway: the app may show a
+/// spinner for good, and the step did what it does.
+pub const SETTLE_TIMEOUT: u64 = 2000;
 
 /// How a step that goes to the OS ends in messages and in the `.slate`
 /// language: `click #allow like a finger`.
@@ -1209,6 +1216,13 @@ impl Step {
         self.os() || (self.act_form().is_some() && !matches!(self, Step::Menus(_)))
     }
 
+    /// The longest the app is given to settle after the step: up to
+    /// [`SETTLE_TIMEOUT`] to be idle after one that acts, [`SETTLE`] after
+    /// any other.
+    pub fn settle(&self) -> Duration {
+        if self.acts() { Duration::from_millis(SETTLE_TIMEOUT) } else { SETTLE }
+    }
+
     /// Where the pointer goes before the button goes down, for a step the
     /// app plays with the pointer: a click, long press, drag, file drop, or
     /// a scroll at a place. The shot from before it is taken with the
@@ -1225,7 +1239,7 @@ impl Step {
         }
     }
 
-    /// Time the step takes on its own, before the settle every step gets.
+    /// Time the step takes on its own, before the settle after it.
     /// For a step that waits for something, the longest it waits.
     pub fn duration(&self) -> Duration {
         match self {
@@ -1362,9 +1376,10 @@ pub fn read(path: &Path) -> Result<Vec<Step>, String> {
     parse(&text).map_err(|problem| format!("{}: {problem}", path.display()))
 }
 
-/// How long the steps take to play, waits and settles included.
+/// The longest the steps take to play, waits and settles included: a step
+/// that acts settles for up to [`SETTLE_TIMEOUT`], any other for [`SETTLE`].
 pub fn duration(steps: &[Step]) -> Duration {
-    steps.iter().map(|step| step.duration() + SETTLE).sum()
+    steps.iter().map(|step| step.duration() + step.settle()).sum()
 }
 
 /// One shot the app took during the drive.
@@ -1855,7 +1870,8 @@ mod tests {
     #[test]
     fn duration_counts_waits_and_a_settle_per_step() {
         let steps = [Step::Wait(200), Step::Key("j".into()), Step::Wait(100)];
-        assert_eq!(duration(&steps), Duration::from_millis(300) + SETTLE * 3);
+        // The key acts, so it may wait for the app to be idle.
+        assert_eq!(duration(&steps), Duration::from_millis(300 + SETTLE_TIMEOUT) + SETTLE * 2);
         let until = Step::Until(Until::exists(Target::Id("sent".into()), 900));
         assert_eq!(until.duration(), Duration::from_millis(900));
         assert_eq!(Step::Expect(Check::exists(Target::Id("sent".into()))).duration(), Duration::ZERO);

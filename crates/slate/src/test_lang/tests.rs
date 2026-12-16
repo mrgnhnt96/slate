@@ -301,6 +301,17 @@ fn recordings() {
 }
 
 #[test]
+fn settle_turns_the_wait_after_each_act_off_and_on() {
+    let file = parse("test \"t\" {\n  settle off\n  click #send\n  settle on\n}\n").unwrap();
+    let actions: Vec<&Action> = file.tests[0].lines.iter().map(|line| &line.action).collect();
+    assert_eq!(actions[0], &Action::Settle(false));
+    assert_eq!(actions[2], &Action::Settle(true));
+    let error = error("  settle later");
+    assert_eq!((error.line, error.message.as_str()), (2, "settle is off or on, not later"));
+    assert!(self::error("  settle").message.contains("off or on"));
+}
+
+#[test]
 fn every_condition() {
     let expect = |line: &str| match step(&format!("expect {line}")) {
         Step::Expect(check) => check,

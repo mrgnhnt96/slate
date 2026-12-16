@@ -28,6 +28,7 @@ pub(super) fn played(fake: &Fake, test: &Test) -> (TestReport, String) {
         walk: None,
         seed: 0,
         secrets: Vec::new(),
+        settle: None,
     };
     let mut reporter = Reporter::new(Format::Verbose, Vec::new());
     let report = play(
@@ -298,6 +299,7 @@ pub(super) fn debugged(
         walk: None,
         seed: 0,
         secrets: Vec::new(),
+        settle: None,
     };
     let mut reporter = Reporter::new(Format::Ndjson, Vec::new());
     let report = play(
@@ -447,6 +449,7 @@ fn a_breakpoint_in_an_imported_file_pauses_there() {
         walk: None,
         seed: 0,
         secrets: Vec::new(),
+        settle: None,
     };
     let mut reporter = Reporter::new(Format::Ndjson, Vec::new());
     let report = play(
@@ -547,6 +550,7 @@ fn log_shows_in_the_report_and_save_writes_a_listed_file() {
         walk: None,
         seed: 0,
         secrets: Vec::new(),
+        settle: None,
     };
     let mut reporter = Reporter::new(Format::Verbose, Vec::new());
     let report = play(

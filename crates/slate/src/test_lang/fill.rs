@@ -790,6 +790,7 @@ impl Values {
             Action::Step(step) => Action::Step(self.step(step)?),
             Action::Record { name, format } => Action::Record { name: self.name(name), format: *format },
             Action::StopRecord(name) => Action::StopRecord(self.name(name)),
+            Action::Settle(on) => Action::Settle(*on),
             Action::Value(eval) => Action::Value(self.eval(eval)?),
             Action::Call(call) => Action::Call(Call {
                 name: call.name.clone(),

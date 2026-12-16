@@ -354,6 +354,7 @@ pub(super) const TAKEN: &[&str] = &[
     "compare",
     "record",
     "stop",
+    "settle",
     "for",
     "retry",
     "on",

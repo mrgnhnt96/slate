@@ -264,6 +264,11 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
             cursor.expect("record")?;
             Ok(vec![Action::StopRecord(name(cursor, "stop record")?)])
         }
+        "settle" => match cursor.word("off or on, like settle off")? {
+            "off" => Ok(vec![Action::Settle(false)]),
+            "on" => Ok(vec![Action::Settle(true)]),
+            other => Err(cursor.error(format!("settle is off or on, not {other}"))),
+        },
         _ => Err(cursor.error_at(at, format!("`{word}` isn't a step: {}", known()))),
     }
 }
@@ -352,7 +357,7 @@ const VALUE_MARKS: &[&str] = &["==", "!=", ">", "<", "+", "-", "*", "/", "|", ".
 fn known() -> &'static str {
     "a line is let, click, double/triple/right/middle click, hover, unhover, move, long press, tap, focus, type, press, \
      clear, set, choose, scroll, drag, drop, menu, menus, resize, wait, wait for, wait for idle, expect, assume, shot, \
-     tree, compare, check accessibility, record, stop record, back, home or tap os"
+     tree, compare, check accessibility, record, stop record, settle, back, home or tap os"
 }
 
 /// A name in quotes after a step that saves something.
@@ -555,6 +560,7 @@ pub(super) fn check_names(lines: &[Line]) -> Result<(), (usize, String)> {
             }
             // A name with a value in it is known as the line plays.
             Action::Step(_)
+            | Action::Settle(_)
             | Action::Value(_)
             | Action::Call(_)
             | Action::Block(_)

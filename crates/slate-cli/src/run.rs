@@ -4,8 +4,10 @@
 //!
 //! A steps file holds the app's steps (`slate::steps::Step`) and the
 //! runner's own: `{"record": "name"}` starts a recording and
-//! `{"stop_record": "name"}` stops it (`record.rs`). The runner's steps never
-//! go to the app.
+//! `{"stop_record": "name"}` stops it (`record.rs`), and `{"settle": false}`
+//! stops the runner waiting for the app to be idle after each step that acts
+//! (`{"settle": true}` starts it again). The runner's steps never go to the
+//! app.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, Write};
@@ -60,6 +62,9 @@ pub enum Item {
         encoding: Option<Encoding>,
     },
     StopRecord(String),
+    /// Whether to wait for the app to be idle after each step that acts,
+    /// from here to the end of the test: `settle off`, `settle on`.
+    Settle(bool),
     /// A `.slate` line with values in it, worked out as the test plays.
     Value(Eval),
     /// A `.slate` function called: its arguments worked out as it plays.
@@ -95,6 +100,7 @@ impl Item {
             Item::Step(step) => step.describe(),
             Item::Record { name, .. } => format!("record {name:?}"),
             Item::StopRecord(name) => format!("stop_record {name:?}"),
+            Item::Settle(on) => format!("settle {}", if *on { "on" } else { "off" }),
             Item::Value(eval) => eval.code.clone(),
             Item::Call { code, .. } | Item::Block { code, .. } | Item::Return { code, .. } => code.clone(),
             Item::Fill { holes, item } => {
@@ -118,6 +124,7 @@ impl Item {
             Item::Step(step) => Item::Step(values.step(step)?),
             Item::Record { name, encoding } => Item::Record { name: values.name(name), encoding: *encoding },
             Item::StopRecord(name) => Item::StopRecord(values.name(name)),
+            Item::Settle(on) => Item::Settle(*on),
             Item::Value(eval) => Item::Value(values.eval(eval)?),
             Item::Call { name, args, code, bind } => Item::Call {
                 name: name.clone(),
@@ -497,7 +504,7 @@ pub fn parse(text: &str) -> Result<Vec<Line>, String> {
 fn item(value: Value) -> Result<Item, String> {
     let runner = value.as_object().filter(|form| form.len() == 1).and_then(|form| {
         let (key, body) = form.iter().next()?;
-        matches!(key.as_str(), "record" | "stop_record").then(|| (key.clone(), body.clone()))
+        matches!(key.as_str(), "record" | "stop_record" | "settle").then(|| (key.clone(), body.clone()))
     });
     if let Some((key, body)) = runner {
         return runner_item(&key, body);
@@ -521,6 +528,9 @@ fn runner_item(key: &str, body: Value) -> Result<Item, String> {
     struct Record {
         name: String,
         format: Option<Encoding>,
+    }
+    if key == "settle" {
+        return body.as_bool().map(Item::Settle).ok_or_else(|| "settle is true or false".into());
     }
     let (name, encoding) = match body {
         Value::String(name) => (name, None),
@@ -598,6 +608,10 @@ pub struct Options {
     pub seed: u64,
     /// The run's secrets, masked in files a test saves.
     pub secrets: Vec<Vars>,
+    /// The most milliseconds the app is given to be idle after each step
+    /// that acts, or none when the run doesn't wait for it: `[run] settle`
+    /// and `[timeouts] settle` in slate.toml.
+    pub settle: Option<u64>,
 }
 
 /// How much of the app's tests a test starts or ends: which `all` hooks
@@ -742,6 +756,8 @@ pub fn play<W: Write>(
                 from: None,
                 paused: Duration::ZERO,
                 befores: test.checks_states().then(Befores::default),
+                settle: options.settle.is_some(),
+                unsettled: Vec::new(),
             };
             if let Some((var, value)) = &test.row {
                 player.scope.set(var, value.clone());
@@ -751,6 +767,9 @@ pub fn play<W: Write>(
             }
             let stopped = player.around(around, refused.is_none());
             paused = player.paused;
+            if let Some(warning) = unsettled(&player.unsettled) {
+                player.report.warnings.push(warning);
+            }
             if let Some(befores) = player.befores.take() {
                 let folders = Folders { dir, out };
                 befores.finish(client, folders, &mut player.report.steps, &mut player.report.warnings);
@@ -766,6 +785,7 @@ pub fn play<W: Write>(
         }
     }
     report.duration_ms = millis(started.elapsed().saturating_sub(paused));
+    report.settle_ms = report.steps.iter().filter_map(|step| step.settle_ms).sum();
     for step in report.steps.iter().filter(|step| step.status == Status::Skipped) {
         reporter.step(&test.name, step);
     }
@@ -883,6 +903,11 @@ struct Player<'p, 'r, W: Write> {
     /// compare the node's area with: kept only in a test that checks a
     /// state.
     befores: Option<Befores>,
+    /// Whether steps that act wait for the app to be idle after them: the
+    /// run's setting, until a `settle` line says otherwise.
+    settle: bool,
+    /// The steps that acted and that the app wasn't idle after, with why.
+    unsettled: Vec<(usize, String)>,
 }
 
 impl<W: Write> Player<'_, '_, W> {
@@ -1506,6 +1531,8 @@ impl<W: Write> Player<'_, '_, W> {
         let mut kept = Vec::new();
         let (client, info, dir, options) = (self.client, self.info, self.dir, self.options);
         let left = self.left();
+        // Whether a step that acts played: the app settles after it.
+        let mut acted = false;
         // Past a timeout, or a value that didn't fill, it doesn't play.
         let result = match (self.overdue().or(unfilled), item) {
             (Some(problem), _) => Err(problem),
@@ -1549,7 +1576,10 @@ impl<W: Write> Player<'_, '_, W> {
                             }
                         }
                     }
-                    None => remote::play_step(client, info, &step, dir).map_err(|problem| problem.of_step(&step)),
+                    None => {
+                        acted = step.acts();
+                        remote::play_step(client, info, &step, dir).map_err(|problem| problem.of_step(&step))
+                    }
                 }
             }
             (None, Item::Record { name, encoding }) => {
@@ -1559,6 +1589,10 @@ impl<W: Write> Player<'_, '_, W> {
             }
             (None, Item::StopRecord(name)) => {
                 self.recorder.stop(name);
+                Ok(Vec::new())
+            }
+            (None, Item::Settle(on)) => {
+                self.settle = *on;
                 Ok(Vec::new())
             }
             (None, Item::Value(eval)) => {
@@ -1579,6 +1613,7 @@ impl<W: Write> Player<'_, '_, W> {
                     Ok(Done::Play(step, shown)) => {
                         described = format!("{described} → {shown}");
                         self.before(&step, line, index);
+                        acted = step.acts();
                         remote::play_step(client, info, &step, dir)
                     }
                     Ok(Done::Save { name, contents, shown }) => {
@@ -1600,9 +1635,14 @@ impl<W: Write> Player<'_, '_, W> {
             (Ok(_), Some(problem)) => Err(problem),
             (result, _) => result,
         };
+        let settled = match (&result, acted) {
+            (Ok(_), true) => self.settle_after(index),
+            _ => None,
+        };
         let out = self.out;
         let mut step = self.step_report(index, described, line, Status::Passed);
         step.duration_ms = Some(millis(started.elapsed()));
+        step.settle_ms = settled;
         step.resolved = self.names.clone();
         let failed = match result {
             Ok(saved) => {
@@ -1632,6 +1672,26 @@ impl<W: Write> Player<'_, '_, W> {
 }
 
 impl<W: Write> Player<'_, '_, W> {
+    /// Waits for the app to be idle after step `index`, which acted, when the
+    /// test settles and the app's server says when it's idle: for the run's
+    /// settle timeout at most, and no longer than the timeouts the step is
+    /// in. The step did what it does, so an app still busy then doesn't fail
+    /// it: it's kept for a warning, and the next step plays. Gives how long
+    /// it waited, or none when it didn't.
+    fn settle_after(&mut self, index: usize) -> Option<u64> {
+        let timeout = self.options.settle.filter(|_| self.settle && self.info.idle)?;
+        let timeout = self.left().map_or(timeout, |left| timeout.min(left));
+        if timeout == 0 {
+            return None;
+        }
+        let started = Instant::now();
+        if let Err(problem) = remote::wait_for_idle(self.client, timeout) {
+            let why = problem.message.strip_suffix(" (timeout)").unwrap_or(&problem.message).to_owned();
+            self.unsettled.push((index, why));
+        }
+        Some(millis(started.elapsed()))
+    }
+
     /// Keeps the app as it is just before `step`, when it acts and the test
     /// checks a state ([`Befores::take`]).
     fn before(&mut self, step: &Step, line: &Line, index: usize) {
@@ -1644,6 +1704,36 @@ impl<W: Write> Player<'_, '_, W> {
             befores.take(self.client, self.info, step, place, index, folders);
         }
     }
+}
+
+/// The warning for the steps the app wasn't idle after, `(step, why)`:
+/// those with the same why told together, in the order they played.
+fn unsettled(steps: &[(usize, String)]) -> Option<String> {
+    let mut whys: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (index, why) in steps {
+        match whys.iter_mut().find(|(seen, _)| seen == why) {
+            Some((_, indexes)) => indexes.push(*index),
+            None => whys.push((why, vec![*index])),
+        }
+    }
+    let told: Vec<String> = whys
+        .iter()
+        .map(|(why, indexes)| {
+            let names: Vec<String> = indexes.iter().map(ToString::to_string).collect();
+            let steps = match names.split_last() {
+                Some((last, [])) => format!("step {last}"),
+                Some((last, rest)) => format!("steps {} and {last}", rest.join(", ")),
+                None => unreachable!("a why has a step"),
+            };
+            format!("{steps}: {why}")
+        })
+        .collect();
+    (!told.is_empty()).then(|| {
+        format!(
+            "the app wasn't idle after {}; the next step played anyway (settle off stops the wait)",
+            told.join("; ")
+        )
+    })
 }
 
 /// A step that waits, waiting no longer than the `left` milliseconds of the
@@ -1916,6 +2006,7 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<dyn Look>>) -> Result<Code,
     let shots: Shots = choice(&settings.shots, "shots")?;
     let video: Video = choice(&settings.video, "video")?;
     let record = settings.record.value;
+    let settle = settings.settle.value.then_some(settings.settle_timeout.value);
     let ffmpeg = record::ffmpeg();
     let encoding = video.encoding(ffmpeg.as_deref()).map_err(Exit::config)?;
     let app = settings.app.as_ref().map(|set| &set.value);
@@ -1964,8 +2055,18 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<dyn Look>>) -> Result<Code,
         setup.record.write(&args.out.join(env::OUT_NAME)).map_err(Exit::config)?;
     }
     let update_baselines = args.update_baselines;
-    let options =
-        Options { shots, record, encoding, ffmpeg, update_baselines, debug, walk, seed, secrets: secrets.clone() };
+    let options = Options {
+        shots,
+        record,
+        encoding,
+        ffmpeg,
+        update_baselines,
+        debug,
+        walk,
+        seed,
+        secrets: secrets.clone(),
+        settle,
+    };
     let redact = |text: &str| secrets.iter().fold(text.to_owned(), |text, vars| vars.redact(&text));
     let reporter = |out| {
         let reporter = Reporter::new(format, out);
@@ -2352,6 +2453,7 @@ mod tests {
             walk: None,
             seed: 0,
             secrets: Vec::new(),
+            settle: None,
         }
     }
 
@@ -2469,6 +2571,63 @@ mod tests {
         let problem = read_all(&[dir.path().join("a/login.json"), dir.path().join("gone.json")]).unwrap_err();
         assert_eq!(problem.code, Code::Parse);
         assert!(problem.message.contains("gone.json"));
+    }
+
+    #[test]
+    fn a_step_that_acts_waits_for_idle_after_it_until_settle_off() {
+        let waits = Mutex::new(0);
+        let fake = Fake::start(move |request| match request.line().as_str() {
+            "GET /info" => {
+                let mut info = fake::info(&["press"]);
+                info["idle"] = true.into();
+                Reply::json(200, info)
+            }
+            line if line.starts_with("POST /wait") => {
+                let mut waits = waits.lock().unwrap();
+                *waits += 1;
+                match *waits {
+                    1 => Reply::json(200, json!({"idle": true, "busy": []})),
+                    _ => Reply::error(408, "timeout", "still busy after 2000 ms: an animation is running"),
+                }
+            }
+            _ => Reply::json(200, json!({})),
+        });
+        let test = test(
+            r#"[
+                {"press": "send"},
+                {"wait": 1},
+                {"press": "send"},
+                {"settle": false},
+                {"press": "send"},
+                {"settle": true},
+                {"press": "send"}
+            ]"#,
+        );
+        let out = tempfile::tempdir().unwrap();
+        let mut reporter = Reporter::new(Format::Verbose, Vec::new());
+        let options = Options { settle: Some(2000), ..options(Shots::Never) };
+        let client = Client::new(fake.port, "t");
+        let report = play(
+            &client,
+            &test,
+            out.path(),
+            out.path(),
+            &options,
+            &mut reporter,
+            &mut Around::alone(&mut || Span::Run),
+        );
+        assert_eq!(report.status, Status::Passed, "{:?}", report.problem);
+        let idle = r#"POST /wait {"idle":true,"timeout":2000}"#;
+        let press = r#"POST /act {"press":"send"}"#;
+        assert_eq!(fake.lines(), ["GET /info", press, idle, press, idle, press, press, idle]);
+        let settled: Vec<bool> = report.steps.iter().map(|step| step.settle_ms.is_some()).collect();
+        assert_eq!(settled, [true, false, true, false, false, false, true]);
+        assert_eq!(report.settle_ms, report.steps.iter().filter_map(|step| step.settle_ms).sum::<u64>());
+        assert_eq!(
+            report.warnings,
+            ["the app wasn't idle after steps 3 and 7: still busy after 2000 ms: an animation is running; \
+                 the next step played anyway (settle off stops the wait)"]
+        );
     }
 
     #[test]

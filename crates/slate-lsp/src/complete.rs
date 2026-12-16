@@ -73,6 +73,7 @@ const STEPS: &[(&str, &str, &str)] = &[
     ("check accessibility", "check accessibility", "fails on what slate doctor accessibility finds"),
     ("record", "record \"${1:name}\" as ${2|gif,mp4|}", "start a recording"),
     ("stop record", "stop record \"${1:name}\"", "end a recording"),
+    ("settle", "settle ${1|off,on|}", "whether each step that acts waits for idle after it, for the rest of the test"),
     ("let", "let ${1:name} = ${2:value}", "a variable"),
     ("log", "log ${1:value}", "a value into the report"),
     ("save", "save ${1:value} to \"${2:name}.json\"", "a value into a file of the run folder (.json, .csv, .txt)"),
