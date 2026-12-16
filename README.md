@@ -63,6 +63,7 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | `{"set_value": {"node": "volume", "value": 40}}` | Gives a node a value, text or a number: through accessibility when the node takes one (its `actions` have `set_value`, as a slider with a handler for it does), else, for text, by focusing it, selecting all and typing over it. Fails unless the node shows the value after. |
 | `{"choose": {"node": "fruit", "option": {"role": "menu item", "label": "Pear"}}}` | Opens a popup or dropdown, waits for the option to show (up to 10 s, `"timeout"`) and chooses it. Each is pressed when it takes a press, else clicked. Without `"node"` it chooses in a popup that's already open. |
 | `{"until": "results"}` | Waits until a node is in the tree, or until a [check](#checks) on it holds (`{"until": {"node": "send", "is": "enabled"}}`), drawing a frame and looking every 250 ms, up to 10 s or `"timeout"` ms (`{"until": {"node": "results", "timeout": 2000}}`). When it runs out, it fails with what it saw last. |
+| `{"idle": {}}` | Waits until the app has settled: nothing left to draw or animate, no node [`busy`](#checks), and nothing the app [marked as loading](#wait-for-the-app-to-settle). Looks every 50 ms, up to 10 s or `"timeout"` ms (`{"idle": {"timeout": 3000}}`). When it runs out, it fails naming what was still busy: `still busy after 3000 ms: an animation is running; the app is loading the inbox`. |
 | `{"expect": {"node": "send", "is": "enabled"}}` | Checks a node once, now: a [check](#checks). Fails with what it saw instead. |
 | `{"click": {"node": "allow", "os": true}}` | `"os": true` on `click`, `long_press`, `scroll` or `drag` sends it as a real touch from the phone's OS instead of through the app ([touches the OS sends](#touches-the-os-sends)): a click is a tap (`count` taps, left button, no modifiers), a long press a swipe that doesn't move, a drag a swipe (default 300 ms), a scroll a swipe by `dx` and `dy` only. Only on an Android, simulator or iPhone connection, with `slate drive --to`. |
 | `"back"`, `"home"` | Presses the phone's Back or Home button. On iOS, which has no Back button, `back` swipes in from the left edge. Only on an Android, simulator or iPhone connection. |
@@ -264,6 +265,7 @@ Each `test "name" { … }` block is a test, with its steps one to a line between
 | `menu "View > Hide Sidebar"`, `menus "bar"`, `resize 1024x700` | `menu`, `menus`, `resize` |
 | `wait 300ms` | `wait` |
 | `wait for <check>`, `wait for <check> within 3s` | `until` |
+| `wait for idle`, `wait for idle within 3s` | `idle`. In a test with a value named `idle`, `wait for idle` waits on that value |
 | `expect <check>` | `expect` |
 | `shot "name"`, `tree "name"` | `shot`, `tree` |
 | `compare "home" of #card tolerance 8 allow 0.5% mask #clock mask #date` | `compare` ([screenshot baselines](#screenshot-baselines)) |
@@ -957,6 +959,21 @@ Under Slate:
 - The main window opens without focus, at `SLATE_SIZE` when the command passes `--size`.
 - The window sits one level below the desktop picture (`kCGDesktopWindowLevel - 1`, -2147483624), lets clicks pass through, is on every Space, and stays out of window cycling and the Window menu. Moving it off screen isn't enough: macOS clamps a titled window back until a strip of it shows.
 - GPUI stops drawing an occluded window on its own, so Slate has it draw and present a frame as soon as the window opens and every 50 ms after that until `SLATE_WAIT` is up. A view the app builds while rendering, and whatever it loads after that, shows in the shot. Then Slate presents one more fresh frame and takes the shot from it, or plays the steps and quits the app.
+
+### Wait for the app to settle
+
+`wait for idle` waits until the hidden window has nothing left to draw or animate and nothing in its tree is `busy`, instead of a `wait 500ms` guessed long enough. The window can be still while the app waits on a fetch, though, and only the app knows that. Mark each load a test should wait for with `slate::loading`, held while the work runs:
+
+```rust
+cx.spawn(async move |this, cx| {
+    let _loading = slate::loading("the inbox");       // until this is dropped
+    let messages = fetch_inbox().await;
+    this.update(cx, |inbox, cx| inbox.show(messages, cx))
+})
+.detach();
+```
+
+A wait that runs out names it: `still busy after 10000 ms: the app is loading the inbox`. The mark costs a lock and a map entry, and it's there with or without `SLATE=1`. [`GET /idle`](docs/protocol.md#get-idle) says how slate tells a frame or an animation is due.
 
 ## Two ways to capture
 

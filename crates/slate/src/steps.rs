@@ -37,6 +37,8 @@
 //!   { "shot": "after-search" },
 //!   { "until": "search-results" },
 //!   { "until": { "node": "send", "is": "enabled", "timeout": 3000 } },
+//!   { "idle": {} },
+//!   { "idle": { "timeout": 3000 } },
 //!   { "expect": { "node": "search", "text": { "contains": "inbox" } } },
 //!   { "expect": { "node": { "select": "row in #inbox" }, "count": 20 } },
 //!   { "press": { "role": "button", "label": "Send" } },
@@ -154,6 +156,10 @@ pub enum Step {
     /// Waits until a node is in the tree, or until a check on it holds,
     /// looking every [`POLL`] and drawing a frame before each look.
     Until(Until),
+    /// Waits until the window is idle: nothing left to draw or animate, no
+    /// node marked busy, nothing the app marked as loading
+    /// ([`crate::idle`]). Fails naming what's still busy when it runs out.
+    Idle(Idle),
     /// The phone's Back button, pressed by the OS: `"back"`. Needs a phone
     /// connection (`slate drive --to`).
     Back,
@@ -172,6 +178,24 @@ pub enum Step {
     /// the checking, over the app's server.
     Accessibility(Accessibility),
 }
+
+/// An `idle` step: `{"idle": {}}`, or `{"idle": {"timeout": 3000}}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Idle {
+    /// Milliseconds to wait at most, [`UNTIL_TIMEOUT`] when it doesn't say.
+    #[serde(default = "until_timeout")]
+    pub timeout: u64,
+}
+
+impl Default for Idle {
+    fn default() -> Self {
+        Self { timeout: UNTIL_TIMEOUT }
+    }
+}
+
+/// The longest an `idle` step waits, as long as an app's server waits.
+pub const MAX_IDLE_TIMEOUT: u64 = 120_000;
 
 /// An `accessibility` step.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1112,6 +1136,7 @@ impl Step {
             Step::Focus(node) => format!("focus {}", node.describe()),
             Step::Expect(check) => format!("expect {}", check.describe()),
             Step::Until(until) => format!("until {}", until.check().describe()),
+            Step::Idle(_) => "wait for idle".into(),
             Step::Back => "back".into(),
             Step::Home => "home".into(),
             Step::TapOs(tap) => format!("tap os {:?}", tap.label),
@@ -1137,8 +1162,8 @@ impl Step {
 
     /// The `POST /act` form an in-app server plays the step as, by its key
     /// in `GET /info`'s `act` list (`docs/protocol.md`). None for `wait`,
-    /// `until`, `expect`, `shot`, `tree`, `compare` and `accessibility`,
-    /// which don't go to it.
+    /// `until`, `idle`, `expect`, `shot`, `tree`, `compare` and
+    /// `accessibility`, which don't go to it.
     pub fn act_form(&self) -> Option<&'static str> {
         Some(match self {
             Step::Key(_) => "key",
@@ -1164,6 +1189,7 @@ impl Step {
             | Step::Tree(_)
             | Step::Compare(_)
             | Step::Until(_)
+            | Step::Idle(_)
             | Step::Expect(_)
             | Step::Back
             | Step::Home
@@ -1213,6 +1239,7 @@ impl Step {
             Step::Choose(choose) => Duration::from_millis(choose.timeout),
             Step::Clear(_) | Step::SetValue(_) => SETTLE * 2,
             Step::Until(until) => Duration::from_millis(until.timeout),
+            Step::Idle(idle) => Duration::from_millis(idle.timeout),
             Step::TapOs(tap) => Duration::from_millis(tap.timeout) + OS_SETTLE,
             _ => Duration::ZERO,
         }
@@ -1289,6 +1316,9 @@ impl Step {
             Step::Press(node) | Step::Focus(node) | Step::Unhover(node) | Step::Clear(node) => node.check(),
             Step::Expect(check) => check.check(),
             Step::Until(until) => until.check().check(),
+            Step::Idle(idle) if idle.timeout > MAX_IDLE_TIMEOUT => {
+                Err(format!("timeout {} should be at most {MAX_IDLE_TIMEOUT} ms", idle.timeout))
+            }
             Step::Shot(name) | Step::Menus(name) | Step::Tree(name) => check_shot_name(name),
             Step::Compare(compare) => compare.check(),
             Step::Accessibility(Accessibility { skip: Some(skip) }) if skip.trim().is_empty() => {
@@ -1888,6 +1918,23 @@ mod tests {
             (r#"[{"tap_os": " "}]"#, "the label the OS gives it"),
             (r#"[{"tap_os": 3}]"#, "tap_os takes a label"),
             (r#"[{"tap_os": {"label": "Allow", "node": "a"}}]"#, "unknown field"),
+        ] {
+            let problem = parse(bad).unwrap_err();
+            assert!(problem.contains(says), "{bad}: {problem}");
+        }
+    }
+
+    #[test]
+    fn idle_waits_ten_seconds_unless_it_says() {
+        let steps = parse(r#"[{"idle": {}}, {"idle": {"timeout": 3000}}]"#).unwrap();
+        assert_eq!(steps, [Step::Idle(Idle::default()), Step::Idle(Idle { timeout: 3000 })]);
+        assert_eq!(steps[0].describe(), "wait for idle");
+        assert!(steps[0].act_form().is_none() && !steps[0].acts() && !steps[0].os());
+        assert_eq!(steps[1].duration(), Duration::from_millis(3000));
+        assert_eq!(serde_json::to_value(&steps[0]).unwrap(), serde_json::json!({"idle": {"timeout": UNTIL_TIMEOUT}}));
+        for (bad, says) in [
+            (r#"[{"idle": {"timeout": 120001}}]"#, "at most 120000 ms"),
+            (r#"[{"idle": {"node": "a"}}]"#, "unknown field"),
         ] {
             let problem = parse(bad).unwrap_err();
             assert!(problem.contains(says), "{bad}: {problem}");

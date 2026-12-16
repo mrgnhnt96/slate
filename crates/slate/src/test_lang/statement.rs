@@ -33,6 +33,8 @@
 //! resize 800x500
 //! wait 300ms
 //! wait for <check> within 3s        until it holds (10s when it doesn't say)
+//! wait for idle within 3s           until nothing is left to draw, animate or
+//!                                   load (10s when it doesn't say)
 //! expect <check>                    it holds now
 //! assume <condition>                a script's value holds: the run stops as an error if not
 //! log value                         a value into the report
@@ -206,6 +208,15 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
         }
         "wait" => {
             if cursor.eat("for") {
+                // `idle`, unless the test named a value that.
+                let at = cursor.here();
+                if !names.has("idle") && cursor.eat("idle") {
+                    if cursor.at_end() || cursor.peek_word() == Some("within") {
+                        let timeout = within(cursor)?.unwrap_or(steps::UNTIL_TIMEOUT);
+                        return step(Step::Idle(steps::Idle { timeout }));
+                    }
+                    cursor.rewind(at);
+                }
                 let wait = |within: Option<u64>| within.unwrap_or(steps::UNTIL_TIMEOUT);
                 return Ok(vec![match checked(cursor, names, true)? {
                     Checked::Node(check, within) => Action::Step(Step::Until(Until {
@@ -340,8 +351,8 @@ const VALUE_MARKS: &[&str] = &["==", "!=", ">", "<", "+", "-", "*", "/", "|", ".
 
 fn known() -> &'static str {
     "a line is let, click, double/triple/right/middle click, hover, unhover, move, long press, tap, focus, type, press, \
-     clear, set, choose, scroll, drag, drop, menu, menus, resize, wait, wait for, expect, assume, shot, tree, compare, \
-     check accessibility, record, stop record, back, home or tap os"
+     clear, set, choose, scroll, drag, drop, menu, menus, resize, wait, wait for, wait for idle, expect, assume, shot, \
+     tree, compare, check accessibility, record, stop record, back, home or tap os"
 }
 
 /// A name in quotes after a step that saves something.

@@ -1655,6 +1655,7 @@ fn capped(step: &Step, left: Option<u64>) -> Step {
     let mut step = step.clone();
     match &mut step {
         Step::Until(until) => until.timeout = until.timeout.min(left),
+        Step::Idle(idle) => idle.timeout = idle.timeout.min(left),
         Step::Scroll(scroll) if scroll.until.is_some() => scroll.timeout = scroll.timeout.min(left),
         _ => {}
     }

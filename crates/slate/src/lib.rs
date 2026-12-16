@@ -45,11 +45,17 @@
 //! that it's enabled, focused, holds some text, has a number in a range, or
 //! that a target matches so many nodes ([`check`]).
 //!
+//! A `wait for idle` step waits until the window has settled: nothing left
+//! to draw or animate, no node marked busy, and nothing the app marked as
+//! loading with [`loading()`] ([`idle`]).
+//!
 //! All the unsafe code (the AppKit calls) lives in this crate, so apps can
 //! keep `unsafe_code = "forbid"`.
 
 pub mod check;
+pub mod idle;
 pub mod keys;
+pub mod loading;
 pub mod menus;
 pub mod pixels;
 pub mod protocol;
@@ -59,6 +65,7 @@ pub mod test_lang;
 pub mod tree;
 pub mod wire;
 
+pub use loading::{Loading, loading};
 pub use protocol::{Config, Shot, Size};
 
 #[cfg(all(feature = "gpui", target_os = "macos"))]
