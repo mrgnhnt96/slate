@@ -43,6 +43,5 @@ test "checks" @checks {
   expect number(#volume) < 50
   expect number(#volume) between 40 and 40
 
-  wait 100ms
   tree "after"
 }

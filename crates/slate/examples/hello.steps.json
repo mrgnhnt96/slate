@@ -14,6 +14,5 @@
   { "scroll": { "x": 590, "y": 300, "dy": 200 } },
   { "shot": "palette-and-scroll" },
   { "resize": "640x420" },
-  { "wait": 300 },
   { "shot": "resized" }
 ]
