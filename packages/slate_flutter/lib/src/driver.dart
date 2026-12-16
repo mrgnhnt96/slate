@@ -10,6 +10,7 @@ import 'package:flutter/widgets.dart' show EditableText;
 
 import 'errors.dart';
 import 'loading.dart';
+import 'look.dart';
 import 'messages.g.dart';
 import 'target.dart';
 import 'tree.dart';
@@ -152,7 +153,7 @@ class SlateDriver {
     return _rev;
   }
 
-  Future<Map<String, Object?>> info(AppInfo app) async => {
+  Future<Map<String, Object?>> info(AppInfo app, {LookReport look = LookReport.nothing}) async => {
     'protocol': protocolVersion,
     'server': serverName,
     'kit': 'flutter',
@@ -163,6 +164,7 @@ class SlateDriver {
     'window': await window(),
     'act': actForms,
     'idle': true,
+    'look': look.toJson(),
   };
 
   /// `GET /tree`.

@@ -5,6 +5,7 @@ import 'dart:typed_data' show BytesBuilder;
 
 import 'driver.dart';
 import 'errors.dart';
+import 'look.dart';
 import 'messages.g.dart';
 import 'permissions.dart';
 
@@ -16,11 +17,19 @@ const Set<String> _loopbackHosts = {'127.0.0.1', 'localhost', '[::1]'};
 /// Answers each request as docs/protocol.md says, one at a time in the
 /// order they arrive.
 class SlateHandler {
-  SlateHandler({required this.driver, required this.app, required this.permissions, required String token})
-    : _token = utf8.encode(token);
+  SlateHandler({
+    required this.driver,
+    required this.app,
+    required this.permissions,
+    required String token,
+    this.look = LookReport.nothing,
+  }) : _token = utf8.encode(token);
 
   final SlateDriver driver;
   final AppInfo app;
+
+  /// What the app took of the launch's time and look, for `GET /info`.
+  final LookReport look;
   final SlatePermissions permissions;
   final List<int> _token;
   Future<void> _last = Future.value();
@@ -36,7 +45,7 @@ class SlateHandler {
       _check(request);
       switch ((request.method, request.uri.path)) {
         case ('GET', '/info'):
-          await _json(response, await driver.info(app));
+          await _json(response, await driver.info(app, look: look));
         case ('GET', '/tree'):
           await _json(response, await driver.tree());
         case ('POST', '/act'):
