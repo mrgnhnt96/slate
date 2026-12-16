@@ -190,6 +190,17 @@
           }
         },
         {
+          "match": "^\\s*(check\\s+accessibility)\\b(?:\\s+(skip)\\b)?",
+          "captures": {
+            "1": {
+              "name": "keyword.other.step.slate"
+            },
+            "2": {
+              "name": "keyword.other.step.slate"
+            }
+          }
+        },
+        {
           "match": "^\\s*(retry|timeout|precondition|check|setup|return)\\b",
           "name": "keyword.control.slate"
         },
