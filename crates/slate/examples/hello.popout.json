@@ -1,0 +1,7 @@
+[
+  { "until": { "node": { "role": "label", "label": "Built in render" }, "timeout": 3000 } },
+  { "press": "popout" },
+  { "key": "cmd-n" },
+  { "wait": 1500 },
+  { "shot": "popouts" }
+]

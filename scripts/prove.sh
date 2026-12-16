@@ -19,10 +19,13 @@
 # passes on hello as it is, and with each `--break <check>` slate doctor
 # accessibility finds that check and nothing else, and the test's
 # `check accessibility` step fails.
+# It also drives it with crates/slate/examples/hello.popout.json, which opens
+# a popout with a button and a second one with cmd-n, both with GPUI's
+# default options (shown, with the focus) and no Slate call.
 # While each run goes, it asks System Events for the frontmost app every
 # 100 ms and fails if the example ever becomes frontmost (it reports any other
-# change, which comes from some other app), and it checks with CGWindowList
-# that the window sits below the desktop.
+# change, which comes from some other app), and it checks with CGWindowList,
+# every 200 ms, that every window of the example's sits below the desktop.
 #
 #   scripts/prove.sh [out-dir]     (default: target/slate-proof)
 set -euo pipefail
@@ -36,21 +39,29 @@ frontmost() {
   osascript -e 'tell application "System Events" to tell (first application process whose frontmost is true) to return (name as text) & " " & (unix id as text)'
 }
 
-# The example's window layer and whether it's on screen, from CGWindowList.
-window_layer() {
+# Every window of the example's, from CGWindowList, on one line: each one's
+# layer, whether it's on screen, and its size.
+window_layers() {
   osascript -l JavaScript -e '
     ObjC.import("CoreGraphics");
     const list = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionAll, 0)));
     const own = list.filter(w => w.kCGWindowOwnerName === "hello" && w.kCGWindowBounds.Height > 100);
-    own.map(w => `layer=${w.kCGWindowLayer} onscreen=${w.kCGWindowIsOnscreen ? 1 : 0}`).join("\n")'
+    own.map(w => `layer=${w.kCGWindowLayer} onscreen=${w.kCGWindowIsOnscreen ? 1 : 0} ${w.kCGWindowBounds.Width}x${w.kCGWindowBounds.Height}`).join(" | ")'
 }
 
-# Runs a slate command (after the name) and checks the example never came to
-# the front and its window sat below the desktop.
+# Runs a slate command (after the name, and `--windows N` when the run should
+# open N windows at once) and checks the example never came to the front and
+# every window it opened sat below the desktop.
 watched() {
   local name="$1"
   shift
+  local windows=1
+  if [ "$1" = --windows ]; then
+    windows="$2"
+    shift 2
+  fi
   local log="$out/$name.frontmost.log"
+  local layers="$out/$name.layer.log"
   frontmost > "$log"
   local before
   before="$(head -1 "$log")"
@@ -61,23 +72,27 @@ watched() {
     done
   ) &
   local watcher=$!
+  : > "$layers"
   (
-    for _ in $(seq 1 25); do
-      window_layer > "$out/$name.layer.log" 2>&1 || true
-      grep -q layer= "$out/$name.layer.log" && break
+    while true; do
+      window_layers >> "$layers" 2>/dev/null || true
       sleep 0.2
     done
   ) &
   local layer=$!
   "$@"
-  wait "$layer"
-  kill "$watcher" 2>/dev/null || true
-  wait "$watcher" 2>/dev/null || true
+  kill "$watcher" "$layer" 2>/dev/null || true
+  wait "$watcher" "$layer" 2>/dev/null || true
   frontmost >> "$log"
+  # The most windows seen at once, and the samples with a window that
+  # wasn't below the desktop.
+  local most shown
+  most="$(awk -F' [|] ' '/layer=/ { if (NF > most) most = NF } END { print most + 0 }' "$layers")"
+  shown="$(grep 'layer=' "$layers" | grep -v -e '^\(layer=-2147483624 [^|]*\( | \)\?\)*$' || true)"
 
   echo "  frontmost before: $before"
   echo "  frontmost seen:   $(sort "$log" | uniq -c | sed 's/^ *//' | paste -sd ',' - | sed 's/,/, /g')"
-  echo "  window:           $(tr '\n' ' ' < "$out/$name.layer.log")"
+  echo "  windows:          most $most at once, seen as $(grep 'layer=' "$layers" | sort | uniq -c | sed 's/^ *//' | paste -sd ',' - | sed 's/,/; /g')"
   if grep -q '^hello ' "$log"; then
     echo "FAIL: the example became the frontmost app" >&2
     return 1
@@ -87,8 +102,12 @@ watched() {
     # such as an app another agent launched without Slate.
     echo "  note: the frontmost app changed during the shot, but never to the example"
   fi
-  if ! grep -q 'layer=-2147483624' "$out/$name.layer.log"; then
-    echo "FAIL: the window wasn't below the desktop" >&2
+  if [ "$most" -lt "$windows" ]; then
+    echo "FAIL: saw $most of the example's windows at once, not $windows" >&2
+    return 1
+  fi
+  if [ -n "$shown" ]; then
+    echo "FAIL: a window of the example's wasn't below the desktop: $(head -1 <<< "$shown")" >&2
     return 1
   fi
 }
@@ -158,6 +177,10 @@ if ! grep -A12 '"id": "rows"' "$out/drive-nodes/after.json" | grep -q '"focused"
   echo "FAIL: drive-nodes/after.json doesn't show the list focused" >&2
   exit 1
 fi
+
+echo "a popout opened by a button and one opened by a key stay hidden, and the app stays behind:"
+watched drive-popout --windows 3 target/release/slate drive --steps crates/slate/examples/hello.popout.json \
+  --out "$out/drive-popout" --size 800x500 --wait 0 -- "$out/render/hello"
 
 echo "drive the node actions (hover, clicks, long press, values, dropdown, drag, file drop, scrolls):"
 watched drive-actions target/release/slate drive --steps crates/slate/examples/hello.actions.json \
