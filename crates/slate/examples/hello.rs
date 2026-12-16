@@ -587,6 +587,7 @@ impl Render for Hello {
             card("status", 0x9e9e9e, "Loading…")
         };
         let active = if window.is_window_active() { "yes" } else { "no" };
+        let message_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let title = if self.palette { "Palette open (cmd-k)" } else { "Slate hello" };
         div()
             .key_context("Hello")
@@ -639,6 +640,10 @@ impl Render for Hello {
                                 // accessibility tree: InputBase gives it the
                                 // TextInput role, and the label, id, focus and
                                 // value make it one a step can find and type in.
+                                // Its border turns blue with the focus, as the
+                                // list's does: the blinking caret alone would
+                                // leave a shot taken in its off phase looking
+                                // unfocused.
                                 InputBase::new("message")
                                     .accessibility_label("Message")
                                     .accessibility_id("message")
@@ -648,7 +653,7 @@ impl Render for Hello {
                                     .px(px(10.))
                                     .rounded(px(8.))
                                     .border_1()
-                                    .border_color(rgb(0xbdb6a6))
+                                    .border_color(if message_focused { rgb(0x1565c0) } else { rgb(0xbdb6a6) })
                                     .bg(rgb(0xffffff))
                                     .child(Input::new(&self.input)),
                             )
