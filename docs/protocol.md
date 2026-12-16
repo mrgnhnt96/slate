@@ -397,6 +397,7 @@ These are the steps a steps file has today, with the same JSON and meaning as in
 | `{"move": {"x": 10, "y": 20}}` | Yes | Yes, as a mouse pointer hovering |
 | `{"scroll": {"x": 10, "y": 20, "dy": 200}}` | Yes | Yes, as a pointer scroll event |
 | `{"drag": {"from": {"x": 10, "y": 20}, "to": {"x": 200, "y": 20}}}` | Yes | Yes, as a touch pointer moving |
+| `{"press_at": {"node": "card"}}`, `{"move_to": {"node": "bin", "moves": 10}}`, `{"release": {}}` | Yes | Yes, as a touch pointer held down between acts. No `modifiers`, and a `move_to` only with a press held |
 | `{"menu": "View > Hide Sidebar"}` | Yes | No |
 | `{"menus": "name"}` | Yes | No |
 | `{"resize": "1024x700"}` | Yes | No |

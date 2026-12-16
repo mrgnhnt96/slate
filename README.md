@@ -49,6 +49,9 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | `{"scroll": {"x": 10, "y": 20, "dy": 200}}` | Scrolls whatever is under a place by points: positive `dy` scrolls down the page, positive `dx` right. Or by wheel ticks (`{"node": "inbox", "ticks": 3}`, negative goes up), or to an edge (`"to"`: `top`, `bottom`, `left`, `right`). |
 | `{"scroll": {"until": "row-40"}}` | Scrolls until a node is in view, looking after each turn, for up to 10 s (`"timeout"`). Once the node is in the tree it scrolls straight to it; until then a stride at a time (80% of the area, or `dy`), back the other way once it stops moving. It scrolls over the place given, else the scroll area the node is in (its parent when macOS shows none), else the window's only one. |
 | `{"drag": {"from": {"x": 10, "y": 20}, "to": {"x": 200, "y": 20}}}` | Presses the left button at one place, moves the pointer to another (`"to"`, found once the drag has started) or by an offset (`"by": {"x": 40, "y": 0}`) with it held and releases it there. Optional: `"moves"` (1 to 100, default 10), how many pointer moves it takes, each drawn before the next so drag handlers follow it; `"duration"` in ms for them all (up to 60000); `"modifiers"` held throughout. |
+| `{"press_at": {"node": "card"}}` | Presses the left button on a place and holds it, so the steps after it see the app mid-drag. Optional: `"modifiers"`, held with it. A pointer step that presses the button itself (`click`, `long_press`, `drag`, `drop`) fails while it's held. |
+| `{"move_to": {"node": "bin"}}` | Moves the pointer to a place. With the button held from a `press_at`, it's a drag's moves: `"moves"` (1 to 100, default 10) and `"duration"` (up to 60000 ms), as `drag` takes them. With nothing held, it's a move for hover. |
+| `{"release": {}}` | Lets go of the button a `press_at` holds, where the pointer is. A test that ends with the button held lets go of it, with a warning in the report. |
 | `{"drop": {"paths": ["notes.md"], "node": "attachments"}}` | Drops files on a place as if dragged in from the Finder: GPUI hands the element under it `ExternalPaths`. Paths are from the steps file's folder, and must exist. Only on GPUI's view, not a native one. |
 | `{"menu": "View > Hide Sidebar"}` | Chooses an item in the app's menu bar by the menu titles and its own, `>` between them (`"File > Open Recent > notes.md"`). Fails when the item is disabled, isn't there (the message lists what is) or is one of macOS's own items. |
 | `{"menus": "name"}` | Saves the menu bar as it would show now as `<out>/<name>.json`: each menu's items with their titles, shortcuts as macOS writes them (`⇧⌘A`), `enabled`, `checked`, separators and submenus. |
@@ -250,7 +253,7 @@ Each `test "name" { … }` block is a test, with its steps one to a line between
 | --- | --- |
 | `click #send`, `click #volume at 30%`, `click #card at 10%, 90%`, `click at 120, 40` | `click` on a [place](#places): a node, how far along it or a point in it, or a point in the window |
 | `double click #pad`, `triple click`, `right click`, `middle click`, `… with cmd-shift` | `click` with a `count`, `button` and `modifiers` |
-| `hover #pad`, `unhover #pad`, `move to 10, 20` | `hover`, `unhover`, `move` |
+| `hover #pad`, `unhover #pad`, `move to 10, 20` | `hover`, `unhover`, `move_to` |
 | `long press #pad`, `long press #pad for 1s` | `long_press` |
 | `tap #clicker` | `press`: the node's own press action |
 | `focus #message`, `clear #message` | `focus`, `clear` |
@@ -261,6 +264,7 @@ Each `test "name" { … }` block is a test, with its steps one to a line between
 | `scroll #rows down 2`, `up 2`, `by 0, 120`, `to top` (`bottom`, `left`, `right`) | `scroll` by wheel ticks, points or to an edge |
 | `scroll until #row-20 within 5s`, `scroll #rows until #row-20` | `scroll` with `until` |
 | `drag #chip to #bin`, `drag #chip by 40, 0 over 200ms with alt` | `drag` |
+| `press #card`, `press at 10, 20 with alt`, `move to #bin over 300ms`, `release` | `press_at`, `move_to`, `release`: a drag in stages, with `wait for`, `expect` or `shot` between them. `press` holds the button when a place follows it, else presses keys |
 | `drop "a.md", "b.txt" on #files` | `drop` |
 | `menu "View > Hide Sidebar"`, `menus "bar"`, `resize 1024x700` | `menu`, `menus`, `resize` |
 | `wait 300ms` | `wait` |
