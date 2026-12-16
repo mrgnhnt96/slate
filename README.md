@@ -763,7 +763,7 @@ Each steps file is a test, named after the file (`login-2` when two share a name
 
 | File | What it holds |
 | --- | --- |
-| `report.html` | The run on one page, nothing to load: tabs for each status with their counts, a search box (`/` to focus it), and each test's steps with their time, the line they start on, expected and actual for a failure, and the shots and video inline. |
+| `report.html` | The run on one page, nothing to load: tabs for each status with their counts, a search box (`/` to focus it), and each test's steps with their time, the line they start on, expected and actual for a failure, and the shots and video inline. In a test that checks a state, each step's [state changes](docs/visible-state.md#the-run-report) with the node before and after. |
 | `report.json` | The same run as JSON: each test's status, time, steps, problem and the files it saved, by path from the run folder. |
 | `junit.xml` | A test suite for each steps file, for CI. A failure is `<failure>`, an infrastructure error `<error>`; saved files are listed in `system-out` as `[[ATTACHMENT\|path]]`. |
 | `captures/` | The shots and recordings slate takes by itself. |

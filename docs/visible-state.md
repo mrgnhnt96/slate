@@ -2,7 +2,7 @@
 
 The rules for what a Slate test may judge: only what the screen shows, so a test passes only when a person looking at the app could see the result.
 
-This page is the spec the checks are built to. Parts of it aren't built yet: [Where it stands](#where-it-stands) says which are. The tree's states, a state change that has to show, `shows` and the script-value rule with `assume` are built; the stricter `visible` and the report's state changes follow it. Where this page and the code disagree, one of them is a bug.
+This page is the spec the checks are built to. [Where it stands](#where-it-stands) says what's built and where that's narrower than the rules. Where this page and the code disagree, one of them is a bug.
 
 **Contents:** [The rule](#the-rule) · [Screen values and script values](#screen-values-and-script-values) · [Checking a script value with assume](#checking-a-script-value-with-assume) · [The states the tree reports](#the-states-the-tree-reports) · [A state change has to show](#a-state-change-has-to-show) · [Visible](#visible) · [Reading the drawn text with shows](#reading-the-drawn-text-with-shows) · [What Slate ignores](#what-slate-ignores) · [The run report](#the-run-report) · [Where it stands](#where-it-stands)
 
@@ -192,11 +192,22 @@ A change on screen with no change in the tree is never checked and never fails a
 
 ## The run report
 
-Not built yet: see [Where it stands](#where-it-stands).
+In a test that checks a state, `report.html` and `report.json` list, under each acting step, the states it changed on each node: `#row-3 selected false → true`, `#save disabled true → false`. A state the app doesn't give a node counts as `false`. A node without an id is named by its role and text (`Button "Send"`). Beside each change are crops of the node before and after the step, side by side. A state expect that failed marks its pair, and one that checked the tree only says **tree only**.
 
-`report.html` and `report.json` list, under each acting step, the states it changed on each node, from the trees before and after it: `row-3 selected false → true`, `#save disabled true → false`. Beside each change are crops of the node before and after the step, side by side. A state expect that failed marks its pair, and one that checked the tree only says **tree only**.
+A node that came into the tree, or left it, during the step is listed as added or removed, with no state changes and no crops; of a whole part of the tree that came or went, only its top node is listed. A hidden node counts as not in the tree.
 
-A node that came into the tree, or left it, during the step is listed as added or removed, with no state changes.
+The tree and shot after a step are the ones from just before the next step that acts, or from the end of the test for the last one, so what the app changes in its own time, during a `wait`, is listed under the step before it. A test that checks no state takes no shots and lists no changes. Without a shot (the cases [above](#a-state-change-has-to-show)), the changes are listed without crops, and a node scrolled out of sight gets none.
+
+In `report.json`, each step has a `changes` list:
+
+```json
+{"node": "#row-3", "change": "state",
+ "states": [{"state": "selected", "from": false, "to": true, "failed_step": 2}],
+ "before": "captures/inbox/step-1-change-1-before.png",
+ "after": "captures/inbox/step-1-change-1-after.png"}
+```
+
+`change` is `state`, `added` or `removed`; `failed_step` is there when a state check at that step failed on the change.
 
 ## Where it stands
 
@@ -207,4 +218,4 @@ A node that came into the tree, or left it, during the step is listed as added o
 | `is visible` | Its middle is in the window, not scrolled out of a scroll area or web view, and not `covered` by a node drawn over it. The slate command also takes a shot when the tree says a node is visible (or isn't hidden) and fails one whose area is one flat colour, the same as at least half of the 2-point ring around it, to 8 of 255. An app that can't take its own shot, and a steps file the app plays itself, judge the tree alone. Clips other than scroll areas and web views aren't in the tree, so they don't count. A fully transparent Flutter widget leaves the semantics tree; a transparent GPUI one is caught only where it would sit on a flat colour. |
 | `shows` | Built: on the Mac and on a phone connection's shot, read with Vision on the Mac. |
 | Script values | Built as written above: `slate check` and slate-lsp flag them, and `assume` checks them. |
-| The report | Shows each step's time, expected and actual, and the shots it saved, but no state changes. |
+| The report | Built: `report.html` and `report.json` list each step's state changes, in tests that check a state. |

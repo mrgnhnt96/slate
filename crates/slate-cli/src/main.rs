@@ -4,6 +4,7 @@
 //! app) and read and drive it over `docs/protocol.md`.
 
 mod bench;
+mod changes;
 mod client;
 mod config;
 mod connect;

@@ -241,6 +241,41 @@ impl Saved {
     }
 }
 
+/// What an acting step did to a node: changed its states, brought it into
+/// the tree or took it out (`docs/visible-state.md#the-run-report`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NodeChange {
+    /// `#row-3`, or `Button "Send"` without an id.
+    pub node: String,
+    pub change: ChangeKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<StateChange>,
+    /// The node's area before and after the step, PNGs by their paths from
+    /// the run folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    State,
+    Added,
+    Removed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StateChange {
+    pub state: String,
+    pub from: bool,
+    pub to: bool,
+    /// The step of the state check that failed on this change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_step: Option<usize>,
+}
+
 /// One step of a test, played or not.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepReport {
@@ -267,6 +302,10 @@ pub struct StepReport {
     /// named, outermost first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved: Vec<Name>,
+    /// What the step changed in the tree, when it acts and the test checks a
+    /// state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<NodeChange>,
 }
 
 impl StepReport {
@@ -281,6 +320,7 @@ impl StepReport {
             problem: None,
             saved: Vec::new(),
             resolved: Vec::new(),
+            changes: Vec::new(),
         }
     }
 
@@ -292,6 +332,9 @@ impl StepReport {
         }
         if let Some(problem) = &mut self.problem {
             problem.redact(redact);
+        }
+        for change in &mut self.changes {
+            change.node = redact(&change.node);
         }
     }
 }
