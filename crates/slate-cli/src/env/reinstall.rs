@@ -13,18 +13,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
-
-use serde_json::json;
-use slate::wire::{ENV_PORT, ENV_TOKEN};
+use std::time::SystemTime;
 
 use super::permissions::{Command, Route, Setup, plan};
 use super::{Device, Environment, FRESH_INSTALL, Fresh, FreshInstall, Permission, Record, Reinstall};
 use crate::connect::Link;
 use crate::report::Exit;
-
-/// How long the app has to serve again after the reinstall launches it.
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why `env`'s device can't reinstall the app, `None` when it can.
 pub fn cannot(env: &Environment) -> Option<String> {
@@ -145,7 +139,7 @@ fn reinstall(setup: &mut Setup<'_>, link: &Link, keep: &Path) -> Result<(), Exit
     if let Some(cannot) = cannot(env) {
         return Err(Exit::config(format!("env {}: {cannot}", env.name)));
     }
-    let device_port = device_port(link, "a reinstall")?;
+    device_port(link)?;
     let files = match &env.build {
         Some(build) => vec![build.value.clone()],
         None => copy_out(setup, link, keep).map_err(|why| {
@@ -173,20 +167,19 @@ fn reinstall(setup: &mut Setup<'_>, link: &Link, keep: &Path) -> Result<(), Exit
     if env.build.is_none() {
         let _ = std::fs::remove_dir_all(keep);
     }
-    launch(setup, link, device_port)
+    setup.launch()
 }
 
-/// The port the app serves on in the phone, which a launch gives it: 0
-/// on any other device. A connection saved before Slate kept it is refused,
-/// since setup can't launch the app again after `after`.
-pub(super) fn device_port(link: &Link, after: &str) -> Result<u16, Exit> {
+/// Refuses a phone connection saved before Slate kept the port the app
+/// serves on in the phone, before anything is deleted: setup couldn't
+/// launch the app again after the reinstall.
+fn device_port(link: &Link) -> Result<(), Exit> {
     match link {
-        Link::Ios { device_port: None, .. } => Err(Exit::connect(format!(
-            "the connection doesn't say which port the app serves on the phone, so setup can't launch it \
-             again after {after}: slate connect again"
-        ))),
-        Link::Ios { device_port: Some(port), .. } => Ok(*port),
-        _ => Ok(0),
+        Link::Ios { device_port: None, .. } => Err(Exit::connect(
+            "the connection doesn't say which port the app serves on the phone, so setup can't launch it again \
+             after a reinstall: slate connect again",
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -262,31 +255,6 @@ fn copy_out(setup: &mut Setup<'_>, link: &Link, keep: &Path) -> Result<Vec<PathB
         }
     }
     Ok(copies)
-}
-
-/// Launches the app after a reinstall or an install over it, either of
-/// which stops it, and waits for its server.
-pub(super) fn launch(setup: &mut Setup<'_>, link: &Link, device_port: u16) -> Result<(), Exit> {
-    let Link::Ios { udid, bundle, .. } = link else {
-        return setup.launch();
-    };
-    let env = json!({ ENV_TOKEN: setup.token, ENV_PORT: device_port.to_string() }).to_string();
-    let args = strings(&[
-        "devicectl",
-        "device",
-        "process",
-        "launch",
-        "--device",
-        udid,
-        "--terminate-existing",
-        "-e",
-        &env,
-        bundle,
-    ]);
-    setup.tools.run("xcrun", &args, &[]).map_err(|why| Exit::connect(format!("launching {bundle}: {why}")))?;
-    crate::connect::wait_for_info(setup.client, LAUNCH_TIMEOUT)
-        .map(|_| ())
-        .map_err(|why| Exit::connect(format!("after setup installed the app: {why}")))
 }
 
 fn adb(serial: &Option<String>, args: &[&str]) -> Vec<String> {

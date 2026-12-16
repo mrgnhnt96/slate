@@ -25,7 +25,7 @@ use super::{Applied, Environment, NotApplied, Permission, Record, Reinstall, Sta
 use crate::client::{Client, Failure};
 use crate::connect::{Connection, Link, Tools};
 use crate::report::Exit;
-use crate::touch::tap_os_any;
+use crate::touch::{Touch, tap_os_any};
 
 /// What the record says of a state the Mac doesn't read back.
 const NOT_READ: &str = "not read";
@@ -33,6 +33,9 @@ const NOT_READ: &str = "not read";
 const REQUEST_TIMEOUT: u64 = 20_000;
 /// How long Slate waits for the prompt to show.
 const PROMPT_TIMEOUT: u64 = 15_000;
+/// The button of the intro iOS 18 shows before an app's first photos
+/// prompt ("Privacy for Your Photos"), with the prompt behind it.
+pub const PHOTOS_INTRO: &str = "Continue";
 /// How long the app has to serve again after setup relaunches it.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -71,9 +74,14 @@ pub enum Target {
         device: String,
         bundle: String,
     },
-    /// A real iPhone: no OS tool, so only a prompt the app shows moves a
-    /// permission, answered with `tap_os` over the accessibility daemon.
-    Iphone,
+    /// A real iPhone: no OS tool to reset a permission. `device_port` is
+    /// the port the app serves on in the phone, which a launch gives it:
+    /// `None` on a connection saved before Slate kept it.
+    Iphone {
+        udid: String,
+        bundle: String,
+        device_port: Option<u16>,
+    },
     Mac {
         bundle: String,
     },
@@ -96,7 +104,9 @@ impl Target {
             Link::Simulator { device, bundle, .. } => {
                 Target::Simulator { device: device.clone(), bundle: bundle.clone() }
             }
-            Link::Ios { .. } => Target::Iphone,
+            Link::Ios { udid, bundle, device_port, .. } => {
+                Target::Iphone { udid: udid.clone(), bundle: bundle.clone(), device_port: *device_port }
+            }
             Link::Mac { .. } => Target::Mac { bundle: app.to_owned() },
         })
     }
@@ -356,7 +366,7 @@ fn route(target: &Target, permission: Permission, wanted: State, is: &Is, grant:
             }
             Route::Move { reset, then: forward(wanted) }
         }
-        Target::Iphone => {
+        Target::Iphone { .. } => {
             if reset {
                 return Route::Reinstall("a real iPhone has no tool to reset it".into());
             }
@@ -482,7 +492,7 @@ pub fn reset_commands(target: &Target, permission: Permission, then: Then, read:
                 commands.push(("tccutil", strings(&["reset", service, bundle])));
             }
         }
-        Target::Iphone => {}
+        Target::Iphone { .. } => {}
     }
     commands
 }
@@ -495,7 +505,7 @@ fn reset_how(target: &Target, then: Then) -> &'static str {
         (Target::Android { .. }, _) => "pm revoke",
         (Target::Simulator { .. }, _) => "simctl privacy reset",
         (Target::Mac { .. }, _) => "tccutil reset",
-        (Target::Iphone, _) => "",
+        (Target::Iphone { .. }, _) => "",
     }
 }
 
@@ -672,12 +682,15 @@ impl Setup<'_> {
         let Some(touch) = self.client.touch() else {
             return Err("slate can't answer the OS's prompt on this device".into());
         };
+        // The first read starts the touches (WebDriverAgent takes seconds,
+        // more when it's first built): start them before the app's request,
+        // whose timeout would run out waiting for them.
+        touch.elements().map_err(|why| format!("answering the prompt: {}: {why}", touch.name()))?;
         let asking = {
             let client = self.client.clone();
             thread::spawn(move || client.request_permission(&body))
         };
-        let tapped = tap_os_any(touch, labels(&self.target, permission, answer), PROMPT_TIMEOUT, self.settle)
-            .map_err(|problem| format!("answering the prompt: {}", problem.message));
+        let tapped = answer_prompt(touch, &self.target, permission, answer, PROMPT_TIMEOUT, self.settle);
         if answer == Answer::Limit
             && let Ok(label) = &tapped
         {
@@ -702,14 +715,15 @@ impl Setup<'_> {
         let (program, args) = match &self.target {
             Target::Android { serial, package, .. } => ("adb", adb(serial, &["shell", "am", "force-stop", package])),
             Target::Simulator { device, bundle } => ("xcrun", strings(&["simctl", "terminate", device, bundle])),
-            Target::Iphone | Target::Mac { .. } => return,
+            Target::Iphone { .. } | Target::Mac { .. } => return,
         };
         let _ = self.tools.run(program, &args, &[]);
     }
 
     /// Launches the app again with the connection's token (and, on the
-    /// simulator, port), and waits for its server. Android's port forward
-    /// outlives the app.
+    /// simulator, the Mac port; on a real iPhone, the phone's), stopping it
+    /// first where it runs, and waits for its server. Android's port forward
+    /// and iproxy outlive the app.
     pub(super) fn launch(&mut self) -> Result<(), Exit> {
         match &self.target {
             Target::Android { serial, package, .. } => {
@@ -758,12 +772,62 @@ impl Setup<'_> {
                     .run("xcrun", &strings(&["simctl", "launch", "--terminate-running-process", device, bundle]), &env)
                     .map_err(Exit::connect)?;
             }
-            Target::Iphone | Target::Mac { .. } => return Ok(()),
+            Target::Iphone { udid, bundle, device_port } => {
+                let Some(device_port) = device_port else {
+                    return Err(Exit::connect(
+                        "the connection doesn't say which port the app serves on the phone, so setup can't launch \
+                         it again: slate connect again",
+                    ));
+                };
+                let env = json!({ ENV_TOKEN: self.token, ENV_PORT: device_port.to_string() }).to_string();
+                let args = strings(&[
+                    "devicectl",
+                    "device",
+                    "process",
+                    "launch",
+                    "--device",
+                    udid,
+                    "--terminate-existing",
+                    "-e",
+                    &env,
+                    bundle,
+                ]);
+                self.tools
+                    .run("xcrun", &args, &[])
+                    .map_err(|why| Exit::connect(format!("launching {bundle}: {why}")))?;
+            }
+            Target::Mac { .. } => return Ok(()),
         }
         crate::connect::wait_for_info(self.client, LAUNCH_TIMEOUT)
             .map(|_| ())
             .map_err(|why| Exit::connect(format!("after setup relaunched the app: {why}")))
     }
+}
+
+/// Taps the button of `permission`'s prompt on `target` that gives
+/// `answer`, waiting up to `timeout` milliseconds for each screen, and
+/// gives the label tapped. On iOS 18 the first photos prompt comes behind
+/// an intro, whose [`PHOTOS_INTRO`] is tapped first.
+pub fn answer_prompt(
+    touch: &dyn Touch,
+    target: &Target,
+    permission: Permission,
+    answer: Answer,
+    timeout: u64,
+    settle: Duration,
+) -> Result<String, String> {
+    let wanted = labels(target, permission, answer);
+    let answering = |problem: crate::report::Problem| format!("answering the prompt: {}", problem.message);
+    if permission != Permission::Photos || matches!(target, Target::Android { .. } | Target::Mac { .. }) {
+        return tap_os_any(touch, wanted, timeout, settle).map_err(answering);
+    }
+    let or_intro: Vec<&str> = wanted.iter().copied().chain([PHOTOS_INTRO]).collect();
+    let label = tap_os_any(touch, &or_intro, timeout, settle).map_err(answering)?;
+    if label != PHOTOS_INTRO {
+        return Ok(label);
+    }
+    let label = tap_os_any(touch, wanted, timeout, settle).map_err(answering)?;
+    Ok(format!("{PHOTOS_INTRO} on the photos intro, then {label}"))
 }
 
 fn asked(failure: Failure) -> String {
@@ -795,11 +859,6 @@ pub fn ensure(env: &Environment, connection: &Connection, path: &std::path::Path
         port: connection.port,
         settle: slate::steps::OS_SETTLE,
     };
-    if ready.installed {
-        // Installing over the app stops it.
-        let device_port = super::reinstall::device_port(&connection.link, "installing the build")?;
-        super::reinstall::launch(&mut setup, &connection.link, device_port)?;
-    }
     let keep = super::reinstall::keep_dir(path);
     let record = super::reinstall::permissions(&mut setup, base, ready.installed, &connection.link, &keep)?;
     record.write(path).map_err(Exit::config)?;

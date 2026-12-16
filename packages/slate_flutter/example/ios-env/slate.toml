@@ -1,0 +1,91 @@
+# Environments for the slate_flutter example on a real iPhone (iOS 17 or
+# later, for the OS's touches): each sets the example's permissions before
+# the first test of permissions.slate. Build the release app and copy it
+# where the envs name it, from the example's folder:
+#
+#   flutter build ios --release
+#   mkdir -p build/ios/env-b1 && ditto build/ios/iphoneos/Runner.app build/ios/env-b1/Runner.app
+#   flutter build ios --release --build-number 2
+#   mkdir -p build/ios/env-b2 && ditto build/ios/iphoneos/Runner.app build/ios/env-b2/Runner.app
+#
+# Put the phone's UDID (xcrun devicectl list devices) in slate.local.toml,
+# for each env below but other-phone:
+#
+#   [env.start]
+#   device = { ios = "<udid>" }
+#
+#   slate connect --ios dev.slate.slateFlutterExample --udid <udid> --as iphone
+#   slate drive --env start --to iphone --steps permissions.slate --out run
+#
+# A real iPhone has no tool to take a permission back to not-asked, so the
+# app's own request reaches each state from a fresh install, and Slate taps
+# the prompt; changing an answered permission takes a reinstall, which needs
+# build and reinstall = "if-needed".
+
+# Camera allowed and photos refused through the app's requests and the
+# prompts, and notifications provisional, which shows no prompt. From a
+# fresh install; a second run changes nothing.
+[env.start]
+device = { ios = "00000000-0000000000000000" }
+app = "dev.slate.slateFlutterExample"
+build = "../build/ios/env-b1/Runner.app"
+permissions = { camera = "granted", notifications = "provisional", photos = "denied" }
+provides = ["camera-granted"]
+
+# start's, on build 2: installed over the app, keeping its permissions.
+[env.rebuilt]
+device = { ios = "00000000-0000000000000000" }
+app = "dev.slate.slateFlutterExample"
+build = "../build/ios/env-b2/Runner.app"
+permissions = { camera = "granted", notifications = "provisional", photos = "denied" }
+provides = ["camera-granted"]
+
+# Camera changed from rebuilt's, on its build 2: the phone can't take it
+# back, so with reinstall never setup stops before the first test, naming
+# it. (Build 1 over build 2 would stop first, as a downgrade.)
+[env.camera-denied]
+device = { ios = "00000000-0000000000000000" }
+app = "dev.slate.slateFlutterExample"
+build = "../build/ios/env-b2/Runner.app"
+permissions = { camera = "denied", notifications = "provisional", photos = "denied" }
+provides = ["camera-denied"]
+
+# The same, allowed to reinstall: one reinstall, then every state again.
+[env.camera-denied-reinstall]
+device = { ios = "00000000-0000000000000000" }
+app = "dev.slate.slateFlutterExample"
+build = "../build/ios/env-b2/Runner.app"
+permissions = { camera = "denied", notifications = "provisional", photos = "denied" }
+reinstall = "if-needed"
+provides = ["camera-denied"]
+
+# Photos limited: "Limit Access…" in the prompt, then the picker closed by
+# relaunching the app.
+[env.limited]
+device = { ios = "00000000-0000000000000000" }
+app = "dev.slate.slateFlutterExample"
+build = "../build/ios/env-b2/Runner.app"
+permissions = { camera = "denied", notifications = "provisional", photos = "limited" }
+reinstall = "if-needed"
+provides = ["photos-limited"]
+
+# Nothing asked: the phone can't take an answer back, so setup reinstalls,
+# which is also the fresh install the last test needs.
+[env.fresh]
+device = { ios = "00000000-0000000000000000" }
+app = "dev.slate.slateFlutterExample"
+build = "../build/ios/env-b2/Runner.app"
+permissions = { camera = "not-asked", notifications = "not-asked", photos = "not-asked" }
+reinstall = "if-needed"
+provides = ["fresh-install"]
+
+# The microphone, which the app doesn't declare: refused with the key to add.
+[env.microphone]
+device = { ios = "00000000-0000000000000000" }
+app = "dev.slate.slateFlutterExample"
+permissions = { microphone = "granted" }
+
+# Another phone than the connection's: stops before anything plays.
+[env.other-phone]
+device = { ios = "00008140-000000000000001C" }
+app = "dev.slate.slateFlutterExample"
