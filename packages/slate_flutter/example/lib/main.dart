@@ -1,12 +1,12 @@
+import 'package:clock/clock.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:slate_flutter/slate_flutter.dart';
 
-void main() {
-  SlateServer.start();
-  runApp(const ExampleApp());
-}
+/// Runs the app in the time and look slate launched it with, and takes
+/// the accent too: see docs/time-and-look.md.
+void main() => SlateServer.runApp(const ExampleApp(), accent: true);
 
 /// A screen with one of each kind of node slate drives: a button, a
 /// disabled one, a long press, a text field, a switch, a slider and a long
@@ -16,13 +16,28 @@ void main() {
 /// with a tell a person can see: a row taps selected and fills, "More"
 /// expands and flips its arrow, "Reset" is disabled and dimmed until there's
 /// a count, and the code field is invalid, with a red border, while it has
-/// anything but digits.
+/// anything but digits. It follows the launch's appearance, accent, text
+/// size and language (English or German), and shows the date and time from
+/// `clock`, so a launch with a fixed time shows that time.
 class ExampleApp extends StatelessWidget {
   const ExampleApp({super.key});
 
   @override
   Widget build(BuildContext context) {
-    return const MaterialApp(title: 'Slate example', home: ExampleScreen());
+    final seed = SlateServer.look.accent ?? Colors.indigo;
+    return MaterialApp(
+      title: 'Slate example',
+      theme: ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: seed)),
+      darkTheme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: seed,
+          brightness: Brightness.dark,
+        ),
+      ),
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      supportedLocales: const [Locale('en'), Locale('de')],
+      home: const ExampleScreen(),
+    );
   }
 }
 
@@ -44,6 +59,15 @@ class _ExampleScreenState extends State<ExampleScreen> {
   String _code = '';
 
   bool get _codeOk => RegExp(r'^\d*$').hasMatch(_code);
+
+  /// Today's date and time in the app's language, from `clock`, which
+  /// stays on the time slate launched the app with.
+  String _today(BuildContext context) {
+    final now = clock.now();
+    final words = MaterialLocalizations.of(context);
+    final time = words.formatTimeOfDay(TimeOfDay.fromDateTime(now));
+    return '${words.formatFullDate(now)}, $time';
+  }
 
   /// Asks the OS for a runtime permission (notifications, or the camera on
   /// Android before 13): it shows its own prompt, which the app's tree
@@ -73,6 +97,7 @@ class _ExampleScreenState extends State<ExampleScreen> {
       ),
       body: Column(
         children: [
+          Semantics(identifier: 'today', child: Text(_today(context))),
           Semantics(identifier: 'count', child: Text('Count: $_count')),
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
