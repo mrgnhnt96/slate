@@ -6,7 +6,8 @@
 //! node on the Mac and sends its `ref`, and waits on one by watching the
 //! tree's `rev`. Checks don't either: an `expect` reads the tree once and an
 //! `until` with a condition reads it each time it changes, checking it on
-//! the Mac ([`slate::check`]).
+//! the Mac ([`slate::check`]). A `shows` also reads a fresh `GET /shot`
+//! with Vision on the Mac ([`crate::drawn`]), each time it looks.
 //!
 //! A server that scrolls only a node a page at a time (`scroll_node` and
 //! `show` in `GET /info`, as slate_flutter does) gets a scroll step as pages,
@@ -23,7 +24,7 @@ use slate::steps::{Edge, POLL, Place, Scroll, Step, Until};
 use slate::tree::{Node, Target, Tree};
 use slate::wire::Info;
 
-use crate::client::{Client, Failure};
+use crate::client::{Client, Failure, Png};
 use crate::connect::{Connection, connections_dir};
 use crate::report::{Exit, Problem, SavedKind};
 use crate::shoot::to_points;
@@ -168,6 +169,9 @@ fn gesture(client: &Client, info: &Info, step: &Step, body: &Value) -> Result<()
 /// checked on the Mac against `GET /tree`, again each time the tree changes
 /// and at least every [`POLL`].
 pub fn until(client: &Client, until: &Until) -> Result<(), Problem> {
+    if until.check().reads_screen() {
+        return until_drawn(client, until);
+    }
     if until.condition == Condition::Exists && !matches!(until.node, Target::Select(_)) {
         let body = json!({ "node": until.node, "timeout": until.timeout });
         return match client.wait(&body) {
@@ -200,19 +204,49 @@ pub fn until(client: &Client, until: &Until) -> Result<(), Problem> {
     }
 }
 
-/// Checks a node once, against the tree as the server reads it now.
-pub fn expect(client: &Client, check: &Check) -> Result<(), Problem> {
-    check.evaluate(&client.tree()?.tree()).map_err(|miss| Problem::failure(miss.to_string()))
+/// Waits for a `shows`: reads the tree and a fresh shot every [`POLL`],
+/// since what's drawn can change with the tree the same.
+fn until_drawn(client: &Client, until: &Until) -> Result<(), Problem> {
+    let deadline = Instant::now() + Duration::from_millis(until.timeout);
+    let check = until.check();
+    loop {
+        let Err(miss) = look(client, &check)? else {
+            return Ok(());
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Problem::failure(miss.after(until.timeout)));
+        }
+        std::thread::sleep(left.min(POLL));
+    }
 }
 
-/// `GET /shot`, scaled from device pixels to points.
-pub fn shot(client: &Client) -> Result<RgbaImage, Problem> {
-    let png = client.shot().map_err(|failure| match failure.code() {
+/// Checks a node once, against the tree as the server reads it now.
+pub fn expect(client: &Client, check: &Check) -> Result<(), Problem> {
+    look(client, check)?.map_err(|miss| Problem::failure(miss.to_string()))
+}
+
+/// Whether `check` holds now: the tree as the server reads it, and for a
+/// `shows`, the text Vision reads in the node's area of a fresh shot. A
+/// shot that can't be taken or read is an error, not a miss.
+pub fn look(client: &Client, check: &Check) -> Result<Result<(), Miss>, Problem> {
+    let tree = client.tree()?.tree();
+    check.evaluate_with(&tree, |node| crate::drawn::read(&png(client)?, &node.frame))
+}
+
+/// `GET /shot`, as the server sends it.
+fn png(client: &Client) -> Result<Png, Problem> {
+    client.shot().map_err(|failure| match failure.code() {
         Some("unsupported") => Problem::error(format!(
             "{failure}: the app can't take its own shot; a GPUI app needs slate's render feature"
         )),
         _ => Problem::from(failure),
-    })?;
+    })
+}
+
+/// `GET /shot`, scaled from device pixels to points.
+pub fn shot(client: &Client) -> Result<RgbaImage, Problem> {
+    let png = png(client)?;
     let image = image::load_from_memory(&png.bytes)
         .map_err(|error| Problem::error(format!("the shot isn't a PNG: {error}")))?;
     let image = image.into_rgba8();
