@@ -281,6 +281,7 @@ impl Injector {
             warm: None,
             stop: Some(stop_command(serial, port, &name)),
             by: Some("adb".into()),
+            part_of: None,
         });
         match connect(port, &log) {
             Ok((reader, writer)) => Ok(Self { reader, writer, port, pid, listed, log }),

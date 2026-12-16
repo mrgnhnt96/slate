@@ -24,7 +24,12 @@
 #    "touch": "hid", "ios": "27.3", "name": "Morgans iPhone", "pid": 123}
 #
 # with the screen's size in points, upright, how SpringBoard is turned and
-# what touches it, "hid" or "wda"; or why it couldn't start,
+# what touches it, "hid" or "wda". Through WebDriverAgent it also says the
+# xcodebuild that runs it, "runner": {"pid": 456, "started": 1765900000,
+# "command": [...]} (started in seconds since 1970), which slate lists with
+# its processes as part of this worker: it runs in a process group of its
+# own, so a worker that's killed outright leaves it, and the next slate
+# command stops it. Or why it couldn't start,
 # {"error": "...", "ios": ..., "name": ...}, with "mount": true when the
 # disk image isn't mounted, or "wda": true when the phone needs
 # WebDriverAgent and slate hasn't built it for this phone (in
@@ -766,10 +771,12 @@ class Wda:
     service: xcodebuild runs it from the build slate made for this phone,
     and its HTTP server is reached through the phone's tunnel."""
 
-    def __init__(self, rsd, process, log_path):
+    def __init__(self, rsd, process, log_path, command, started):
         self.rsd = rsd
         self.process = process
         self.log_path = log_path
+        self.command = command
+        self.started = started
         self.session = None
 
     @staticmethod
@@ -786,14 +793,18 @@ class Wda:
     async def start(cls, rsd, udid, xctestrun):
         folder = os.path.dirname(os.path.dirname(os.path.dirname(xctestrun)))
         log_path = os.path.join(folder, "run.log")
+        command = [
+            "xcodebuild", "test-without-building", "-xctestrun", xctestrun,
+            "-destination", f"id={udid}", "-derivedDataPath", os.path.join(folder, "run"),
+        ]
+        started = int(time.time())
         with open(log_path, "w") as out:
             process = await asyncio.create_subprocess_exec(
-                "xcodebuild", "test-without-building", "-xctestrun", xctestrun,
-                "-destination", f"id={udid}", "-derivedDataPath", os.path.join(folder, "run"),
+                *command,
                 stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
             )
-        wda = cls(rsd, process, log_path)
+        wda = cls(rsd, process, log_path, command, started)
         log(f"WebDriverAgent starting: xcodebuild {process.pid}")
         try:
             await wda.ready()
@@ -998,8 +1009,11 @@ class Phone:
             orientation = await self.orientation()
         except Exception as error:
             return {"error": f"{type(error).__name__}: {error}", **about}
-        touch = "wda" if self.wda else "hid"
-        return {"ready": True, "width": width, "height": height, "orientation": orientation, "touch": touch, **about}
+        ready = {"ready": True, "width": width, "height": height, "orientation": orientation, **about}
+        if self.wda is None:
+            return {**ready, "touch": "hid"}
+        runner = {"pid": self.wda.process.pid, "started": self.wda.started, "command": self.wda.command}
+        return {**ready, "touch": "wda", "runner": runner}
 
     async def orientation(self):
         # One SpringBoard connection for every request: a new one costs
