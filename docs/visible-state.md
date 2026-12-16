@@ -58,6 +58,8 @@ A check written in a JSON steps file is always on a node, so the rule never fire
 
 ## Checking a script value with assume
 
+Not built yet: see [Where it stands](#where-it-stands).
+
 `assume` checks a script value: that a fixture loaded, that the server answered, that a command worked. It takes any condition `expect` takes on values (`==`, `!=`, `>`, `<`, `>=`, `<=`, `between … and …`, `contains`, `starts with`, `matches /re/`, `is empty`, each also after `not`):
 
 ```text
@@ -107,6 +109,8 @@ GPUI's `div` (gpui-fast 0.1.11) has builders only for `selected`, `expanded` and
 
 ## A state change has to show
 
+Not built yet: see [Where it stands](#where-it-stands).
+
 An `expect <node> is <state>`, or `is not <state>`, after the step that changed that state fails when the node's area looks the same as it did before that step. The tree saying it changed isn't enough: a person has to be able to see it.
 
 ```text
@@ -129,7 +133,7 @@ How the check works:
 1. Slate takes a shot of the window just before each step that acts on the app, and keeps the tree from that moment. A step acts when it sends input or changes the app: any `click`, `hover`, `unhover`, `move to`, `long press`, `tap`, `press`, `type`, `set`, `clear`, `focus`, `choose`, `scroll`, `drag`, `drop`, `menu`, `resize`, `back`, `home` or `tap os`. `wait`, `wait for`, `expect`, `assume`, `shot`, `tree`, `menus`, `compare`, `record`, `stop record`, `let`, `log` and `save` don't act. For a step that moves the pointer, the shot is taken once the pointer is over its place and before the button goes down, so the hover the step leaves doesn't count as the change.
 2. When the expect runs, Slate finds the step that last changed the state it names on that node: the latest acting step whose tree before had the node with another value of that state. It finds the node in that tree with the expect's own selector.
 3. It crops the node's frame from that step's shot and from a fresh one, each at the node's frame at the time, so a node that moved is still compared with itself.
-4. The area changed when the two crops differ in size, or any pixel differs by more than 8 of 255 in red, green, blue or alpha, as `compare`'s default `tolerance` counts it. Changed, the expect passes; the same, it fails.
+4. The area changed when the two crops differ in size, or any pixel differs by more than 8 of 255 in red, green, blue or alpha, the same step `compare`'s default `tolerance` allows. Unlike `compare`, it counts pixels that are fully transparent in either crop, so a mark drawn where nothing was counts as a change. Changed, the expect passes; the same, it fails.
 
 The check is loose on purpose. It asks whether the area changed, not whether it changed to the right look: there's no per-state appearance to match, and no baseline. It catches a state with no tell at all. A wrong tell, such as a highlight on the wrong row's neighbour, is [`compare`](../README.md#screenshot-baselines)'s job. Anything else that changes the area in the same step also counts as the change: a caret blinking, an animation, a second state changing with it.
 
@@ -160,6 +164,8 @@ Only `is <state>` and `is not <state>` take this check. A selector that filters 
 
 ## Reading the drawn text with shows
 
+Not built yet: see [Where it stands](#where-it-stands).
+
 `expect <node> shows "text"` reads the text drawn in the node's area, not the text the tree gives it:
 
 ```text
@@ -185,6 +191,8 @@ Reading the screen is slow next to reading the tree, so it runs only when a test
 A change on screen with no change in the tree is never checked and never fails a test. Hover, animation, a chart redrawing, a blinking caret: Slate looks at pixels only to back a state the tree reports, to tell whether a node is [visible](#visible), and for `shows` and `compare`. To check a whole look, against a picture you approved, use [`compare`](../README.md#screenshot-baselines).
 
 ## The run report
+
+Not built yet: see [Where it stands](#where-it-stands).
 
 `report.html` and `report.json` list, under each acting step, the states it changed on each node, from the trees before and after it: `row-3 selected false → true`, `#save disabled true → false`. Beside each change are crops of the node before and after the step, side by side. A state expect that failed marks its pair, and one that checked the tree only says **tree only**.
 
