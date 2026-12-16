@@ -676,11 +676,11 @@ test "allows notifications" @phone {
 }
 ```
 
-- Slate reads what the OS shows: `uiautomator dump` on Android (each node's `text` and `content-desc`, bounds in pixels), the companion's accessibility read on the simulator, what `idb ui describe-all --json` prints (each element's `AXLabel`, frame in points).
+- Slate reads what the OS shows: `uiautomator dump` on Android (each node's `text` and `content-desc`, bounds in pixels), the companion's accessibility read on the simulator, what `idb ui describe-all --json` prints (each element's `AXLabel`, frame in points), and on a real iPhone the phone's accessibility daemon from iOS 27, or WebDriverAgent's read of the screen below it ([above](#a-real-iphone)).
 - The label matches whole, in any case, with runs of spaces as one and `’` as `'`: `"allow"` finds `ALLOW`, and `"Allow"` never finds `Don't Allow`.
 - It looks again every 100 ms until the label shows, for up to `within` (10 s by default). Once it shows, slate waits 1 s for the prompt to finish sliding in and reads the screen again before it taps, since a tap on a prompt still moving can miss it.
 - When the label doesn't show in time, the test fails and says what the OS shows instead: `the OS showed nothing labelled "Allow" within 10s; it shows "Deny", "ALLOW"…`.
-- The OS asks for a permission once. To be asked again, install the app afresh (both), or revoke it on Android: `adb shell pm revoke <package> android.permission.CAMERA`.
+- The OS asks for a permission once. To be asked again, install the app afresh (on Android, the simulator or a real iPhone), or revoke it on Android: `adb shell pm revoke <package> android.permission.CAMERA`.
 
 `packages/slate_flutter/example/os-dialog.slate` taps the example's "Ask permission" button and the prompt's Allow: for notifications on iOS and from Android 13, and for the camera on Android before 13, which shows no notification prompt.
 

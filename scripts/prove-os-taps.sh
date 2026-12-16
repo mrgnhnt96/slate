@@ -22,8 +22,7 @@
 #   - a permission prompt the OS draws over the app, which the app's tree
 #     never has, is found by its label and its Allow tapped (`tap os
 #     "Allow"`, packages/slate_flutter/example/os-dialog.slate), and the OS
-#     then holds the permission as granted. Not on a real iPhone: slate
-#     can't read its screen yet.
+#     then holds the permission as granted.
 #
 # The example is installed afresh on each device, so the OS asks again.
 #
@@ -250,6 +249,11 @@ print(d["deviceProperties"]["name"] + ", iOS " + d["deviceProperties"]["osVersio
   # Taps, long presses and swipes, on a fresh launch.
   "$slate" connect --ios "$bundle" --udid "$iphone_udid" --as iphone > /dev/null
   os_taps iphone
+
+  # The notification prompt, which only the OS's screen has, read through
+  # the phone's accessibility daemon. The app says Permission: granted only
+  # when iOS answers that it was allowed.
+  os_dialog iphone
 
   # Back: a tap like a finger opens the details page, and Back, a swipe in
   # from the left edge, goes back from it.
