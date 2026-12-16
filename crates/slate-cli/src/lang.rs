@@ -195,6 +195,7 @@ fn item(action: Action) -> Item {
             }),
         },
         Action::StopRecord(name) => Item::StopRecord(name),
+        Action::Settle(on) => Item::Settle(on),
         Action::Value(eval) => Item::Value(eval),
         Action::Call(call) => Item::Call { name: call.name, args: call.args, code: call.code, bind: call.bind },
         Action::Block(block) => Item::Block { flow: block.flow, code: block.code, lines: lines(block.lines) },

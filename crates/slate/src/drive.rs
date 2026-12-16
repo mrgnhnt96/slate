@@ -89,12 +89,23 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
             break;
         }
         drive.played += 1;
-        // Time for the app to handle the step (focus listeners, spawned
-        // tasks, a resize), then a frame, so the next click hits what changed.
-        cx.background_executor().timer(SETTLE).await;
-        crate::app::present(handle, cx);
+        settle(handle, step, cx).await;
     }
     drive
+}
+
+/// Time for the app to handle a step (focus listeners, spawned tasks, a
+/// resize), then a frame, so the next click hits what changed. After a step
+/// that acts that's until the window is idle, for at most
+/// [`steps::SETTLE_TIMEOUT`]: then the next step plays anyway, as it does
+/// after [`SETTLE`] when the window can't be read.
+async fn settle(handle: AnyWindowHandle, step: &Step, cx: &mut AsyncApp) {
+    // A run-out counts as settled: it waited its while.
+    let waited = step.acts() && wait_for_idle(handle, steps::SETTLE_TIMEOUT, cx).await.is_ok();
+    if !waited {
+        cx.background_executor().timer(SETTLE).await;
+    }
+    crate::app::present(handle, cx);
 }
 
 /// Plays a step that does something to the app, the ones an in-app server

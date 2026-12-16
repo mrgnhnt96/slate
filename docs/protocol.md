@@ -616,6 +616,8 @@ Steps files stay as they are. `slate drive` launches the app with a token, a por
 | `accessibility` | `GET /tree`, `GET /shot` and `POST /act` with `{"key": "tab"}` and `{"focus": …}`, checked on the computer ([accessibility checks](accessibility-checks.md)) |
 | `back`, `home`, `tap_os`, and a step with `"os": true` | Never the server: [touches the OS sends](#touches-the-os-sends) |
 
+After a step that goes to `POST /act`, or a touch the OS sends, `slate` sends `POST /wait` with `{"idle": true, "timeout": 2000}` before the next step, when `GET /info` says `"idle": true`: [settle after every step](../README.md#settle-after-every-step). The timeout is `[timeouts] settle` in slate.toml, and no longer than what's left of the test's own timeout. A `408 timeout` there doesn't fail the step; it becomes a warning on the test naming the steps and what was still busy, and the time spent waiting is the step's `settle_ms` in the report. `[run] settle = false`, or `settle off` in a test, leaves the wait out.
+
 When the steps are done or one fails, `slate` writes the [run report](../README.md#run-reports) and stops the app.
 
 `slate drive -- <app>` sets `SLATE_STEPS` and `SLATE_OUT` too, and plays over the server only when the steps file has no selector in a scroll's `until` or a choose's `option`. An app launched with `SLATE_TOKEN` that serves skips `SLATE_STEPS`; one that doesn't serve, a release build or one built with an older `slate`, plays the steps itself as before. `slate` drives whichever answers first, and a test the app played itself says in the report that it has no step times or failure shot, and no recording.

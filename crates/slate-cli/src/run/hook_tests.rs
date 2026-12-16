@@ -192,6 +192,7 @@ fn played_on(workers: &[Worker], tests: &[Test]) -> Vec<TestReport> {
         walk: None,
         seed: 0,
         secrets: Vec::new(),
+        settle: None,
     };
     let reporter = |output| Reporter::new(Format::Json, output);
     play_all(workers, tests, out.path(), &options, &reporter, || Output::Held(Vec::new()))

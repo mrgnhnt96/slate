@@ -63,6 +63,8 @@ const WORDS: &[&str] = &[
     "record",
     "as",
     "stop",
+    "settle",
+    "off",
     "with",
     "at",
     "timeout",

@@ -200,6 +200,7 @@ mod tests {
             walk: None,
             seed: 0,
             secrets: Vec::new(),
+            settle: None,
         };
         let mut reporter = Reporter::new(crate::report::Format::Ndjson, Vec::new());
         let client = Client::new(fake.port, "t");

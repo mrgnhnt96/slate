@@ -152,7 +152,7 @@ impl Judge<'_> {
                 self.holes.truncate(outer);
                 return returned;
             }
-            Action::Step(_) | Action::Record { .. } | Action::StopRecord(_) => {}
+            Action::Step(_) | Action::Record { .. } | Action::StopRecord(_) | Action::Settle(_) => {}
         }
         Origin::script()
     }

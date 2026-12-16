@@ -25,6 +25,7 @@
 //! launch = 30000       # for the app's server to answer
 //! wait = 1000          # from the app answering to the first step
 //! test = 30000
+//! settle = 2000        # for the app to be idle after a step that acts
 //!
 //! [seed]
 //! dir = "fixtures/data"
@@ -35,6 +36,7 @@
 //! record = false
 //! video = "auto"       # auto, gif or mp4
 //! parallel = 2
+//! settle = true        # wait for the app to be idle after each step that acts
 //!
 //! [vars.password]
 //! description = "The test account's password"
@@ -121,6 +123,8 @@ pub struct Timeouts {
     pub launch: Option<u64>,
     pub wait: Option<u64>,
     pub test: Option<u64>,
+    /// The most a step that acts waits for the app to be idle after it.
+    pub settle: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -148,6 +152,8 @@ pub struct RunFile {
     pub record: Option<bool>,
     pub video: Option<String>,
     pub parallel: Option<usize>,
+    /// Whether a step that acts waits for the app to be idle after it.
+    pub settle: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -404,6 +410,11 @@ pub struct Settings {
     pub record: Set<bool>,
     pub video: Set<String>,
     pub parallel: Set<usize>,
+    /// Whether a step that acts waits for the app to be idle after it: a
+    /// test's `settle off` line turns it off for the rest of that test.
+    pub settle: Set<bool>,
+    /// The most milliseconds it waits.
+    pub settle_timeout: Set<u64>,
     pub vars: Vars,
     /// The environment `--env` names.
     pub env: Option<Environment>,
@@ -457,6 +468,8 @@ impl Sources<'_> {
             record: self.pick(flags.record, |file| file.run.record, false),
             video: self.pick(flags.video.clone(), |file| file.run.video.clone(), "auto".into()),
             parallel,
+            settle: self.pick(None, |file| file.run.settle, true),
+            settle_timeout: self.pick(None, |file| file.timeouts.settle, slate::steps::SETTLE_TIMEOUT),
             vars: self.vars(&flags.vars)?,
             env: self.environment(flags.env.as_deref())?,
             files: self.layers().map(|layer| layer.path.clone()).collect(),
@@ -872,6 +885,8 @@ pub fn describe(settings: &Settings) -> String {
     line("record", settings.record.value.to_string(), &settings.record.from);
     line("video", settings.video.value.clone(), &settings.video.from);
     line("parallel", settings.parallel.value.to_string(), &settings.parallel.from);
+    line("settle", settings.settle.value.to_string(), &settings.settle.from);
+    line("settle for", format!("{} ms", settings.settle_timeout.value), &settings.settle_timeout.from);
     if let Some(env) = &settings.env {
         lines.push(env.describe());
     }
@@ -965,6 +980,27 @@ mod tests {
         assert_eq!((settings.launch.value, settings.wait.value, settings.test.value), (9000, 1000, 30_000));
         assert_eq!(settings.wait.from, Source::Default);
         assert_eq!((settings.shots.value.as_str(), settings.parallel.value), ("every", 3));
+    }
+
+    #[test]
+    fn steps_settle_unless_a_file_turns_it_off() {
+        let settings = resolve(None, None, &Flags::default());
+        assert_eq!(settings.settle, Set { value: true, from: Source::Default });
+        assert_eq!(settings.settle_timeout.value, slate::steps::SETTLE_TIMEOUT);
+
+        let project = layer("/p/slate.toml", "[run]\nsettle = false\n[timeouts]\nsettle = 500");
+        let settings = resolve(Some(&project), None, &Flags::default());
+        assert_eq!(settings.settle, Set { value: false, from: Source::File("/p/slate.toml".into()) });
+        assert_eq!(settings.settle_timeout.value, 500);
+
+        let folder = layer("/p/tests/slate.toml", "[run]\nsettle = true");
+        assert!(!resolve(Some(&project), Some(&folder), &Flags::default()).settle.value, "the project wins");
+        assert!(resolve(None, Some(&folder), &Flags::default()).settle.value);
+        assert!(File::parse("[run]\nsettle = \"off\"").unwrap_err().contains("settle"));
+
+        let text = describe(&resolve(Some(&project), None, &Flags::default()));
+        assert!(text.contains("settle     false  (/p/slate.toml)"), "{text}");
+        assert!(text.contains("settle for 500 ms  (/p/slate.toml)"), "{text}");
     }
 
     #[test]

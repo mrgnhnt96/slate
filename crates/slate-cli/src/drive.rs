@@ -219,6 +219,13 @@ fn fallback_warnings(test: &Test, options: &Options) -> Vec<String> {
         let need = if missed.len() == 1 { "it needs" } else { "they need" };
         warnings.push(format!("no {}: {need} the app's server", missed.join(" or ")));
     }
+    let off = options.settle.is_none() || test.lines.iter().any(|line| matches!(line.item, Item::Settle(false)));
+    if off {
+        warnings.push(
+            "waited for the app to be idle after each step that acts all the same: settle off needs the app's server"
+                .into(),
+        );
+    }
     warnings
 }
 
@@ -347,6 +354,7 @@ mod tests {
             walk: None,
             seed: 0,
             secrets: Vec::new(),
+            settle: None,
         };
         let warnings = fallback_warnings(&test, &options);
         assert!(warnings[0].contains("the app didn't serve"), "{warnings:?}");
@@ -435,6 +443,7 @@ mod tests {
             walk: None,
             seed: 0,
             secrets: Vec::new(),
+            settle: None,
         };
         let mut reporter = Reporter::new(crate::report::Format::Text, Vec::new());
         let report = play(&args("/nonexistent/app"), &test, dir.path(), dir.path(), &options, &mut reporter);

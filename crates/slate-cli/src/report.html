@@ -63,6 +63,7 @@ th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; p
 td { padding: 5px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
 td.i, td.d, td.l { font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
 td.d { text-align: right; }
+td.d .settle { font-size: 0.85em; }
 td.s { font-family: var(--mono); word-break: break-word; }
 tr.failed td { background: var(--fail-bg); } tr.error td { background: var(--error-bg); }
 tr.skipped td.s { color: var(--muted); }
@@ -126,6 +127,12 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line); 
   function time(ms) {
     if (ms === undefined || ms === null) return "";
     return ms < 1000 ? ms + "ms" : (ms / 1000).toFixed(2) + "s";
+  }
+
+  // The time with how much of it went on waiting for the app to be idle.
+  function took(ms, settle) {
+    if (!settle) return time(ms);
+    return [time(ms), el("div", { class: "settle", title: "waiting for the app to be idle" }, time(settle) + " settling")];
   }
 
   // Saved paths are from the run folder, where this page is.
@@ -214,7 +221,7 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line); 
       el("td", {}, el("span", { class: "mark " + step.status, title: LABEL[step.status] }, MARK[step.status])),
       cell,
       el("td", { class: "l" }, source),
-      el("td", { class: "d" }, time(step.duration_ms)));
+      el("td", { class: "d" }, took(step.duration_ms, step.settle_ms)));
   }
 
   function card(test) {
@@ -235,7 +242,8 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line); 
         el("span", { class: "badge " + test.status }, LABEL[test.status]),
         el("span", { class: "name" }, test.name),
         test.file && el("span", { class: "file" }, test.file),
-        el("span", { class: "time" }, time(test.duration_ms))),
+        el("span", { class: "time" }, time(test.duration_ms),
+          test.settle_ms ? " · " + time(test.settle_ms) + " settling" : "")),
       body);
     details.dataset.status = test.status;
     details.dataset.text = [test.name, test.file, test.app, test.problem && test.problem.message,
@@ -247,7 +255,8 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line); 
 
   const summary = run.summary || {};
   document.getElementById("meta").textContent =
-    [run.started, "took " + time(run.duration_ms), run.seed != null ? "seed " + run.seed : "", run.slate]
+    [run.started, "took " + time(run.duration_ms),
+      run.settle_ms ? time(run.settle_ms) + " settling" : "", run.seed != null ? "seed " + run.seed : "", run.slate]
       .filter(Boolean).join(" · ");
   const counts = [["tests", "Tests", summary.tests], ["passed", "Passed", summary.passed],
     ["failed", "Failed", summary.failed], ["error", "Errors", summary.errors]];
