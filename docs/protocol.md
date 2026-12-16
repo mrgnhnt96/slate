@@ -309,7 +309,7 @@ A Flutter app's release build on an iPhone answers:
 | `mode` | `debug`, `profile` or `release`. |
 | `window` | Where the app's view starts on the screen (`x`, `y`) and its size (`width`, `height`), in points, and its pixels per point (`scale`). A point in the view is device pixel `(x + px) * scale` across and `(y + py) * scale` down, which is how `slate` [touches it through the OS](#touches-the-os-sends). A Flutter app asks its platform for its `FlutterView`'s place on the screen, and says `0, 0` when it can't; a GPUI app always says `0, 0`. A server that leaves out `x` and `y` means `0`. |
 | `act` | The [`POST /act`](#post-act) forms this server does, by their key. `scroll` is the wheel turn at a point and `scroll_node` the node form. A form not listed gets `501 unsupported`. |
-| `idle` | `true` when the server says when the app is idle: it answers [`GET /idle`](#get-idle) and `POST /wait` with `idle`. A server that leaves it out doesn't, and answers those with `404 no_endpoint` and `400 bad_request`. A GPUI app built with this `slate` says `true`. |
+| `idle` | `true` when the server says when the app is idle: it answers [`GET /idle`](#get-idle) and `POST /wait` with `idle`. A server that leaves it out doesn't, and answers those with `404 no_endpoint` and `400 bad_request`. A GPUI app built with this `slate` and a Flutter app with this `slate_flutter` say `true`. |
 
 ## `GET /tree`
 
@@ -353,7 +353,7 @@ A window with one button answers:
 
 ## `POST /act`
 
-Does one thing to the app, then waits 50 ms and for a frame to draw before it answers, so the next request sees the result. The body is one step in the form a steps file uses, or one of the forms new here.
+Does one thing to the app, then waits for the app before it answers, so the next request sees the result: a GPUI app 50 ms and for a frame to draw, a Flutter app for a frame to draw and then until it's [idle](#get-idle), for at most 1 s. A Flutter app that isn't idle by then still answers: the action happened, and a wait for idle is what says what's still busy. The body is one step in the form a steps file uses, or one of the forms new here.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -423,7 +423,7 @@ Waits on the server until a node shows up, goes away, the tree changes or the ap
 | `{"changed": 12}` | The tree's `rev` is no longer `12`. Answers `{"rev": 13}`. |
 | `{"idle": true}` | [`GET /idle`](#get-idle) would say `"idle": true`. Answers `{}`. Only on a server whose `GET /info` says `"idle": true`. |
 
-The node and tree forms draw a frame before each look. Each form takes an optional `"timeout"` in milliseconds, `5000` when it's left out and at most `120000`. When it runs out the answer is `408 timeout`, with the message `no node is "results" after 5000 ms` for a node, and for `idle` what was still busy at the last look: `still busy after 5000 ms: an animation is running; the app is loading the inbox`. A GPUI app looks again every 50 ms; each look takes about 40 ms more, so a wait for idle can answer up to one look after its timeout.
+The node and tree forms draw a frame before each look. Each form takes an optional `"timeout"` in milliseconds, `5000` when it's left out and at most `120000`. When it runs out the answer is `408 timeout`, with the message `no node is "results" after 5000 ms` for a node, and for `idle` what was still busy at the last look: `still busy after 5000 ms: an animation is running; the app is loading the inbox`. A GPUI app looks again every 50 ms; each look takes about 40 ms more, so a wait for idle can answer up to one look after its timeout. A Flutter app looks again every 50 ms too, and its looks take no time.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -479,6 +479,19 @@ A GPUI app answers it like this:
   The mark ends when the value is dropped. The window can be still, with nothing to draw, while a fetch is on its way; only the app knows that, so an app marks each load a test should wait for.
 
 A look takes about 40 ms. It doesn't change the app: it draws only what the app was waiting to draw.
+
+A Flutter app answers it from its scheduler, and a look draws nothing and takes no time:
+
+- **Frames.** `frame` when the scheduler has a frame scheduled or is drawing one (`SchedulerBinding.hasScheduledFrame`, `schedulerPhase`): a widget changed and the next frame hasn't drawn it yet. The device draws it at its next vsync, so the next look usually finds it gone. An app in the background draws no frames and schedules none.
+- **Animations.** `animation` when a ticker is running (`SchedulerBinding.transientCallbackCount`): an `AnimationController`, a scroll that's still moving, a progress indicator that spins until it's taken away. A ticker that `TickerMode` mutes, as on a route that's covered, doesn't count. An `animation` look doesn't say `frame` as well.
+- **Nodes.** None: Flutter has no busy flag, so no Flutter node is [`busy`](#nodes).
+- **Loading.** What the app marked with `SlateLoading` from `package:slate_flutter`, while the work runs:
+
+  ```dart
+  final messages = await SlateLoading.during('the inbox', fetchInbox());
+  ```
+
+  or, for work that ends somewhere else, `final loading = SlateLoading('the inbox');` and `loading.done()` when it's done.
 
 ## `GET /shot`
 
