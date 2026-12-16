@@ -48,15 +48,24 @@ pub struct Node {
     /// What happens when it's used (Flutter's semantics hint).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
-    /// Whether a checkbox, switch or tab is on.
+    /// Whether a checkbox, switch or radio button is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<bool>,
-    /// Whether a row, tab or item is the selected one.
+    /// Whether a row, tab or item is the chosen one of its set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<bool>,
-    /// Whether a disclosure, menu or tree row is open.
+    /// Whether a disclosure, menu, popup or tree row is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded: Option<bool>,
+    /// Whether it's loading or working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy: Option<bool>,
+    /// Whether a field's value fails its validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid: Option<bool>,
+    /// Whether it's the one you're on: the page, step or place in a set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<bool>,
     /// Where it is, in window points from the window's top left.
     pub frame: Frame,
     pub enabled: bool,
@@ -85,6 +94,53 @@ pub struct Node {
     /// read, so the app can act on it.
     #[serde(skip)]
     pub handle: usize,
+}
+
+/// A state the tree reports on each node (`docs/visible-state.md`). Every
+/// node has `disabled` (the opposite of `enabled`) and `focused`; the others
+/// only where the app gives the node that state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeState {
+    Selected,
+    Checked,
+    Expanded,
+    Disabled,
+    Focused,
+    Busy,
+    Invalid,
+    Current,
+}
+
+/// The states by name, in the order `docs/visible-state.md` lists them.
+pub const NODE_STATES: &[(&str, NodeState)] = &[
+    ("selected", NodeState::Selected),
+    ("checked", NodeState::Checked),
+    ("expanded", NodeState::Expanded),
+    ("disabled", NodeState::Disabled),
+    ("focused", NodeState::Focused),
+    ("busy", NodeState::Busy),
+    ("invalid", NodeState::Invalid),
+    ("current", NodeState::Current),
+];
+
+impl NodeState {
+    pub fn name(self) -> &'static str {
+        NODE_STATES.iter().find(|(_, state)| *state == self).map_or("", |(name, _)| name)
+    }
+
+    /// How a node that never has the state is described: `not something
+    /// that selects`.
+    pub fn absent(self) -> &'static str {
+        match self {
+            NodeState::Selected => "not something that selects",
+            NodeState::Checked => "not something that checks",
+            NodeState::Expanded => "not something that expands",
+            NodeState::Busy => "not something that reports busy",
+            NodeState::Invalid => "not something that validates",
+            NodeState::Current => "not something that can be current",
+            NodeState::Disabled | NodeState::Focused => "",
+        }
+    }
 }
 
 /// The first ref [`Tree::add_read_refs`] gives. GPUI's AccessKit ids are
@@ -461,6 +517,9 @@ fn pair(nodes: &mut [Node], keys: &[&str], record: &serde_json::Value) {
         if let Some(role) = gpui["aria"]["role"].as_str() {
             node.role = role.to_owned();
         }
+        if gpui.get("aria").is_some() {
+            add_states(node, &gpui["aria"]);
+        }
         node.view = gpui["view"].as_str().map(str::to_owned).or(node.view.take());
         node.source = gpui["source_location"].as_str().map(str::to_owned).or(node.source.take());
         let children: Vec<&str> = gpui["children"]
@@ -469,6 +528,22 @@ fn pair(nodes: &mut [Node], keys: &[&str], record: &serde_json::Value) {
             .unwrap_or_default();
         pair(&mut node.children, &children, record);
     }
+}
+
+/// The states GPUI's record gives a node, which macOS reads only in part:
+/// it says `selected` only for an item in a list that selects, never says
+/// `expanded`, and gives a tab's `selected` as its value, which reads as
+/// `checked`. The record is AccessKit's own node, so where it pairs it says
+/// which states the app set. A `Mixed` toggle is neither on nor off, so it
+/// leaves `checked` out, as a mixed checkbox in Flutter does.
+fn add_states(node: &mut Node, aria: &serde_json::Value) {
+    node.selected = aria["selected"].as_bool();
+    node.expanded = aria["expanded"].as_bool();
+    node.checked = match aria["toggled"].as_str() {
+        Some("True") => Some(true),
+        Some("False") => Some(false),
+        _ => None,
+    };
 }
 
 impl Node {
@@ -488,6 +563,27 @@ impl Node {
     /// scroll action.
     pub fn scrolls(&self) -> bool {
         scrolls(self)
+    }
+
+    /// The node's state: `None` where the app doesn't give the node it.
+    /// `disabled` and `focused` are on every node.
+    pub fn state(&self, state: NodeState) -> Option<bool> {
+        match state {
+            NodeState::Selected => self.selected,
+            NodeState::Checked => self.checked,
+            NodeState::Expanded => self.expanded,
+            NodeState::Disabled => Some(!self.enabled),
+            NodeState::Focused => Some(self.focused),
+            NodeState::Busy => self.busy,
+            NodeState::Invalid => self.invalid,
+            NodeState::Current => self.current,
+        }
+    }
+
+    /// Whether the node is in the state: `false` where the app doesn't give
+    /// it the state.
+    pub fn is(&self, state: NodeState) -> bool {
+        self.state(state) == Some(true)
     }
 
     /// Whether a step can do `action` (`press`, `focus`, `set_value`) to it.
@@ -624,6 +720,56 @@ mod tests {
         // GPUI's AccessKit id is the node's ref.
         assert_eq!(all[1].node_ref, Some(18_446_744_073_709_551_557));
         assert_eq!(all[2].node_ref, None);
+    }
+
+    #[test]
+    fn takes_the_states_from_gpuis_record() {
+        let mut tree = window();
+        let list = &mut tree.nodes[0].children[2];
+        // macOS gives a tab's selected state as its value, read as checked.
+        list.children[0].checked = Some(true);
+        list.children[0].selected = Some(false);
+        tree.add_gpui_record(
+            r#"{
+                "root": "r",
+                "nodes": {
+                    "r": {"children": ["a", "b", "c"], "aria": {"role": "Window"}},
+                    "a": {"aria": {"role": "Button"}},
+                    "b": {"aria": {"role": "Switch", "toggled": "Mixed"}},
+                    "c": {"children": ["d"], "aria": {"role": "List", "expanded": false}},
+                    "d": {"aria": {"role": "Tab", "selected": true}}
+                }
+            }"#,
+        );
+        let all = tree.all();
+        assert_eq!((all[1].selected, all[1].checked, all[1].expanded), (None, None, None));
+        assert_eq!(all[2].checked, None, "a mixed toggle is neither on nor off");
+        assert_eq!(all[3].expanded, Some(false));
+        assert_eq!((all[4].selected, all[4].checked), (Some(true), None));
+        assert!(all[4].is(NodeState::Selected) && !all[3].is(NodeState::Expanded));
+
+        let mut switch = Tree { nodes: vec![node("CheckBox", Some("dark"), None, vec![])] };
+        switch.add_gpui_record(r#"{"root": "r", "nodes": {"r": {"aria": {"role": "Switch", "toggled": "True"}}}}"#);
+        assert_eq!(switch.nodes[0].checked, Some(true));
+    }
+
+    #[test]
+    fn every_node_is_disabled_or_not_and_focused_or_not() {
+        let mut send = node("Button", Some("send"), Some("Send"), vec![]);
+        assert_eq!(send.state(NodeState::Disabled), Some(false));
+        assert_eq!(send.state(NodeState::Focused), Some(false));
+        assert_eq!(send.state(NodeState::Busy), None);
+        send.enabled = false;
+        send.busy = Some(true);
+        send.invalid = Some(false);
+        send.current = Some(true);
+        assert!(send.is(NodeState::Disabled) && send.is(NodeState::Busy) && send.is(NodeState::Current));
+        assert!(!send.is(NodeState::Invalid) && !send.is(NodeState::Expanded));
+        let json = serde_json::to_value(&send).unwrap();
+        assert_eq!((&json["busy"], &json["invalid"], &json["current"]), (&true.into(), &false.into(), &true.into()));
+        assert!(json.get("expanded").is_none());
+        let names: Vec<&str> = NODE_STATES.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["selected", "checked", "expanded", "disabled", "focused", "busy", "invalid", "current"]);
     }
 
     #[test]

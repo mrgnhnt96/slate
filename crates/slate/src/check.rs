@@ -17,8 +17,11 @@
 //! { "until": { "node": "send", "is": "enabled", "timeout": 3000 } }
 //! ```
 //!
-//! - `is`: `visible`, `hidden`, `enabled`, `disabled`, `focused`, `checked`,
-//!   `selected` or `empty`, each also as `not …` (`not focused`).
+//! - `is`: `visible`, `hidden`, `enabled`, a state the tree reports
+//!   (`selected`, `checked`, `expanded`, `disabled`, `focused`, `busy`,
+//!   `invalid`, `current`) or `empty`, each also as `not …` (`not focused`).
+//!   A state other than `enabled`, `disabled` and `focused`, either way, needs
+//!   a node the app gave that state.
 //! - `text`: the text alone (equals), or one of `equals`, `contains`,
 //!   `starts_with`, `matches` (a regex), each also as `not_…`
 //!   (`not_contains`). Case counts.
@@ -48,7 +51,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::tree::{Node, Target, Tree};
+use crate::tree::{Node, NodeState, Target, Tree};
 
 /// A node and what should hold for it.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,9 +85,14 @@ pub enum State {
     Focused,
     Checked,
     Selected,
+    Expanded,
+    Busy,
+    Invalid,
+    Current,
 }
 
-const STATES: &[(&str, State)] = &[
+/// The states `is` takes, by name.
+pub const STATES: &[(&str, State)] = &[
     ("visible", State::Visible),
     ("hidden", State::Hidden),
     ("enabled", State::Enabled),
@@ -92,11 +100,31 @@ const STATES: &[(&str, State)] = &[
     ("focused", State::Focused),
     ("checked", State::Checked),
     ("selected", State::Selected),
+    ("expanded", State::Expanded),
+    ("busy", State::Busy),
+    ("invalid", State::Invalid),
+    ("current", State::Current),
 ];
 
 impl State {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         STATES.iter().find(|(_, state)| *state == self).map_or("", |(name, _)| name)
+    }
+
+    /// The state the tree reports that this is: none for `visible`, `hidden`
+    /// and `enabled`, which aren't fields of their own.
+    pub fn node_state(self) -> Option<NodeState> {
+        Some(match self {
+            State::Visible | State::Hidden | State::Enabled => return None,
+            State::Disabled => NodeState::Disabled,
+            State::Focused => NodeState::Focused,
+            State::Checked => NodeState::Checked,
+            State::Selected => NodeState::Selected,
+            State::Expanded => NodeState::Expanded,
+            State::Busy => NodeState::Busy,
+            State::Invalid => NodeState::Invalid,
+            State::Current => NodeState::Current,
+        })
     }
 }
 
@@ -553,15 +581,12 @@ impl Condition {
     fn on(&self, tree: &Tree, node: &Node) -> Result<(), Miss> {
         let held = match self {
             Condition::Is { state, not } => {
-                let on = match state {
-                    State::Visible | State::Hidden => shows(tree, node) == (*state == State::Visible),
-                    State::Enabled => node.enabled,
-                    State::Disabled => !node.enabled,
-                    State::Focused => node.focused,
-                    State::Checked => node.checked == Some(true),
-                    State::Selected => node.selected == Some(true),
+                let on = match state.node_state() {
+                    Some(state) => node.state(state),
+                    None if *state == State::Enabled => Some(node.enabled),
+                    None => Some(shows(tree, node) == (*state == State::Visible)),
                 };
-                on != *not
+                on.is_some_and(|on| on != *not)
             }
             Condition::Text { test, not } => test.holds(text(node)) != *not,
             Condition::Value(wanted) => match number(text(node)) {
@@ -587,17 +612,14 @@ fn seen(tree: &Tree, node: &Node, condition: &Condition) -> String {
         Condition::Is { state: State::Enabled | State::Disabled, .. } => {
             node_is(if node.enabled { "enabled" } else { "disabled" })
         }
-        Condition::Is { state: State::Focused, .. } => node_is(if node.focused { "focused" } else { "not focused" }),
-        Condition::Is { state: State::Checked, .. } => node_is(match node.checked {
-            Some(true) => "checked",
-            Some(false) => "not checked",
-            None => "not something that checks",
-        }),
-        Condition::Is { state: State::Selected, .. } => node_is(match node.selected {
-            Some(true) => "selected",
-            Some(false) => "not selected",
-            None => "not something that selects",
-        }),
+        Condition::Is { state, .. } => {
+            let state = state.node_state().expect("visible, hidden, enabled and disabled are above");
+            match node.state(state) {
+                Some(true) => node_is(state.name()),
+                Some(false) => node_is(&format!("not {}", state.name())),
+                None => node_is(state.absent()),
+            }
+        }
         Condition::Text { .. } if text(node).is_empty() => format!("{} has no text", node.describe()),
         Condition::Text { .. } => format!("{} has text {:?}", node.describe(), text(node)),
         Condition::Value(_) => format!("{} has value {}", node.describe(), text(node).trim()),
@@ -921,15 +943,40 @@ mod tests {
         assert!(misses(r#"{"node": "message", "is": "not focused"}"#).ends_with("is focused"));
 
         holds(r#"{"node": "remember", "is": "checked"}"#);
-        holds(r#"{"node": "send", "is": "not checked"}"#);
         assert!(misses(r#"{"node": "remember", "is": "not checked"}"#).ends_with("is checked"));
         assert!(misses(r#"{"node": "send", "is": "checked"}"#).ends_with("is not something that checks"));
+        // Either way, a state needs a node the app gave it.
+        assert!(misses(r#"{"node": "send", "is": "not checked"}"#).ends_with("is not something that checks"));
 
         holds(r#"{"node": "row-2", "is": "selected"}"#);
         holds(r#"{"node": "row-1", "is": "not selected"}"#);
         holds(r#"{"node": {"select": "row[selected]"}, "is": "selected"}"#);
         assert!(misses(r#"{"node": "row-1", "is": "selected"}"#).ends_with("is not selected"));
         assert!(misses(r#"{"node": "row-3", "is": "selected"}"#).ends_with("not something that selects"));
+    }
+
+    #[test]
+    fn expanded_busy_invalid_and_current() {
+        let mut tree = window();
+        let form = &mut tree.nodes[0].children;
+        form[0].invalid = Some(true);
+        form[7].expanded = Some(false);
+        form[7].busy = Some(true);
+        form[7].children[1].current = Some(true);
+        form[7].children[0].current = Some(false);
+        let on = |json: &str| check(json).evaluate(&tree).map_err(|miss| miss.to_string());
+        assert_eq!(on(r#"{"node": "message", "is": "invalid"}"#), Ok(()));
+        assert_eq!(on(r#"{"node": "rows", "is": "not expanded"}"#), Ok(()));
+        assert_eq!(on(r#"{"node": "rows", "is": "busy"}"#), Ok(()));
+        assert_eq!(on(r#"{"node": "row-2", "is": "current"}"#), Ok(()));
+        assert_eq!(on(r#"{"node": "row-1", "is": "not current"}"#), Ok(()));
+        assert!(on(r#"{"node": "rows", "is": "expanded"}"#).unwrap_err().contains("is not expanded"));
+        assert!(on(r#"{"node": "row-1", "is": "current"}"#).unwrap_err().contains("is not current"));
+        assert!(on(r#"{"node": "send", "is": "not busy"}"#).unwrap_err().contains("not something that reports busy"));
+        assert!(on(r#"{"node": "send", "is": "invalid"}"#).unwrap_err().contains("not something that validates"));
+        assert!(on(r#"{"node": "send", "is": "expanded"}"#).unwrap_err().contains("not something that expands"));
+        assert!(on(r#"{"node": "row-3", "is": "current"}"#).unwrap_err().contains("not something that can be current"));
+        assert_eq!(check(r#"{"node": "rows", "is": "not busy"}"#).describe(), r#""rows" is not busy"#);
     }
 
     #[test]

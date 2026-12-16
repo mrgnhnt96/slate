@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use slate::check;
 use slate::test_lang::values::{Compare, Cond, Expr, Fake, Format, Op, Read, Stage, Statement, Test};
-use slate::tree::{Node, Target, Tree};
+use slate::tree::{NODE_STATES, Node, Target, Tree};
 use ureq::tls::Certificate;
 
 use crate::config::Vars;
@@ -1229,10 +1229,13 @@ fn slice(value: &Value, from: &Value, to: &Value) -> Result<Value, Problem> {
     Ok(Value::List(items[first..=last].to_vec()))
 }
 
-const NODE_FIELDS: &str = "role, id, label, value, text, hint, checked, selected, expanded, enabled, focused, hidden, frame, x, y, width, height, center";
+const NODE_FIELDS: &str = "role, id, label, value, text, hint, selected, checked, expanded, enabled, disabled, focused, busy, invalid, current, hidden, frame, x, y, width, height, center";
 
 fn node_field(node: &Node, name: &str) -> Result<Value, Problem> {
     let text = |value: &Option<String>| Value::Text(value.clone().unwrap_or_default());
+    if let Some((_, state)) = NODE_STATES.iter().find(|(state, _)| *state == name) {
+        return Ok(Value::Bool(node.is(*state)));
+    }
     Ok(match name {
         "role" => Value::Text(node.role.clone()),
         "id" => text(&node.id),
@@ -1240,11 +1243,7 @@ fn node_field(node: &Node, name: &str) -> Result<Value, Problem> {
         "value" => text(&node.value),
         "text" => Value::Text(check::text(node).to_owned()),
         "hint" => text(&node.hint),
-        "checked" => Value::Bool(node.checked == Some(true)),
-        "selected" => Value::Bool(node.selected == Some(true)),
-        "expanded" => Value::Bool(node.expanded == Some(true)),
         "enabled" => Value::Bool(node.enabled),
-        "focused" => Value::Bool(node.focused),
         "hidden" => Value::Bool(node.hidden),
         "frame" => Value::Record(vec![
             ("x".into(), Value::Number(node.frame.x.into())),

@@ -10,9 +10,9 @@
           "frame": {"x": 0, "y": 0, "width": 200, "height": 600},
           "enabled": true, "focused": false,
           "children": [
-            {"role": "Row", "mac_role": "Row", "label": "Inbox", "selected": true,
+            {"role": "Row", "mac_role": "Row", "label": "Inbox", "selected": true, "current": true,
              "frame": {"x": 0, "y": 40, "width": 200, "height": 30}, "enabled": true, "focused": false},
-            {"role": "Row", "mac_role": "Row", "label": "Archive",
+            {"role": "Row", "mac_role": "Row", "label": "Archive", "current": false,
              "frame": {"x": 0, "y": 70, "width": 200, "height": 30}, "enabled": true, "focused": false},
             {"role": "Row", "mac_role": "Row", "label": "Sent",
              "frame": {"x": 0, "y": 100, "width": 200, "height": 30}, "enabled": true, "focused": false},
@@ -25,7 +25,7 @@
           "frame": {"x": 200, "y": 0, "width": 600, "height": 300},
           "enabled": true, "focused": false,
           "children": [
-            {"role": "Row", "mac_role": "Row", "id": "row-0", "label": "Lunch?",
+            {"role": "Row", "mac_role": "Row", "id": "row-0", "label": "Lunch?", "busy": true,
              "frame": {"x": 200, "y": 0, "width": 600, "height": 100}, "enabled": true, "focused": false,
              "actions": ["press"],
              "children": [
@@ -54,7 +54,7 @@
           "children": [
             {"role": "Label", "mac_role": "StaticText", "label": "Message",
              "frame": {"x": 210, "y": 310, "width": 80, "height": 20}, "enabled": true, "focused": false},
-            {"role": "TextInput", "mac_role": "TextField", "id": "message", "label": "Message", "value": "",
+            {"role": "TextInput", "mac_role": "TextField", "id": "message", "label": "Message", "value": "", "invalid": true,
              "frame": {"x": 210, "y": 340, "width": 400, "height": 30}, "enabled": true, "focused": true,
              "actions": ["focus"]},
             {"role": "CheckBox", "mac_role": "CheckBox", "id": "cc-me", "label": "Copy me", "checked": false,
