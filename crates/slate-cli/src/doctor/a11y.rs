@@ -359,6 +359,23 @@ impl<'a> Items<'a> {
         false
     }
 
+    /// The part of a node's frame inside the lists and scroll areas it's in,
+    /// which is all of it that can show: a row half out of its list shows
+    /// only its top half, and its frame's bottom half is the list's border
+    /// or whatever is under the list.
+    fn shown_part(&self, index: usize) -> Frame {
+        let mut frame = self.items[index].node.frame;
+        let mut at = self.items[index].parent;
+        while let Some(outer) = at {
+            let node = self.items[outer].node;
+            if (is_composite(node) || node.scrolls()) && node.frame.width > 0. && node.frame.height > 0. {
+                frame = frame.intersect(&node.frame);
+            }
+            at = self.items[outer].parent;
+        }
+        frame
+    }
+
     fn by_key(&self, wanted: &str) -> Option<usize> {
         self.items.iter().position(|item| key(item.node) == wanted)
     }
@@ -647,7 +664,7 @@ fn picture(bytes: &[u8], scale: Option<f32>) -> Result<(RgbaImage, f32), String>
 /// too close to what's behind it.
 fn contrasts(items: &Items, image: &RgbaImage, scale: f32) -> Vec<Finding> {
     let mut found = Vec::new();
-    for (_, item) in items.checked(Kind::Contrast) {
+    for (index, item) in items.checked(Kind::Contrast) {
         let node = item.node;
         if !node.enabled || node.clipped {
             continue;
@@ -663,7 +680,7 @@ fn contrasts(items: &Items, image: &RgbaImage, scale: f32) -> Vec<Finding> {
         } else {
             continue;
         };
-        let Some(ink) = measure(image, &node.frame, scale, inset) else {
+        let Some(ink) = measure(image, &items.shown_part(index), scale, inset) else {
             continue;
         };
         let large = control || ink.height / scale / 0.85 >= LARGE_TEXT;
@@ -718,12 +735,17 @@ fn measure(image: &RgbaImage, frame: &Frame, scale: f32, inset: f32) -> Option<I
     let (_, (most, sums)) = buckets.into_iter().max_by_key(|(bucket, (count, _))| (*count, *bucket))?;
     let background = sums.map(|sum| u8::try_from(sum / most).unwrap_or(u8::MAX));
     let behind = luminance(background);
+    let edge = outline(image, (left, top, right, bottom), behind, scale.ceil() as u32);
+    let width = right - left;
     // Ink is whatever stands out from it at all; its edges are blended.
     let mut ink: Vec<(f32, [u8; 3])> = Vec::new();
     let mut rows: Vec<bool> = Vec::new();
     for y in top..bottom {
         let mut any = false;
         for x in left..right {
+            if edge[((y - top) * width + (x - left)) as usize] {
+                continue;
+            }
             let [r, g, b, _] = image.get_pixel(x, y).0;
             let ratio = contrast(luminance([r, g, b]), behind);
             if ratio >= 1.1 {
@@ -742,6 +764,56 @@ fn measure(image: &RgbaImage, frame: &Frame, scale: f32, inset: f32) -> Option<I
     let (ratio, text) = ink[(ink.len() - 1) * 9 / 10];
     let height = rows.split(|row| !row).map(<[bool]>::len).max().unwrap_or(0) as f32;
     Some(Ink { background, text, ratio, height })
+}
+
+/// The pixels of a frame that are its outline, not its text: ink joined to
+/// a corner of the frame through pixels of about the corner's colour, such
+/// as what's behind a rounded node's corners or a border around it, and
+/// `blend` pixels round that, where it blends into the colour behind.
+fn outline(image: &RgbaImage, (left, top, right, bottom): (u32, u32, u32, u32), behind: f32, blend: u32) -> Vec<bool> {
+    let (width, height) = (right - left, bottom - top);
+    let at = |x: u32, y: u32| (y * width + x) as usize;
+    let colour = |x: u32, y: u32| {
+        let [r, g, b, _] = image.get_pixel(left + x, top + y).0;
+        [r, g, b]
+    };
+    let mut edge = vec![false; (width * height) as usize];
+    for (x, y) in [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)] {
+        let seed = colour(x, y);
+        if edge[at(x, y)] || contrast(luminance(seed), behind) < 1.1 {
+            continue;
+        }
+        let near = |other: [u8; 3]| seed.iter().zip(other).all(|(one, other)| one.abs_diff(other) <= 16);
+        let mut stack = vec![(x, y)];
+        edge[at(x, y)] = true;
+        while let Some((x, y)) = stack.pop() {
+            let next = [
+                (x.checked_sub(1), Some(y)),
+                (Some(x + 1).filter(|x| *x < width), Some(y)),
+                (Some(x), y.checked_sub(1)),
+                (Some(x), Some(y + 1).filter(|y| *y < height)),
+            ];
+            for (x, y) in next.into_iter().filter_map(|(x, y)| x.zip(y)) {
+                if !edge[at(x, y)] && near(colour(x, y)) {
+                    edge[at(x, y)] = true;
+                    stack.push((x, y));
+                }
+            }
+        }
+    }
+    let mut grown = edge.clone();
+    for y in 0..height {
+        for x in 0..width {
+            if edge[at(x, y)] {
+                for gy in y.saturating_sub(blend)..(y + blend + 1).min(height) {
+                    for gx in x.saturating_sub(blend)..(x + blend + 1).min(width) {
+                        grown[at(gx, gy)] = true;
+                    }
+                }
+            }
+        }
+    }
+    grown
 }
 
 /// WCAG's relative luminance of an sRGB colour.
@@ -906,6 +978,55 @@ mod tests {
         assert!(contrasts(&items, &page([255, 255, 255], [0x88, 0x88, 0x88], 22), 2.).is_empty());
         // Nothing drawn: nothing to check.
         assert!(contrasts(&items, &page([255, 255, 255], [255, 255, 255], 22), 2.).is_empty());
+    }
+
+    #[test]
+    fn what_shows_past_a_rounded_cards_corners_is_not_its_text() {
+        // A blue card with faint blue text, its corners cut round to the
+        // beige page behind it, which stands out from the blue far more than
+        // the text does.
+        let (blue, faint, page_colour) = ([0x15, 0x65, 0xc0], [0x5c, 0x8e, 0xe0], [0xf5, 0xf1, 0xe8]);
+        let mut image = page(blue, faint, 12);
+        for y in 20..140 {
+            for x in 20..400 {
+                let corner = |cx: i32, cy: i32| ((x as i32 - cx).pow(2) + (y as i32 - cy).pow(2)) > 24 * 24;
+                let (dx, dy) = (x < 44 || x >= 376, y < 44 || y >= 116);
+                let cx = if x < 44 { 44 } else { 375 };
+                let cy = if y < 44 { 44 } else { 115 };
+                if dx && dy && corner(cx, cy) {
+                    image.put_pixel(x, y, Rgba([page_colour[0], page_colour[1], page_colour[2], 255]));
+                }
+            }
+        }
+        let tree = window(vec![node("Label", Some("blue"), Some("Blue"), (10., 10., 190., 60.), &[])]);
+        let items = Items::new(&tree, &[]);
+        let found = contrasts(&items, &image, 2.);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].detail.contains("text #5c8ee0 on #1565c0"), "{}", found[0].detail);
+    }
+
+    #[test]
+    fn a_row_half_out_of_its_list_is_measured_where_it_shows() {
+        // The list ends at y 40 with a light border under it; the row's
+        // frame runs on to y 60, so the border is in its frame but not in
+        // what it shows.
+        let mut image = page([255, 255, 255], [0x20, 0x20, 0x20], 12);
+        for x in 0..image.width() {
+            for y in 80..84 {
+                image.put_pixel(x, y, Rgba([0xbd, 0xb6, 0xa6, 255]));
+            }
+        }
+        let row = node("ListItem", Some("row-2"), Some("Row 2"), (10., 30., 180., 30.), &["press"]);
+        let mut list = node("List", Some("rows"), Some("Rows"), (0., 0., 200., 42.), &["focus"]);
+        list.children = vec![row.clone()];
+        let tree = window(vec![list]);
+        let items = Items::new(&tree, &[]);
+        assert_eq!(items.shown_part(2), Frame { x: 10., y: 30., width: 180., height: 12. });
+        assert!(contrasts(&items, &image, 2.).is_empty(), "{:?}", contrasts(&items, &image, 2.));
+        // Out of the list, all its frame shows, border and all.
+        let tree = window(vec![row]);
+        let items = Items::new(&tree, &[]);
+        assert_eq!(found(&contrasts(&items, &image, 2.)).len(), 1);
     }
 
     #[test]
