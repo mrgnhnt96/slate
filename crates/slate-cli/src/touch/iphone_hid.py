@@ -142,6 +142,25 @@ async def mounted(rsd):
         return await mounter.is_image_mounted("Personalized")
 
 
+async def states(notify, names):
+    """The notification states of `names`, in their order, asked for all at
+    once and then waited for: a round trip to the phone in all, not one a
+    name. Raises NotificationStateError when the phone can't read one, as
+    before iOS 27.2."""
+    for name in names:
+        await notify.service.send_request({"Command": "GetNotificationState", "Name": name}, wanting_reply=True)
+    found = {}
+    while len(found) < len(names):
+        answer = await notify.service.receive_response()
+        name = answer.get("Name")
+        if answer.get("Command") == "RelayNotificationState" and name in names:
+            found[name] = answer
+    for name in names:
+        if status := found[name].get("Status", 0):
+            raise NotificationStateError(name, status)
+    return [int(found[name]["State"]) for name in names]
+
+
 async def tap(hid, at, count):
     x, y = at
     for n in range(max(count, 1)):
@@ -996,8 +1015,7 @@ class Phone:
         try:
             if self.notify is None:
                 self.notify = await self.stack.enter_async_context(RemoteNotificationProxyService(self.rsd))
-            locked = await self.notify.notify_get_state(LOCKED)
-            blanked = await self.notify.notify_get_state(BLANKED)
+            locked, blanked = await states(self.notify, (LOCKED, BLANKED))
         except NotificationStateError:
             # Before iOS 27.2: no state to read.
             self.tells_lock = False
