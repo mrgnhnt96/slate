@@ -65,7 +65,7 @@ When Tab focuses nothing at all, that's one finding for the whole window: `tab c
 
 Afterwards the doctor gives the focus back, with the `focus` act, to the node that had it before the first press. It can't when that node has no `focus` action, or when nothing had the focus: then the focus stays where Tab left it. With `--steps`, a screen with the same controls as one already walked isn't walked again.
 
-When a text field has the focus and the first Tab types into it, the doctor puts the field's text back and stops: Tab and order aren't checked on that screen, and its notes say `Tab types into` the field.
+When a text field has the focus and the first Tab types into it, the doctor puts the field's text back (with `set_text`, or Backspace when the field has no `set_text`) and stops: Tab and order aren't checked on that screen, and its notes say `Tab types into` the field.
 
 GPUI moves the focus on Tab only when the app binds Tab to `focus_next`, so an app with no such binding gets the "Tab focuses nothing" finding. While nothing has the focus, GPUI sends keys only to the window, not to the app's views, so a binding on a view never hears the first Tab either. Give the root view a focus handle and focus it when the window opens, as `crates/slate/examples/hello.rs` does.
 

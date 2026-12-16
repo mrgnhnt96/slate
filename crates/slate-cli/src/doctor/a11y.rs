@@ -569,7 +569,7 @@ fn tab_walk(client: &Client, tree: &Tree) -> Result<Vec<String>, String> {
     }
     let started = focused(tree).map(key);
     // A field that takes Tab as text: the first press shows it.
-    let field = focused(tree).filter(|node| node.actions.iter().any(|a| a == "set_text"));
+    let field = focused(tree).filter(|node| takes_text(node));
     let presses = (controls * 2 + 4).min(MOST_TABS);
     let mut visited: Vec<String> = Vec::new();
     let mut nowhere = 0;
@@ -581,9 +581,15 @@ fn tab_walk(client: &Client, tree: &Tree) -> Result<Vec<String>, String> {
         let now = client.tree().map_err(|failure| format!("reading the tree: {failure}"))?.tree();
         if let Some(field) = field.filter(|_| press == 0) {
             let typed = focused(&now).filter(|node| key(node) == key(field) && node.value != field.value);
-            if let Some(node_ref) = typed.and_then(|node| node.node_ref) {
-                let text = field.value.clone().unwrap_or_default();
-                let _ = client.act(&json!({ "set_text": { "node": { "ref": node_ref }, "text": text } }));
+            if let Some(typed) = typed {
+                let undo = match typed.node_ref.filter(|_| typed.actions.iter().any(|a| a == "set_text")) {
+                    Some(node_ref) => {
+                        let text = field.value.clone().unwrap_or_default();
+                        json!({ "set_text": { "node": { "ref": node_ref }, "text": text } })
+                    }
+                    None => json!({ "key": "backspace" }),
+                };
+                let _ = client.act(&undo);
                 return Err(format!("Tab types into {}, which has the focus", what(field)));
             }
         }
@@ -602,6 +608,13 @@ fn tab_walk(client: &Client, tree: &Tree) -> Result<Vec<String>, String> {
         put_back(client, &started);
     }
     Ok(visited)
+}
+
+/// Whether a node is a field that may take Tab as text.
+fn takes_text(node: &Node) -> bool {
+    node.role.ends_with("TextInput")
+        || matches!(node.role.as_str(), "SearchInput" | "ComboBox")
+        || node.actions.iter().any(|a| a == "set_text")
 }
 
 /// Focuses the node `wanted` is the key of again.
@@ -1066,6 +1079,12 @@ mod tests {
 
     #[test]
     fn a_field_tab_types_into_is_put_back_and_not_walked() {
+        for actions in [json!(["focus", "set_text"]), json!(["focus"])] {
+            field_tab_types_into(actions);
+        }
+    }
+
+    fn field_tab_types_into(actions: Value) {
         let text = std::sync::Arc::new(Mutex::new(String::from("Hi")));
         let held = text.clone();
         let fake = Fake::start(move |request| {
@@ -1074,6 +1093,8 @@ mod tests {
                 let body = request.json();
                 if body["key"] == "tab" {
                     held.push('\t');
+                } else if body["key"] == "backspace" {
+                    held.pop();
                 } else if let Some(put) = body["set_text"]["text"].as_str() {
                     *held = put.to_owned();
                 }
@@ -1087,7 +1108,7 @@ mod tests {
                                "enabled": true, "focused": false, "children": [
                         {"ref": 2, "role": "TextInput", "id": "reply", "label": "Reply", "value": *held,
                          "frame": {"x": 0.0, "y": 0.0, "width": 200.0, "height": 40.0},
-                         "enabled": true, "focused": true, "actions": ["focus", "set_text"]}
+                         "enabled": true, "focused": true, "actions": actions}
                     ]}]
                 }),
             )
