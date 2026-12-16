@@ -16,6 +16,6 @@ test "photos are limited to the ones picked" needs photos-limited {
   shot "photos limited"
 }
 
-test "a fresh install, which no env here provides" needs fresh-install {
+test "a fresh install with nothing asked" needs fresh-install {
   wait for #ask within 10s
 }

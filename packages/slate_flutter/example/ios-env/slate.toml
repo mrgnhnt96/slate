@@ -69,6 +69,22 @@ permissions = { camera = "denied", notifications = "provisional", photos = "limi
 reinstall = "if-needed"
 provides = ["photos-limited"]
 
+# Nothing asked: the phone can't take an answer back, so setup reinstalls,
+# which is also the fresh install the last test needs.
+[env.fresh]
+device = { ios = "00000000-0000000000000000" }
+app = "dev.slate.slateFlutterExample"
+build = "../build/ios/env-b2/Runner.app"
+permissions = { camera = "not-asked", notifications = "not-asked", photos = "not-asked" }
+reinstall = "if-needed"
+provides = ["fresh-install"]
+
+# The microphone, which the app doesn't declare: refused with the key to add.
+[env.microphone]
+device = { ios = "00000000-0000000000000000" }
+app = "dev.slate.slateFlutterExample"
+permissions = { microphone = "granted" }
+
 # Another phone than the connection's: stops before anything plays.
 [env.other-phone]
 device = { ios = "00008140-000000000000001C" }
