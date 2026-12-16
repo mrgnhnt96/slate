@@ -53,6 +53,7 @@
 //! keep `unsafe_code = "forbid"`.
 
 pub mod check;
+pub mod clock;
 pub mod idle;
 pub mod keys;
 pub mod loading;
@@ -67,6 +68,15 @@ pub mod tree;
 pub mod wire;
 
 pub use loading::{Loading, loading};
+
+/// Every setting of its time and look this launch was given
+/// (`docs/time-and-look.md`), each `None` when it wasn't. Every one is
+/// `None` when slate didn't launch the app (under `SLATE=1` or with a launch
+/// token).
+pub fn look() -> &'static look::Look {
+    static LOOK: std::sync::OnceLock<look::Look> = std::sync::OnceLock::new();
+    LOOK.get_or_init(look::Look::from_env)
+}
 pub use protocol::{Config, Shot, Size};
 
 #[cfg(all(feature = "gpui", target_os = "macos"))]
@@ -74,6 +84,9 @@ mod mac;
 
 #[cfg(feature = "gpui")]
 mod app;
+
+#[cfg(feature = "gpui")]
+mod apply;
 
 #[cfg(feature = "gpui")]
 mod act;

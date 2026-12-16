@@ -14,7 +14,7 @@ gpui-kit = { version = "0.7", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Selector regexes. Already in the apps' lock files through GPUI.
 # The time zone database a fixed time is read in: the system's own.
-jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-zoneinfo"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

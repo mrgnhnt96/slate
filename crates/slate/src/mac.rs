@@ -174,6 +174,59 @@ fn key_subclass(superclass: &Class) -> Result<&'static Class, String> {
     Ok(decl.register())
 }
 
+/// Whether [`appear_at_launch`] makes the app dark, else light.
+static DARK: AtomicBool = AtomicBool::new(false);
+
+/// Makes the app light or dark from launch, before its first window opens:
+/// it sets `NSApp.appearance`, as GPUI's `App::set_window_appearance` does,
+/// as AppKit says the app will finish launching. The app isn't running yet
+/// when it's built, and GPUI makes `NSApp` (its own subclass of
+/// NSApplication) as it starts to run, so Slate waits for that.
+pub fn appear_at_launch(appearance: crate::look::Appearance) {
+    DARK.store(appearance == crate::look::Appearance::Dark, Ordering::SeqCst);
+    let Some(class) = launch_observer() else {
+        eprintln!("slate: couldn't set the app's appearance: no observer class");
+        return;
+    };
+    // SAFETY: plain NSObject and NSNotificationCenter calls. The center
+    // doesn't retain its observer, and the observer is never released, so
+    // it lives for the whole launch.
+    unsafe {
+        let observer: Id = msg_send![class, new];
+        let center: Id = msg_send![class!(NSNotificationCenter), defaultCenter];
+        let nil: Id = std::ptr::null_mut();
+        let _: () = msg_send![center, addObserver: observer
+            selector: sel!(slateWillFinishLaunching:)
+            name: ns_string("NSApplicationWillFinishLaunchingNotification")
+            object: nil];
+    }
+}
+
+/// `SlateLaunchObserver`, an NSObject that sets the app's appearance when
+/// told the app will finish launching.
+fn launch_observer() -> Option<&'static Class> {
+    const NAME: &str = "SlateLaunchObserver";
+    if let Some(class) = Class::get(NAME) {
+        return Some(class);
+    }
+    let mut decl = ClassDecl::new(NAME, class!(NSObject))?;
+    extern "C" fn will_finish_launching(_: &Object, _: Sel, _: Id) {
+        let name = if DARK.load(Ordering::SeqCst) { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" };
+        // SAFETY: AppKit posts this on the main thread once `NSApp` exists.
+        unsafe {
+            let app: Id = msg_send![class!(NSApplication), sharedApplication];
+            let appearance: Id = msg_send![class!(NSAppearance), appearanceNamed: ns_string(name)];
+            let _: () = msg_send![app, setAppearance: appearance];
+        }
+    }
+    // SAFETY: the method's signature matches a notification observer's
+    // `-(void)slateWillFinishLaunching:(NSNotification *)note`.
+    unsafe {
+        decl.add_method(sel!(slateWillFinishLaunching:), will_finish_launching as extern "C" fn(&Object, Sel, Id));
+    }
+    Some(decl.register())
+}
+
 /// The hidden window, for the app's `mainWindow` to answer with.
 static MAIN: AtomicPtr<Object> = AtomicPtr::new(std::ptr::null_mut());
 

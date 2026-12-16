@@ -1406,6 +1406,9 @@ pub struct Drive {
     pub trees: Vec<String>,
     /// Why the drive stopped early, if it did.
     pub error: Option<String>,
+    /// What the app took of its time and look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<crate::look::Report>,
 }
 
 impl Drive {
@@ -1973,11 +1976,13 @@ mod tests {
                     height: 500.,
                     image: Some(dir.join("typed.png")),
                     render_error: None,
+                    look: None,
                 },
             }],
             menus: vec!["menu-bar".into()],
             trees: vec!["start".into()],
             error: Some("step 4 (key \"cmd-?\"): bad".into()),
+            look: Some(crate::look::Report { takes: vec!["time".into()], ..Default::default() }),
         };
         drive.write(&dir).unwrap();
         assert_eq!(Drive::read(&dir).unwrap(), Some(drive));

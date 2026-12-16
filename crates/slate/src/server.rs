@@ -660,6 +660,7 @@ fn info(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Info, Reply> {
         window: window(handle, cx)?,
         act: ACTS.map(String::from).to_vec(),
         idle: true,
+        look: crate::apply::report(),
     })
 }
 
