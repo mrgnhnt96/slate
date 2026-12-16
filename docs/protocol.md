@@ -592,16 +592,16 @@ Before a tap, drag or key the worker reads SpringBoard's notify state for `com.a
 | `{"long_press": {…, "os": true}}` | `{"op": "drag", "from": p, "to": p, "ms": duration}`: a contact held without moving |
 | `{"drag": {…, "os": true}}`, `scroll` | `{"op": "drag", …}`: a contact moved every 25 ms, then a release |
 
-The places in requests are the touchscreen's own, 0..65535 across and down the upright screen. `slate` reads how SpringBoard is turned (`{"op": "orientation"}`, `getInterfaceOrientation`) before each touch, turns the point upright (upside down `(w − x, h − y)`, home button on the right `(w − y, x)`, on the left `(y, h − x)`, `w` and `h` upright) and scales it: `round(x × 65535 / w)`. `tap_os` isn't there yet on a real iPhone, as `slate` can't read the phone's own screen.
+The places in requests are the touchscreen's own, 0..65535 across and down the upright screen. `slate` reads how SpringBoard is turned (`{"op": "orientation"}`, `getInterfaceOrientation`) before each touch, turns the point upright (upside down `(w − x, h − y)`, home button on the right `(w − y, x)`, on the left `(y, h − x)`, `w` and `h` upright) and scales it: `round(x × 65535 / w)`. `tap_os` reads the phone's screen through the worker too, as the table below says.
 
 `{"tap_os": "Allow"}` (or `{"tap_os": {"label": "Allow", "timeout": 5000}}`) taps what the OS draws over the app, found by its label on the OS's screen rather than in `GET /tree`:
 
-| | Android | iOS simulator |
-| --- | --- | --- |
-| Reads the screen with | `uiautomator dump /data/local/tmp/slate-ui.xml`, then `cat` it | `idb ui describe-all --udid <udid> --json` |
-| Labels | each node's `text` and `content-desc`, XML entities undone | each element's `AXLabel` |
-| Place | `bounds="[x1,y1][x2,y2]"`, device pixels | `frame` `x`, `y`, `width`, `height`, points |
-| Taps with | the injector (or `input tap`) at the middle | `idb ui tap` at the middle |
+| | Android | iOS simulator | Real iPhone |
+| --- | --- | --- | --- |
+| Reads the screen with | `uiautomator dump /data/local/tmp/slate-ui.xml`, then `cat` it | `idb ui describe-all --udid <udid> --json` | the worker's `{"op": "elements"}`: the frontmost app's tree from the accessibility daemon (`remoteAXService`) from iOS 27, WebDriverAgent's `GET /source?format=json` below it |
+| Labels | each node's `text` and `content-desc`, XML entities undone | each element's `AXLabel` | each element's accessibility label |
+| Place | `bounds="[x1,y1][x2,y2]"`, device pixels | `frame` `x`, `y`, `width`, `height`, points | `[x, y, width, height]`, points of the screen as it's turned |
+| Taps with | the injector (or `input tap`) at the middle | `idb ui tap` at the middle | the worker's `tap` at the middle |
 
 A label matches whole, ignoring case, with whitespace runs as one space and `’` as `'`; elements with no size are skipped, and the first match on the screen wins. `slate` reads the screen every 100 ms until the label shows or `timeout` (default 10 000 ms) passes. Once it shows, `slate` waits 1 s (`OS_SETTLE`) for the prompt to settle, reads the screen again and taps where the label is then. If it never shows, the step fails, listing up to 20 labels the OS shows instead.
 

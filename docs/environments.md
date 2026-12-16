@@ -158,7 +158,7 @@ For each permission whose state isn't the one the environment wants, setup takes
   - reaches `denied` through the prompt: the app asks, Slate taps "Deny", the app asks again, and Slate taps "Deny & don't ask again". From `denied-once` the first ask is skipped; from `granted` setup revokes first.
   - reaches `granted` from `denied` with `pm grant`, since the app can't ask again; `USER_FIXED` stays, which a later `denied` uses (a revoke reaches it).
 - On the iOS simulator, `simctl privacy` has services for `camera`, `photos`, `location`, `contacts`, `calendar` and `microphone` (its help leaves out `camera`, but it resets it). It has none for `notifications` or `bluetooth`, so returning those to `not-asked` on the simulator needs a reinstall.
-- On a real iPhone, `tap_os` can't read the phone's screen yet, so the states that answer a prompt (`granted`, `denied`, `limited`) aren't reached there until it can, and are [not applied](#the-record) with that reason. `provisional` shows no prompt and is reached. Any permission that has already been answered needs a reinstall to change.
+- On a real iPhone, as on the simulator, the states that answer a prompt (`granted`, `denied`, `limited`) are reached from `not-asked`: the app asks and `tap_os` finds the prompt's button on the phone's screen. `provisional` shows no prompt. With no tool to reset a permission, any permission that has already been answered needs a reinstall to change.
 - A state of `not-asked` is the OS's. An app that keeps its own note that it asked (to skip its own explainer screen, say) still has that note until its data is cleared, which only a reinstall does. Slate doesn't clear the app's data otherwise.
 
 ## Reinstalling
@@ -259,7 +259,7 @@ A permission setup couldn't reach goes in `not_applied` with its reason, and the
 ```text
 slate: env iphone: not applied, so no test ran:
   camera: wanted not-asked, is granted: a real iPhone has no tool to reset it, and reinstall is never
-  photos: wanted granted, is not-asked: tap_os can't read a real iPhone's screen yet
+  photos: wanted granted, is denied: a real iPhone has no tool to reset it, and reinstall is never
 ```
 
 - Before the first test, the run compares the environment with the record: the device, the app and its build, every permission's wanted state, and `not_applied`. It reads the state once more where it can (not on the Mac) and compares that too, since the app may have changed something while it started. Any difference stops the run (exit 4, as for a config that isn't right), and nothing plays.
