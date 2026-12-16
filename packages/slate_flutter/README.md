@@ -88,6 +88,33 @@ After an act the server draws a frame and waits until the app is idle, for at mo
 
 `GET /shot` is a PNG of the root layer in device pixels, with the pixels per point in its `Slate-Scale` header.
 
+## Fix the time and look for a test
+
+Start the app with `SlateServer.runApp` in place of `runApp`, and it takes the time, time zone, appearance, text size and locale a run sets in `slate.toml`, a `.slate` file's `app` block or flags, as [docs/time-and-look.md](../../docs/time-and-look.md) describes. It also turns the server on, as `SlateServer.start()` does.
+
+```dart
+void main() => SlateServer.runApp(const MyApp());
+```
+
+It has to make the binding itself, so call it before anything else in `main` does: an app that calls `WidgetsFlutterBinding.ensureInitialized()` first runs as before and takes no look. It takes the look only when the server turns on, so a release build launched without a token runs as `runApp` would.
+
+| Setting | What the app sees |
+| --- | --- |
+| `time` | `clock.now()` from [`package:clock`](https://pub.dev/packages/clock) stays on it for the whole launch. `DateTime.now()` still gives the real time, so read the time the app shows through `clock`. |
+| `zone` | `DateTime`'s local zone. iOS gets `TZ` from the launch, and Android's plugin sets it before the app runs. |
+| `appearance` | `MediaQuery.platformBrightnessOf(context)`, so `MaterialApp`'s `ThemeMode.system` picks `darkTheme`. |
+| `text_size` | `MediaQuery.textScalerOf(context)`, a linear scale. |
+| `locale` | `PlatformDispatcher.locales`, resolved against the app's `supportedLocales`. |
+| `accent` | `SlateServer.look.accent`, for an app that says it takes it with `SlateServer.runApp(app, accent: true)`. |
+
+```dart
+void main() => SlateServer.runApp(const MyApp(), accent: true);
+
+ColorScheme.fromSeed(seedColor: SlateServer.look.accent ?? brand, brightness: brightness)
+```
+
+`SlateServer.look` gives every setting the launch was given, each null when it wasn't. `GET /info` says which settings the app takes and which it set, and `slate` stops a run whose app can't take one it asks for. The example app takes them all, shows the date and time from `clock`, and speaks English or German.
+
 ## Let tests wait for loads
 
 `GET /idle`, and `wait for idle` in a test, say the app is idle when no frame is waiting to be drawn, no animation is running and nothing the app marked is loading. The app can be still, with nothing to draw, while a fetch is on its way; only the app knows that, so mark each load a test should wait for:
@@ -116,4 +143,4 @@ cd example && flutter run      # the example app, with ids on every widget
 dart run pigeon --input pigeon/messages.dart   # after changing pigeon/messages.dart
 ```
 
-The native side only reads the app's id, name, version and build for `GET /info`, and the launch token.
+The native side only reads the app's id, name, version and build for `GET /info`, the launch token and port, and the launch's look, and sets the process's time zone to the launch's `SLATE_ZONE`.
