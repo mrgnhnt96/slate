@@ -93,6 +93,8 @@ struct Hello {
 impl Hello {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
+            // So `wait for idle` waits for the load and the ticks.
+            let _loading = slate::loading("the greeting and its ticks");
             cx.background_executor().timer(Duration::from_millis(300)).await;
             let _ = this.update(cx, |this, cx| {
                 this.loaded = true;
@@ -498,6 +500,7 @@ struct Lazy {
 impl Lazy {
     fn new(cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
+            let _loading = slate::loading("the lazy card");
             cx.background_executor().timer(Duration::from_millis(60)).await;
             let _ = this.update(cx, |this, cx| {
                 this.loaded = true;

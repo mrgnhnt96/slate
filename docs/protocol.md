@@ -4,7 +4,7 @@ The rules an app's built-in Slate server follows, so that `slate` can read and d
 
 This page is the spec that the Flutter package, the GPUI server and the `slate` client are built to. A GPUI app serves it from `slate::attach` (`crates/slate/src/server.rs`) and a Flutter app from `SlateServer.start()` (`packages/slate_flutter`), each by the rules in [When the server turns on](#when-the-server-turns-on). Where this page and the code disagree, one of them is a bug.
 
-**Contents:** [Where the server listens](#where-the-server-listens) · [When the server turns on](#when-the-server-turns-on) · [Launch an app with a token](#launch-an-app-with-a-token) · [Requests](#requests) · [Nodes](#nodes) · [Targets](#targets) · [`GET /info`](#get-info) · [`GET /tree`](#get-tree) · [`POST /act`](#post-act) · [`POST /wait`](#post-wait) · [`GET /shot`](#get-shot) · [`GET /permissions`](#get-permissions) · [`POST /permissions`](#post-permissions) · [Errors](#errors) · [How `slate drive` uses it](#how-slate-drive-uses-it) · [Versions](#versions) · [Launching store builds](#launching-store-builds-with-a-token) · [Limits](#limits)
+**Contents:** [Where the server listens](#where-the-server-listens) · [When the server turns on](#when-the-server-turns-on) · [Launch an app with a token](#launch-an-app-with-a-token) · [Requests](#requests) · [Nodes](#nodes) · [Targets](#targets) · [`GET /info`](#get-info) · [`GET /tree`](#get-tree) · [`POST /act`](#post-act) · [`POST /wait`](#post-wait) · [`GET /idle`](#get-idle) · [`GET /shot`](#get-shot) · [`GET /permissions`](#get-permissions) · [`POST /permissions`](#post-permissions) · [Errors](#errors) · [How `slate drive` uses it](#how-slate-drive-uses-it) · [Versions](#versions) · [Launching store builds](#launching-store-builds-with-a-token) · [Limits](#limits)
 
 ## Where the server listens
 
@@ -309,6 +309,7 @@ A Flutter app's release build on an iPhone answers:
 | `mode` | `debug`, `profile` or `release`. |
 | `window` | Where the app's view starts on the screen (`x`, `y`) and its size (`width`, `height`), in points, and its pixels per point (`scale`). A point in the view is device pixel `(x + px) * scale` across and `(y + py) * scale` down, which is how `slate` [touches it through the OS](#touches-the-os-sends). A Flutter app asks its platform for its `FlutterView`'s place on the screen, and says `0, 0` when it can't; a GPUI app always says `0, 0`. A server that leaves out `x` and `y` means `0`. |
 | `act` | The [`POST /act`](#post-act) forms this server does, by their key. `scroll` is the wheel turn at a point and `scroll_node` the node form. A form not listed gets `501 unsupported`. |
+| `idle` | `true` when the server says when the app is idle: it answers [`GET /idle`](#get-idle) and `POST /wait` with `idle`. A server that leaves it out doesn't, and answers those with `404 no_endpoint` and `400 bad_request`. A GPUI app built with this `slate` says `true`. |
 
 ## `GET /tree`
 
@@ -413,15 +414,16 @@ The record's fields are the ones `crates/slate/src/menus.rs` writes. The name in
 
 ## `POST /wait`
 
-Waits on the server until a node shows up, goes away or the tree changes, drawing a frame before each look, so a test doesn't sleep for a guessed time.
+Waits on the server until a node shows up, goes away, the tree changes or the app is idle, so a test doesn't sleep for a guessed time.
 
 | Body | Answers when |
 | --- | --- |
 | `{"node": <target>}` | A node matches the target. Answers `{"node": <node>}`. |
 | `{"node": <target>, "gone": true}` | No node matches the target. Answers `{}`. |
 | `{"changed": 12}` | The tree's `rev` is no longer `12`. Answers `{"rev": 13}`. |
+| `{"idle": true}` | [`GET /idle`](#get-idle) would say `"idle": true`. Answers `{}`. Only on a server whose `GET /info` says `"idle": true`. |
 
-Each form takes an optional `"timeout"` in milliseconds, `5000` when it's left out and at most `120000`. When it runs out the answer is `408 timeout`, with the message `no node is "results" after 5000 ms` for a node.
+The node and tree forms draw a frame before each look. Each form takes an optional `"timeout"` in milliseconds, `5000` when it's left out and at most `120000`. When it runs out the answer is `408 timeout`, with the message `no node is "results" after 5000 ms` for a node, and for `idle` what was still busy at the last look: `still busy after 5000 ms: an animation is running; the app is loading the inbox`. A GPUI app looks again every 50 ms; each look takes about 40 ms more, so a wait for idle can answer up to one look after its timeout.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -429,6 +431,54 @@ curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 ```
 
 A target that matches more than one node still counts as there; `ambiguous` comes from acting on it. `slate` waits on a selector by reading the tree, checking the selector, and sending `{"changed": <rev>}` until it matches or its own timeout runs out.
+
+## `GET /idle`
+
+Says whether the app has settled: nothing left to draw or animate, and nothing it's still loading. A test waits for it with `POST /wait` and `{"idle": true}` (`wait for idle` in a `.slate` file) instead of sleeping for a guessed time.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7528/idle
+```
+
+```json
+{
+  "idle": false,
+  "busy": [
+    { "kind": "animation", "message": "an animation is running" },
+    { "kind": "loading", "message": "the app is loading the inbox" }
+  ]
+}
+```
+
+`idle` is `true` when `busy` is empty. Each entry in `busy` is one thing still going on, in this order:
+
+| `kind` | What it means |
+| --- | --- |
+| `frame` | A frame was waiting to be drawn: a view changed and the window hadn't drawn it yet. It's drawn by the look, so the next look usually finds it gone. |
+| `animation` | The app keeps asking for frames, as an animation does. |
+| `node` | A node in the tree is [`busy`](#nodes). The message names it: `ProgressIndicator "Loading" (id "inbox") at 0,40 is busy`. |
+| `loading` | The app marked something it's loading, by name. |
+
+`message` is for people. A client ignores a `kind` it doesn't know and still counts the entry as busy.
+
+A GPUI app answers it like this:
+
+- **Frames.** GPUI keeps whether a window needs a frame to itself, so the server asks the window for two frames, 40 ms apart, the way the display asks for one: without marking the window to redraw. A window draws only when something is waiting. GPUI numbers each frame it draws in its record of the accessibility tree, and the server counts them. Drawn on the first ask only is `frame`; drawn again by the second is `animation`. 40 ms is longer than the 30 frames a second GPUI keeps a window that isn't key to, so an animation's next frame is due by then. Something that redraws now and then, like a text cursor blinking every 500 ms, makes a look busy only when a redraw falls in its 40 ms; a wait for idle looks again and finds a quiet one.
+- **Nodes.** The tree as [`GET /tree`](#get-tree) reads it. GPUI's own nodes never say `busy`, so on a GPUI app only a web view's nodes do, from `aria-busy`.
+- **Loading.** What the app marked with `slate::loading`, held while the work it spawned runs:
+
+  ```rust
+  cx.spawn(async move |this, cx| {
+      let _loading = slate::loading("the inbox");
+      let messages = fetch_inbox().await;
+      this.update(cx, |inbox, cx| inbox.show(messages, cx))
+  })
+  .detach();
+  ```
+
+  The mark ends when the value is dropped. The window can be still, with nothing to draw, while a fetch is on its way; only the app knows that, so an app marks each load a test should wait for.
+
+A look takes about 40 ms. It doesn't change the app: it draws only what the app was waiting to draw.
 
 ## `GET /shot`
 
@@ -545,6 +595,7 @@ Steps files stay as they are. `slate drive` launches the app with a token, a por
 | `scroll`, over a node or `until` one shows, to a server that lists `scroll_node` but not `scroll` | `POST /act` with `{"scroll": {"node": {"ref": …}, "direction": …}}` a page at a time, reading `GET /tree` before each page and waiting on `{"changed": <rev>}` until the page stops moving. `ticks` are that many pages, `dx` and `dy` the nearest whole number of the node's pages (at least one), and `to` an edge pages until the node loses that scroll action. An `until` pages toward its node, back the other way once it can't go further, and sends `{"show": {"ref": …}}` once the node is in the tree but out of view. A scroll at a point is an error before anything plays |
 | `menus` | `POST /act`; `slate` saves the answer's `menus` as `<out>/<name>.json` |
 | `until` | `POST /wait` with its `node` and `timeout`. One with a selector or a [condition](../README.md#checks) reads `GET /tree` and checks it on the computer, then sends `{"changed": <rev>}` (at most 250 ms) and reads again, until it holds or the step's `timeout` runs out |
+| `idle` | `POST /wait` with `{"idle": true, "timeout": …}`. On a server whose `GET /info` doesn't say `"idle": true`, the step is an error before anything plays |
 | `expect` | `GET /tree`, checked on the computer |
 | `wait` | Nothing: `slate` sleeps |
 | `shot` | `GET /shot`; `slate` saves it as `<out>/<name>.png`, scaled to points |
