@@ -54,6 +54,10 @@ pub struct Info {
     /// wheel turn at a point and `scroll_node` the node form.
     #[serde(default)]
     pub act: Vec<String>,
+    /// Whether the server says when the app is idle: it answers `GET /idle`
+    /// and `POST /wait` with `idle`. False from a server older than that.
+    #[serde(default)]
+    pub idle: bool,
 }
 
 impl Info {
@@ -123,6 +127,47 @@ impl TreeAnswer {
     }
 }
 
+/// The answer to `GET /idle`: whether the app has settled, and if not,
+/// what it's still doing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct IdleAnswer {
+    /// True when `busy` is empty.
+    pub idle: bool,
+    pub busy: Vec<Busy>,
+}
+
+/// One thing that keeps the app from being idle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Busy {
+    /// What kind of thing it is, for programs: [`Busy::FRAME`],
+    /// [`Busy::ANIMATION`], [`Busy::NODE`] or [`Busy::LOADING`]. A newer
+    /// server may give others.
+    pub kind: String,
+    /// What it is, for people: `an animation is running`.
+    pub message: String,
+}
+
+impl Busy {
+    /// A frame is waiting to be drawn.
+    pub const FRAME: &str = "frame";
+    /// The app asks for frame after frame.
+    pub const ANIMATION: &str = "animation";
+    /// A node in the tree is marked busy.
+    pub const NODE: &str = "node";
+    /// The app marked something it's loading.
+    pub const LOADING: &str = "loading";
+
+    pub fn new(kind: &str, message: impl Into<String>) -> Self {
+        Self { kind: kind.into(), message: message.into() }
+    }
+}
+
+/// What's still busy, joined for a message: `an animation is running; the
+/// app is loading the inbox`.
+pub fn describe_busy(busy: &[Busy]) -> String {
+    busy.iter().map(|busy| busy.message.as_str()).collect::<Vec<_>>().join("; ")
+}
+
 /// The body of every error answer: `{"error": {"code": ..., "message": ...}}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ErrorBody {
@@ -162,6 +207,7 @@ mod tests {
         assert_eq!(info.window, Window { x: 0., y: 0., width: 393., height: 852., scale: 3. });
         assert_eq!(Window { x: 0., y: 24., ..info.window }.to_screen(10., 20.), (30., 132.));
         assert!(info.does("press") && !info.does("key"));
+        assert!(!info.idle, "a server that doesn't say reads as not telling idle");
         assert_eq!(info.describe(), "Example (com.example.app) 1.2.0, flutter on ios, release");
         let mut unversioned = info.clone();
         unversioned.app.version.clear();
@@ -192,6 +238,20 @@ mod tests {
         let saved = serde_json::to_value(answer.tree()).unwrap();
         assert_eq!(saved["nodes"][0]["children"][0]["ref"], 41);
         assert!(saved["nodes"][0].get("mac_role").is_none(), "an empty mac_role isn't written");
+    }
+
+    #[test]
+    fn reads_an_idle_answer() {
+        let answer: IdleAnswer = serde_json::from_str(
+            r#"{"idle": false, "busy": [
+              {"kind": "animation", "message": "an animation is running"},
+              {"kind": "later", "message": "a kind this client doesn't know"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(!answer.idle);
+        assert_eq!(answer.busy[0], Busy::new(Busy::ANIMATION, "an animation is running"));
+        assert_eq!(describe_busy(&answer.busy), "an animation is running; a kind this client doesn't know");
     }
 
     #[test]

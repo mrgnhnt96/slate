@@ -63,6 +63,7 @@ const STEPS: &[(&str, &str, &str)] = &[
     ("resize", "resize ${1:800}x${2:500}", "the window's size"),
     ("wait", "wait ${1:300ms}", "wait a while"),
     ("wait for", "wait for ${1:selector} within ${2:3s}", "until a check holds"),
+    ("wait for idle", "wait for idle within ${1:3s}", "until nothing is left to draw, animate or load"),
     ("expect", "expect ${1:selector}", "a check holds now"),
     ("assume", "assume ${1:value} == ${2:value}", "a script value holds, or the test stops as an error"),
     ("shot", "shot \"${1:name}\"", "a screenshot"),
@@ -490,6 +491,7 @@ mod tests {
         assert!(labels(1, None).contains(&"run".to_owned()));
         assert!(labels(7, None).contains(&"click".to_owned()));
         assert!(labels(10, None).contains(&"wait for".to_owned()));
+        assert!(labels(10, None).contains(&"wait for idle".to_owned()));
         assert!(labels(10, None).contains(&"if".to_owned()) && labels(7, None).contains(&"if else".to_owned()));
         assert!(labels(10, None).contains(&"send".to_owned()));
         assert_eq!(labels(17, None), ["test", "test for", "app", "fn", "screen", "alias", "import"]);

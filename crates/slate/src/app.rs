@@ -163,6 +163,18 @@ pub(crate) fn present(handle: AnyWindowHandle, cx: &mut AsyncApp) {
     let _ = cx.update_window(handle, |_, window, _| window.refresh());
 }
 
+/// Asks the window for a frame the way the display does, without marking
+/// it to redraw: it draws only when a view changed or an animation asked
+/// for a frame. [`crate::idle`] counts what it draws.
+pub(crate) fn offer_frame(handle: AnyWindowHandle, cx: &mut AsyncApp) {
+    #[cfg(target_os = "macos")]
+    if let Ok(Ok(view)) = cx.update_window(handle, |_, window, _| crate::mac::View::of(window)) {
+        crate::mac::present(view);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (handle, cx);
+}
+
 /// Describes the window and renders it to `path` when the app can, with the
 /// web views it hosts drawn in. When it can't, the shot says why and has no
 /// image.

@@ -343,6 +343,13 @@ fn every_condition() {
 }
 
 #[test]
+fn wait_for_idle_waits_ten_seconds_unless_it_says() {
+    assert_eq!(step("wait for idle"), Step::Idle(steps::Idle::default()));
+    assert_eq!(step("wait for idle within 3s"), Step::Idle(steps::Idle { timeout: 3000 }));
+    assert_eq!(step("wait for #idle"), Step::Until(steps::Until::exists(id("idle"), steps::UNTIL_TIMEOUT)));
+}
+
+#[test]
 fn shows_reads_the_text_after_any_selector() {
     let expect = |line: &str| match step(&format!("expect {line}")) {
         Step::Expect(check) => check,

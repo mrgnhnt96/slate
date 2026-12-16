@@ -20,9 +20,11 @@ use std::time::{Duration, Instant};
 
 use crate::act;
 use crate::check::Check;
+use crate::idle::{Draws, FRAME_GAP};
 use crate::protocol::Shot;
 use crate::steps::{self, Button, DRAG_FRAME, Drive, DriveShot, NodeValue, POLL, SETTLE, Step, Until};
 use crate::tree::Tree;
+use crate::wire::Busy;
 
 /// Plays the steps once the app has had `wait` to load, then quits the app.
 pub(crate) fn start(handle: AnyWindowHandle, steps_file: PathBuf, out: PathBuf, cx: &mut App) {
@@ -70,6 +72,9 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
             Step::Menus(name) => save_menus(out, name).map(|()| drive.menus.push(name.clone())),
             Step::Tree(name) => save_tree(handle, out, name, cx).await.map(|()| drive.trees.push(name.clone())),
             Step::Until(until) => wait_for_node(handle, until, cx).await,
+            Step::Idle(idle) => wait_for_idle(handle, idle.timeout, cx)
+                .await
+                .and_then(|waited| waited.map_err(|busy| crate::idle::still_busy(&busy, idle.timeout))),
             Step::Expect(check) => expect(handle, check, cx).await,
             Step::Compare(_) => {
                 Err("compare needs the app's server: drive an app built with a slate that serves, or with --to".into())
@@ -119,6 +124,7 @@ pub(crate) async fn act(handle: AnyWindowHandle, step: &Step, folder: &Path, cx:
         | Step::Menus(_)
         | Step::Tree(_)
         | Step::Until(_)
+        | Step::Idle(_)
         | Step::Expect(_)
         | Step::Compare(_)
         | Step::Back
@@ -173,6 +179,64 @@ pub(crate) async fn wait_for_node(handle: AnyWindowHandle, until: &Until, cx: &m
         }
         cx.background_executor().timer(POLL.min(timeout - waited)).await;
     }
+}
+
+/// Waits until the window is idle ([`crate::idle`]), looking again every
+/// [`SETTLE`]. Gives what was still busy at the last look when it runs out
+/// after `timeout` milliseconds; the outer error is a look that failed.
+pub(crate) async fn wait_for_idle(
+    handle: AnyWindowHandle,
+    timeout: u64,
+    cx: &mut AsyncApp,
+) -> Result<Result<(), Vec<Busy>>, String> {
+    let start = Instant::now();
+    let timeout = Duration::from_millis(timeout);
+    loop {
+        let busy = busy(handle, cx).await?;
+        if busy.is_empty() {
+            return Ok(Ok(()));
+        }
+        let waited = start.elapsed();
+        if waited >= timeout {
+            return Ok(Err(busy));
+        }
+        cx.background_executor().timer(SETTLE.min(timeout - waited)).await;
+    }
+}
+
+/// What keeps the window from being idle now, empty when it is: it's asked
+/// for two frames [`FRAME_GAP`] apart and the ones it draws are counted, then
+/// its tree is read for busy nodes.
+pub(crate) async fn busy(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Vec<Busy>, String> {
+    let draws = draws(handle, cx).await?;
+    let tree = read_tree(handle, cx, |tree| Ok(tree.clone())).await?;
+    Ok(crate::idle::reasons(draws, &tree, &crate::loading::now()))
+}
+
+#[cfg(target_os = "macos")]
+async fn draws(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Draws, String> {
+    // GPUI numbers its frames in the accessibility record, kept only while
+    // something reads the tree.
+    wake(handle, cx).await?;
+    let frame = |cx: &mut AsyncApp| {
+        cx.update_window(handle, |_, window, _| window.debug_a11y_tree_json())
+            .map_err(|error| format!("the window is gone: {error}"))?
+            .as_deref()
+            .and_then(crate::idle::frame_number)
+            .ok_or_else(|| "GPUI hasn't numbered a frame of the window yet".to_string())
+    };
+    let before = frame(cx)?;
+    crate::app::offer_frame(handle, cx);
+    let first = frame(cx)?;
+    cx.background_executor().timer(FRAME_GAP).await;
+    crate::app::offer_frame(handle, cx);
+    let after = frame(cx)?;
+    Ok(Draws { first: first.saturating_sub(before), after: after.saturating_sub(first) })
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn draws(_: AnyWindowHandle, _: &mut AsyncApp) -> Result<Draws, String> {
+    Err(NO_TREE.into())
 }
 
 /// Checks a node once, on a frame drawn now.
@@ -236,7 +300,7 @@ fn accessibility(window: &Window, pages: &[crate::page::Page]) -> Result<crate::
 /// GPUI builds the tree only once something asks for it, so the first time,
 /// ask, then give the app a frame to build it in.
 #[cfg(target_os = "macos")]
-async fn wake(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
+pub(crate) async fn wake(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
     let woke = cx
         .update_window(handle, |_, window, _| crate::mac::wake_accessibility(window))
         .map_err(|error| format!("the window is gone: {error}"))??;
@@ -407,6 +471,7 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
         | Step::Focus(_)
         | Step::Expect(_)
         | Step::Until(_)
+        | Step::Idle(_)
         | Step::Back
         | Step::Home
         | Step::TapOs(_)

@@ -329,6 +329,7 @@ impl Server {
             ("GET", "/info") => info(handle, cx).map(|info| Reply::json(&info)),
             ("GET", "/tree") => self.tree(handle, cx).await,
             ("GET", "/shot") => shot(handle, cx).await,
+            ("GET", "/idle") => idle(handle, cx).await,
             ("POST", "/act") => self.act(handle, &request.body, cx).await,
             ("POST", "/wait") => self.wait(handle, &request.body, cx).await,
             (method, path) => Err(Reply::error(404, "no_endpoint", format!("there's no {method} {path}"))),
@@ -442,10 +443,16 @@ impl Server {
         if timeout > MAX_WAIT_TIMEOUT {
             return Err(bad(format!("timeout is {timeout} ms; at most {MAX_WAIT_TIMEOUT}")));
         }
-        match (&wait.node, wait.changed) {
-            (Some(Target::Select(_)), _) => return Err(bad(SELECTOR)),
-            (Some(_), None) | (None, Some(_)) => {}
-            _ => return Err(bad("give node or changed, one of them")),
+        match (&wait.node, wait.changed, wait.idle) {
+            (Some(Target::Select(_)), _, _) => return Err(bad(SELECTOR)),
+            (Some(_), None, false) | (None, Some(_), false) => {}
+            (None, None, true) => {
+                return match crate::drive::wait_for_idle(handle, timeout, cx).await.map_err(internal)? {
+                    Ok(()) => Ok(Reply::json(&json!({}))),
+                    Err(busy) => Err(Reply::error(408, "timeout", crate::idle::still_busy(&busy, timeout))),
+                };
+            }
+            _ => return Err(bad("give node, changed or idle, one of them")),
         }
         let start = Instant::now();
         loop {
@@ -487,6 +494,8 @@ struct Wait {
     #[serde(default)]
     changed: Option<u64>,
     #[serde(default)]
+    idle: bool,
+    #[serde(default)]
     timeout: Option<u64>,
 }
 
@@ -522,7 +531,7 @@ fn act_step(value: &Value) -> Result<Step, Reply> {
 fn endpoint(key: &str) -> Option<&'static str> {
     Some(match key {
         "wait" => "the client sleeps for a wait",
-        "until" => "use POST /wait",
+        "until" | "idle" => "use POST /wait",
         "expect" | "tree" => "use GET /tree",
         "shot" | "compare" => "use GET /shot",
         "accessibility" => "use GET /tree and GET /shot, as slate doctor accessibility does",
@@ -650,7 +659,14 @@ fn info(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Info, Reply> {
         mode: if cfg!(debug_assertions) { "debug" } else { "release" }.into(),
         window: window(handle, cx)?,
         act: ACTS.map(String::from).to_vec(),
+        idle: true,
     })
+}
+
+/// Whether the window is idle now, and what keeps it from it if not.
+async fn idle(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Reply, Reply> {
+    let busy = crate::drive::busy(handle, cx).await.map_err(internal)?;
+    Ok(Reply::json(&wire::IdleAnswer { idle: busy.is_empty(), busy }))
 }
 
 #[cfg(target_os = "macos")]
@@ -846,6 +862,17 @@ mod tests {
         assert_eq!(code(&reply), (400, "bad_request".into()));
         let reply = act_step(&json!({ "shot": "home" })).unwrap_err();
         assert!(String::from_utf8_lossy(&reply.body).contains("GET /shot"));
+        let reply = act_step(&json!({ "idle": {} })).unwrap_err();
+        assert!(String::from_utf8_lossy(&reply.body).contains("POST /wait"));
+    }
+
+    #[test]
+    fn a_wait_for_idle_reads_from_its_body() {
+        let wait: Wait = serde_json::from_str(r#"{"idle": true, "timeout": 3000}"#).unwrap();
+        assert!(wait.idle && wait.node.is_none() && wait.changed.is_none());
+        assert_eq!(wait.timeout, Some(3000));
+        let wait: Wait = serde_json::from_str(r#"{"changed": 4}"#).unwrap();
+        assert!(!wait.idle);
     }
 
     #[test]
