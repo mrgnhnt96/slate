@@ -737,6 +737,7 @@ impl Values {
         let statement = match &eval.statement {
             Statement::Let { name, value } => Statement::Let { name: name.clone(), value: self.expr(value)? },
             Statement::Expect { cond, within } => Statement::Expect { cond: self.cond(cond)?, within: *within },
+            Statement::Assume(cond) => Statement::Assume(self.cond(cond)?),
             Statement::Type(value) => Statement::Type(self.expr(value)?),
             Statement::Set { node, value } => Statement::Set { node: self.target(node)?, value: self.expr(value)? },
             Statement::Log(value) => Statement::Log(self.expr(value)?),

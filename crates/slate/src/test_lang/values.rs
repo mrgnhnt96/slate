@@ -22,6 +22,7 @@
 //! let due = now + 3d | format "yyyy-MM-dd"   a date-time, plus or minus a span (ms s m h d w)
 //! let id = uuid                          random email, random name, random text 12, random digits 6
 //! expect number(#unread-badge) == unread - 1
+//! assume r.status == 200                 a script's value, where expect judges the screen's
 //! expect open contains "Lunch"           ==, !=, >=, <=, >, <, between 1 and 5,
 //!                                        contains, starts with, matches /re/, is empty
 //! type user.name into #name              also set #volume to level
@@ -330,6 +331,8 @@ pub enum Statement {
     Let { name: String, value: Expr },
     /// `expect <condition>`, or with a timeout, `wait for <condition>`.
     Expect { cond: Cond, within: Option<u64> },
+    /// `assume <condition>`: a check of a script's value, not of the app.
+    Assume(Cond),
     /// `type value`: the value as text, typed into what has focus.
     Type(Expr),
     /// `set sel to value`.

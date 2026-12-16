@@ -64,6 +64,7 @@ const STEPS: &[(&str, &str, &str)] = &[
     ("wait", "wait ${1:300ms}", "wait a while"),
     ("wait for", "wait for ${1:selector} within ${2:3s}", "until a check holds"),
     ("expect", "expect ${1:selector}", "a check holds now"),
+    ("assume", "assume ${1:value} == ${2:value}", "a script value holds, or the test stops as an error"),
     ("shot", "shot \"${1:name}\"", "a screenshot"),
     ("tree", "tree \"${1:name}\"", "the tree, saved"),
     ("menus", "menus \"${1:name}\"", "the menus, saved"),

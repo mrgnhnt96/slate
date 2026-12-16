@@ -86,6 +86,9 @@ mod cursor;
 mod defs;
 pub mod fill;
 mod import_path;
+mod judge;
+#[cfg(test)]
+mod judge_tests;
 mod statement;
 pub mod values;
 
@@ -642,6 +645,7 @@ fn read(
 ) -> (File, Defs, Vec<Error>) {
     let name = importer.reading.last().cloned().unwrap_or_default();
     let run = importer.loader.run_vars(&name);
+    let written: Vec<&str> = text.lines().collect();
     let (mut holes, lift_errors) = fill::lift(text, run.clone());
     let lifted = std::mem::take(&mut holes.text);
     let text = lifted.as_str();
@@ -804,6 +808,15 @@ fn read(
     errors.append(&mut reader.holes.found);
     errors.extend(reader.holes.untaken());
     errors.extend(reader.errors.drain(..).map(|error| reader.holes.place(error)));
+    // What checks judge is followed through the calls, so only from the file
+    // that's run.
+    if library.is_none() {
+        errors.extend(judge::judge(&file).into_iter().map(|found| {
+            let source = written.get(found.line.saturating_sub(1)).copied().unwrap_or_default();
+            let column = source.chars().take_while(|c| c.is_whitespace()).count() + 1;
+            Error { line: found.line, column, message: found.message, source: source.to_owned() }
+        }));
+    }
     errors.sort_by_key(|error| (error.line, error.column));
     errors.dedup();
     (file, reader.defs, errors)

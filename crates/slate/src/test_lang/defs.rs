@@ -350,6 +350,7 @@ pub(super) const TAKEN: &[&str] = &[
     "resize",
     "wait",
     "expect",
+    "assume",
     "compare",
     "record",
     "stop",

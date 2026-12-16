@@ -175,11 +175,19 @@ mod tests {
     #[test]
     fn data_stages_null_and_coalesce_read_and_a_wrong_stage_is_pointed_at() {
         let ok = "test \"t\" {\n  let u = {a: null, b: [1, 2]}\n  let k = u | keys | join \", \"\n  let n = u.a ?? null\n  \
-                  let r = u.b | sum | round 2\n  expect u | has \"a\"\n}\n";
+                  let r = u.b | sum | round 2\n  assume u | has \"a\"\n}\n";
         assert!(diagnose(ok).is_empty(), "{:?}", diagnose(ok));
         let found = diagnose("test \"t\" {\n  let k = [1] | wiggle\n}\n");
         assert_eq!(found.len(), 1);
         assert!(found[0].message.contains("flatten"), "{found:?}");
+    }
+
+    #[test]
+    fn a_check_of_a_script_value_is_pointed_at_with_its_fix() {
+        let found = diagnose("test \"t\" {\n  let n = 1\n  expect n == 1\n}\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.ends_with("check it with assume n == 1"), "{found:?}");
+        assert_eq!((found[0].range.start.line, found[0].range.start.character), (2, 2));
     }
 
     #[test]

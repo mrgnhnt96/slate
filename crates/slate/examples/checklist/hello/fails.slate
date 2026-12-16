@@ -27,5 +27,5 @@ test "baseline differs" @fails {
 
 // Plays after every test here, though each one failed, and sees how it ended.
 after each {
-  expect test.status == "failed"
+  assume test.status == "failed"
 }

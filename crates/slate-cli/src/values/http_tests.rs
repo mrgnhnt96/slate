@@ -179,11 +179,11 @@ fn gets_json_and_text_and_any_status() {
     let base = http_server();
     let said = play(
         &format!(
-            "  let r = http get \"{base}/text\"\n  expect r.status == 200\n  expect r.body == \"hello\"\n  \
-             let gone = http get \"{base}/missing\"\n  expect gone.status == 404\n  \
-             expect gone.body.error == \"no user\"\n  let moved = http get \"{base}/moved\"\n  \
-             expect moved.headers.location == \"/text\"\n  let none = http delete \"{base}/none\"\n  \
-             expect none.body == null"
+            "  let r = http get \"{base}/text\"\n  assume r.status == 200\n  assume r.body == \"hello\"\n  \
+             let gone = http get \"{base}/missing\"\n  assume gone.status == 404\n  \
+             assume gone.body.error == \"no user\"\n  let moved = http get \"{base}/moved\"\n  \
+             assume moved.headers.location == \"/text\"\n  let none = http delete \"{base}/none\"\n  \
+             assume none.body == null"
         ),
         Vec::new(),
     )
@@ -296,7 +296,7 @@ fn a_secret_is_masked_before_what_a_line_shows_is_cut_short() {
     let pad = "x".repeat(SHOWN - 22);
     let file = test_lang::parse(&format!(
         "test \"t\" {{\n  let login = http post \"{base}/login\" body {{ user: \"ann\" }}\n  \
-         let padded = {{ pad: \"{pad}\", token: login.body.token }}\n  log padded\n  expect padded == 1\n}}\n"
+         let padded = {{ pad: \"{pad}\", token: login.body.token }}\n  log padded\n  assume padded == 1\n}}\n"
     ))
     .unwrap_or_else(|errors| panic!("{}", errors[0].pointed()));
     let mut scope = Scope::new(7, "t", Path::new("src/main.rs"));
@@ -307,7 +307,7 @@ fn a_secret_is_masked_before_what_a_line_shows_is_cut_short() {
         // As the runner reports a line: what it shows, or the problem.
         let shown = match scope.run(&eval.statement, &eval.code, &mut fetch) {
             Ok(Done::Shown(shown)) => shown.unwrap_or_default(),
-            Ok(_) => unreachable!("only lets, a log and an expect"),
+            Ok(_) => unreachable!("only lets, a log and an assume"),
             Err(problem) => format!("{} / {}", problem.message, problem.actual.unwrap_or_default()),
         };
         said.push(scope.masked(&shown));

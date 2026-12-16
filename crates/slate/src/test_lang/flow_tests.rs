@@ -334,7 +334,7 @@ fn a_function_returns_a_value_to_a_let() {
     let lines = test_lines(GIVES, "  let x = add(1)");
     let [Line { action: Action::Call(call), .. }] = &lines[..] else { panic!("{lines:?}") };
     assert_eq!((call.name.as_str(), call.bind.as_deref()), ("add", Some("x")));
-    let lines = test_lines(GIVES, "  let x = two()\n  expect x == 2");
+    let lines = test_lines(GIVES, "  let x = two()\n  assume x == 2");
     assert_eq!(lines.len(), 2);
 }
 

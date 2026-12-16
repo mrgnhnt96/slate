@@ -2581,7 +2581,7 @@ mod tests {
         });
         let text = format!(
             "test \"t\" {{\n  let r = http post \"http://127.0.0.1:{}/login\" body {{password: \"hunter22\"}}\n  \
-             expect r.body.token == r.body.user\n}}\n",
+             assume r.body.token == r.body.user\n}}\n",
             fake.port
         );
         let test = crate::lang::tests(Path::new("t.slate"), &text, &mut unexpanded).unwrap().remove(0);

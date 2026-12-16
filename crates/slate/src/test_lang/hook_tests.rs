@@ -87,10 +87,10 @@ fn a_file_the_global_file_imports_has_global_hooks_played_once() {
 
 #[test]
 fn each_hooks_know_the_test_as_test_and_all_hooks_do_not() {
-    let text = "after each {\n  expect test.status == \"passed\"\n}\ntest \"t\" {\n}\n";
+    let text = "after each {\n  assume test.status == \"passed\"\n}\ntest \"t\" {\n}\n";
     read(text, None, vec![]).unwrap_or_else(|errors| panic!("{errors:?}"));
 
-    let said = messages(read("after all {\n  expect test.status == \"passed\"\n}\n", None, vec![]).unwrap_err());
+    let said = messages(read("after all {\n  assume test.status == \"passed\"\n}\n", None, vec![]).unwrap_err());
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].starts_with("2:"), "{said:?}");
 }
@@ -116,7 +116,7 @@ fn a_hook_says_what_is_wrong_with_it() {
 #[test]
 fn a_before_all_block_s_variables_are_the_file_s_tests_and_hooks() {
     // Its block comes after the tests that read it: it's read first.
-    let text = "test \"t\" {\n  type \"${token}\" into [id=\"${user.id}\"]\n  let out = shell text \"echo ${token}\"\n  expect user.id == 3\n}\nbefore each {\n  tap #row-${user.id}\n}\nafter all {\n  type token into #search\n}\nbefore all {\n  let token = \"abc\"\n  let user = { id: 3 }\n  if #banner is visible {\n    let hidden = 1\n  }\n}\n";
+    let text = "test \"t\" {\n  type \"${token}\" into [id=\"${user.id}\"]\n  let out = shell text \"echo ${token}\"\n  assume user.id == 3\n}\nbefore each {\n  tap #row-${user.id}\n}\nafter all {\n  type token into #search\n}\nbefore all {\n  let token = \"abc\"\n  let user = { id: 3 }\n  if #banner is visible {\n    let hidden = 1\n  }\n}\n";
     let file = read(text, None, vec![]).unwrap_or_else(|errors| panic!("{errors:?}"));
     let before = file.hooks.iter().find(|hook| hook.when == When::BeforeAll).unwrap();
     assert_eq!(before.lets, ["token", "user"], "an if's let is only its branch's");
