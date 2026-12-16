@@ -96,12 +96,13 @@ An `expect` step checks a node once, and an `until` step waits for a check to ho
 | `"text": "Hello"` | The node's text is exactly that. Or `{"equals": …}`, `{"contains": …}`, `{"starts_with": …}`, `{"matches": "^Hel+o"}` (a regex). Case counts. |
 | `"count": 3` | That many nodes match. Or `{"at_least": 3}`, `{"at_most": 3}`, `{"between": [1, 3]}`. |
 | `"value": 40` | The node's text is the number 40. Or `{"greater": 30}`, `{"less": 50}`, `{"between": [30, 50]}`. Only a plain number reads: `"40 %"`, `"1,000"` and `""` are not numbers, and fail. |
+| `"shows": "3"` | The text drawn in the node's area contains it, read from a fresh shot with the Mac's Vision, not from the tree ([shows](docs/visible-state.md#reading-the-drawn-text-with-shows)). Case counts. Needs the `slate` command; a miss says what it read: `"unread-badge" doesn't show "3": it reads "8"`. |
 
 Every `is` takes `not` (`"is": "not focused"`) and every text test a `not_` (`{"not_contains": "error"}`). A node's text is its value when it has one (what a text field holds), else its label. Every condition but `count` and `hidden` needs exactly one node to match.
 
 A check that fails says what it saw: `Button "Send" (id "send") at 24,245 is disabled`, or `24 nodes are row in #inbox: …`, or, when no node matched, the nodes most like what it named: `no node is "clickr" after 600 ms; nearest: Button "Clicked 0 times" (id "clicker") at 24,245.5`.
 
-A check judges only what the screen shows. [docs/visible-state.md](docs/visible-state.md) has the rules the checks are being built to, most of them not built yet: the states the tree reports, a state change that has to show in the node's pixels, `visible`, reading the drawn text with `shows`, and `assume` for script values.
+A check judges only what the screen shows. [docs/visible-state.md](docs/visible-state.md) has the rules the checks are being built to, most of them not built yet: the states the tree reports, a state change that has to show in the node's pixels, `visible`, reading the drawn text with `shows` (built), and `assume` for script values.
 
 ### Drive it by its accessibility tree
 
@@ -281,6 +282,7 @@ A check is a node and what holds of it ([checks](#checks)):
 | `text(#message) contains "by"`, `starts with "Hi"`, `matches /^Hi \w+$/i`, `is empty` | A text test, each also after `not`. A regex is between slashes, `\/` for a slash, with flags `i`, `m`, `s` and `x` after it. |
 | `count(row in #inbox) == 3`, `>= 3`, `<= 3`, `> 2`, `< 4`, `between 1 and 3` | How many nodes match. |
 | `number(#volume) == 40`, `> 30`, `< 50`, `between 30 and 50` | Its text is that number. |
+| `#unread-badge shows "3"` | The text drawn in it contains that, read from the screen. |
 
 A word followed by `(` is one of these; `text "Hello"` without one is a selector, a text node labelled "Hello".
 

@@ -2,7 +2,7 @@
 
 The rules for what a Slate test may judge: only what the screen shows, so a test passes only when a person looking at the app could see the result.
 
-This page is the spec the checks are built to. Most of it isn't built yet: [Where it stands](#where-it-stands) says which parts are. The tree's states, `shows`, the stricter `visible`, the script-value rule with `assume` and the report's state changes all follow it. Where this page and the code disagree, one of them is a bug.
+This page is the spec the checks are built to. Parts of it aren't built yet: [Where it stands](#where-it-stands) says which are. The tree's states and `shows` are built; the stricter `visible`, the script-value rule with `assume` and the report's state changes all follow it. Where this page and the code disagree, one of them is a bug.
 
 **Contents:** [The rule](#the-rule) · [Screen values and script values](#screen-values-and-script-values) · [Checking a script value with assume](#checking-a-script-value-with-assume) · [The states the tree reports](#the-states-the-tree-reports) · [A state change has to show](#a-state-change-has-to-show) · [Visible](#visible) · [Reading the drawn text with shows](#reading-the-drawn-text-with-shows) · [What Slate ignores](#what-slate-ignores) · [The run report](#the-run-report) · [Where it stands](#where-it-stands)
 
@@ -164,8 +164,6 @@ Only `is <state>` and `is not <state>` take this check. A selector that filters 
 
 ## Reading the drawn text with shows
 
-Not built yet: see [Where it stands](#where-it-stands).
-
 `expect <node> shows "text"` reads the text drawn in the node's area, not the text the tree gives it:
 
 ```text
@@ -173,18 +171,20 @@ expect #unread-badge shows "3"
 wait for #status shows "Saved" within 3s
 ```
 
-Slate crops the node's frame from a fresh shot and reads it with Apple's Vision text recognition on the Mac. On a phone connection, the shot is the one the app's server sends, read the same way on the Mac. The read text is its lines in reading order, joined with spaces, with each run of spaces cut to one; the check holds when that contains the expected text, with the same treatment of spaces. Case counts.
+Slate takes a fresh shot of the window and reads it with Apple's Vision text recognition on the Mac, with no language correction, so a code or a lone digit reads as it's drawn. On a phone connection, the shot is the one the app's server sends, read the same way on the Mac. Vision reads the whole shot, and Slate keeps the text drawn inside the node's frame: each line inside it, and of a line that crosses its edge, the characters whose middles are inside. Vision finds a lone `3` in a badge when it reads the window around it, and often misses it in the badge cut out alone. The read text is its lines in reading order (top to bottom, lines side by side left to right), joined with spaces, with each run of spaces cut to one; the check holds when that contains the expected text, with the same treatment of spaces. Case counts.
 
 When it doesn't hold, it fails with what it read:
 
 ```text
-#unread-badge doesn't show "3": it reads "8"
-#status doesn't show "Saved": it reads nothing
+"unread-badge" doesn't show "3": it reads "8"
+"status" doesn't show "Saved": it reads nothing
 ```
 
-`shows` on a node that isn't [visible](#visible) fails, saying so. `wait for … shows` reads a fresh shot each time it looks, every 250 ms, until it holds or its time runs out.
+`shows` on a node that isn't [visible](#visible) fails, saying so. `wait for … shows` reads a fresh tree and shot each time it looks, every 250 ms, until it holds or its time runs out. An `if` reads the screen the same way. A shot the app can't take, or a host that isn't a Mac, stops the test as an error.
 
-Reading the screen is slow next to reading the tree, so it runs only when a test asks for it with `shows`. `text(#node)` and every other check read the tree's text and never read pixels.
+`shows` needs the slate command and the app's server: a GPUI app launched by `slate drive`, with slate's `render` feature, or a connection. A release build that plays its own steps fails a `shows`, saying so.
+
+Reading the screen is slow next to reading the tree (a read takes about a quarter of a second), so it runs only when a test asks for it with `shows`. `text(#node)` and every other check read the tree's text and never read pixels.
 
 ## What Slate ignores
 
@@ -205,6 +205,6 @@ A node that came into the tree, or left it, during the step is listed as added o
 | Tree states | All eight are in the tree, selectors and node fields. A Mac app reports `selected`, `checked` and `expanded` from what the app set (a row's `selected` included), with `disabled` and `focused`; a web view in it adds `busy`, `invalid` and `current`. A Flutter app reports `selected`, `checked`, `expanded`, `disabled`, `focused` and `invalid`. |
 | `is <state>` | All eight check the tree only, and there's no pixel check. |
 | `is visible` | Its middle is in the window and not scrolled out of its scroll area. Covered, transparent and unpainted nodes count as visible. |
-| `shows` | Not built. |
+| `shows` | Built: on the Mac and on a phone connection's shot, read with Vision on the Mac. |
 | Script values | An `expect` takes a script value as its subject, and there's no `assume`. |
 | The report | Shows each step's time, expected and actual, and the shots it saved, but no state changes. |
