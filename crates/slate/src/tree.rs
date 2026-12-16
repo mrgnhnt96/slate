@@ -76,7 +76,7 @@ pub struct Node {
     #[serde(default, skip_serializing_if = "is_false")]
     pub hidden: bool,
     /// Its middle is out of view: outside the window, or scrolled out of a
-    /// scroll area it's in. See [`Tree::mark_clipped`].
+    /// scroll area or list it's in. See [`Tree::mark_clipped`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub clipped: bool,
     /// Something drawn after it, and so over it, takes its middle: a click
@@ -447,9 +447,9 @@ impl Tree {
     }
 
     /// Marks each node whose middle is out of view: outside the top nodes
-    /// (the window), or outside a scroll area or web view it's in, scrolled
-    /// out of it. Other nodes don't clip what's in them, since a popover can
-    /// draw outside the node that holds it.
+    /// (the window), or outside a scroll area, web view or list of rows it's
+    /// in, scrolled out of it. Other nodes don't clip what's in them, since
+    /// a popover can draw outside the node that holds it.
     pub fn mark_clipped(&mut self) {
         fn walk(nodes: &mut [Node], view: Option<Frame>) {
             for node in nodes {
@@ -550,15 +550,26 @@ fn takes_hits(node: &Node) -> bool {
 }
 
 /// The area what's inside `node` shows in, given the area `node` shows in:
-/// the top node (the window) starts it, and a scroll area or web view cuts
-/// it to its own frame.
+/// the top node (the window) starts it, and a scroll area, web view, or
+/// list of rows ([`holds_rows`]) cuts it to its own frame.
 fn inner_view(node: &Node, view: Option<Frame>) -> Option<Frame> {
-    let clips = scrolls(node) || same_role("WebArea", &node.role);
+    let clips = scrolls(node) || holds_rows(node) || same_role("WebArea", &node.role);
     match view {
         None if !node.frame.is_empty() => Some(node.frame),
         Some(view) if clips && !node.frame.is_empty() => Some(view.intersect(&node.frame)),
         view => view,
     }
+}
+
+/// Whether the node is a list, table, grid or tree, which shows its rows
+/// only inside its own frame. A list that scrolls need not say so: a GPUI
+/// `div` with `overflow_y_scroll` reaches the tree as a plain `List`, with
+/// no scroll role or action, and the rows scrolled out of it keep frames
+/// outside it, over whatever is drawn there.
+fn holds_rows(node: &Node) -> bool {
+    ["List", "ListBox", "Table", "Grid", "Tree", "TreeGrid", "Outline"]
+        .iter()
+        .any(|role| same_role(role, &node.role) || same_role(role, &node.mac_role))
 }
 
 /// Whether the node scrolls what's in it: a scroll area, or one that takes
@@ -797,6 +808,30 @@ mod tests {
         assert!(!covered("sheet") && !covered("row-9"), "the layer itself covers nothing");
         let json = serde_json::to_value(tree.find(&Target::Id("row-1".into())).unwrap()).unwrap();
         assert_eq!(json["covered"], true);
+    }
+
+    #[test]
+    fn a_list_clips_rows_scrolled_out_of_it_with_no_scroll_role() {
+        // GPUI's overflow_y_scroll list: a plain List, no scroll action,
+        // scrolled down so row-1 sits above it, over a card drawn earlier.
+        let at = |x: f32, y: f32, width: f32, height: f32| Frame { x, y, width, height };
+        let mut card = node("Label", Some("lazy"), Some("Built in render"), vec![]);
+        card.frame = at(400., 0., 200., 56.);
+        let mut above = node("ListItem", Some("row-1"), Some("Row 1"), vec![]);
+        above.frame = at(400., 10., 300., 34.);
+        let mut shown = node("ListItem", Some("row-5"), Some("Row 5"), vec![]);
+        shown.frame = at(400., 100., 300., 34.);
+        let mut list = node("List", Some("rows"), Some("Rows"), vec![above, shown]);
+        list.frame = at(400., 80., 300., 200.);
+        let mut window = node("Window", None, None, vec![card, list]);
+        window.frame = at(0., 0., 800., 500.);
+        let mut tree = Tree { nodes: vec![window] };
+        tree.mark_clipped();
+        tree.mark_covered();
+        let get = |id: &str| tree.find(&Target::Id(id.into())).unwrap();
+        assert!(get("row-1").clipped, "scrolled out of the list");
+        assert!(!get("row-5").clipped);
+        assert!(!get("lazy").covered, "row-1 isn't drawn where it would cover the card");
     }
 
     #[test]

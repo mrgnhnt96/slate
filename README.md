@@ -150,7 +150,7 @@ A selector says which nodes, the way a person would describe them. It's checked 
 
 Filters written after a space at the end of an `in` apply to what it finds, so `row in #inbox :has(#unread-dot) first` is the first row with an unread dot, while `row in #inbox:has(#unread-dot)` looks in an inbox that has one.
 
-Hidden nodes, and everything inside them, are skipped unless the selector asks for `[hidden]`. A node whose middle is outside the window, or scrolled out of a scroll area it's in, is `clipped`: it's found, but can't be pressed or clicked until a step scrolls to it.
+Hidden nodes, and everything inside them, are skipped unless the selector asks for `[hidden]`. A node whose middle is outside the window, or scrolled out of a scroll area or list it's in, is `clipped`: it's found, but can't be pressed or clicked until a step scrolls to it.
 
 A `tree` step's file holds the window's nodes, each with:
 

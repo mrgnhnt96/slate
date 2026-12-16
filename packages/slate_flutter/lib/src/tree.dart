@@ -320,8 +320,9 @@ class SlateTree {
   }
 
   /// Marks each node whose middle is out of view: outside the top node (the
-  /// view), or outside a scroll area it's in, scrolled out of it. Other
-  /// nodes don't clip what's in them. The same rule as `tree.rs`.
+  /// view), or outside a scroll area or list of rows it's in, scrolled out
+  /// of it. Other nodes don't clip what's in them. The same rule as
+  /// `tree.rs`.
   void markClipped() {
     void walk(List<SlateNode> nodes, SlateFrame? view) {
       for (final node in nodes) {
@@ -395,11 +396,15 @@ class _Painted {
 /// frame.
 SlateFrame? _innerView(SlateNode node, SlateFrame? view) {
   if (view == null && !node.frame.isEmpty) return node.frame;
-  if (view != null && _scrolls(node) && !node.frame.isEmpty) return view.intersect(node.frame);
+  if (view != null && (_scrolls(node) || _holdsRows(node)) && !node.frame.isEmpty) return view.intersect(node.frame);
   return view;
 }
 
 bool _scrolls(SlateNode node) => node.role == 'ScrollView' || node.actions.any((action) => action.startsWith('scroll'));
+
+/// Whether the node is a list, table, grid or tree, which shows its rows
+/// only inside its own frame, scrolling or not. The same rule as `tree.rs`.
+bool _holdsRows(SlateNode node) => const {'List', 'ListBox', 'Table', 'Grid', 'Tree', 'TreeGrid'}.contains(node.role);
 
 /// The node's `role`, from the first row of docs/protocol.md's Flutter roles
 /// table that fits.
