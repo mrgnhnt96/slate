@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:slate_flutter/src/driver.dart';
 import 'package:slate_flutter/src/target.dart';
+import 'package:slate_flutter/src/tree.dart';
 
 import 'helpers.dart';
 
@@ -205,6 +206,28 @@ void main() {
     expect(below.every((row) => row.clipped), isTrue);
     expect(tree.outOfView(below.first), isTrue);
     driver.dispose();
+  });
+
+  test('a list clips a row outside it, with no scroll role or action', () {
+    SlateNode node(String role, String id, SlateFrame frame, [List<SlateNode> children = const []]) => SlateNode(
+      ref: id.hashCode,
+      role: role,
+      id: id,
+      frame: frame,
+      enabled: true,
+      focused: false,
+      children: children,
+    );
+    final card = node('Label', 'card', const SlateFrame(400, 0, 200, 56));
+    final above = node('ListItem', 'row-1', const SlateFrame(400, 10, 300, 34));
+    final shown = node('ListItem', 'row-5', const SlateFrame(400, 100, 300, 34));
+    final list = node('List', 'rows', const SlateFrame(400, 80, 300, 200), [above, shown]);
+    SlateTree([
+      node('Window', 'window', const SlateFrame(0, 0, 800, 500), [card, list]),
+    ]);
+    expect(above.clipped, isTrue);
+    expect(shown.clipped, isFalse);
+    expect(card.covered, isFalse);
   });
 
   testWidgets('a node painted over another\'s middle covers it, whatever order they read in', (tester) async {
