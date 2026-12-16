@@ -1,7 +1,9 @@
 //! A real iPhone, touched through CoreDevice's HID service from the Mac:
 //! nothing is installed on the phone and nothing is signed, and the Mac's
 //! own cursor and keyboard are never used. Apple opened that service to
-//! the Mac in iOS 27; an older phone answers `CoreDeviceError 9021`.
+//! the Mac in iOS 27; an older phone answers `CoreDeviceError 9021`, and is
+//! touched through WebDriverAgent instead, an XCUITest runner slate builds
+//! for it once (see [`super::iphone_wda`]) and the worker runs.
 //!
 //! The touches come from a Python worker, [`WORKER`], run with
 //! [pymobiledevice3](https://github.com/doronz88/pymobiledevice3). slate
@@ -44,12 +46,13 @@ pub const PYMOBILEDEVICE3: &str = "pymobiledevice3==11.41.2";
 /// How to install uv, which installs pymobiledevice3.
 pub const INSTALL_UV: &str = "brew install uv";
 
-/// The first iOS whose HID service takes touches from the Mac.
-pub const FIRST_IOS: u32 = 27;
+/// The first iOS slate reaches a phone on: the worker's tunnel needs it.
+pub const FIRST_IOS: u32 = 17;
 
 /// How long a new worker gets to say it's ready: opening the tunnel and
-/// the touch session takes about a second and a half.
-const START: Duration = Duration::from_secs(60);
+/// the touch session takes about a second and a half, starting
+/// WebDriverAgent about fifteen, more when it's first installed.
+const START: Duration = Duration::from_secs(180);
 
 /// How long one request gets, a long press or a slow drag included.
 const REQUEST: Duration = Duration::from_secs(30);
@@ -97,6 +100,26 @@ struct Running {
     worker: Box<dyn Worker>,
     /// The screen's width and height in points, upright.
     upright: (u32, u32),
+    /// Whether it touches through WebDriverAgent, which takes points of
+    /// the screen as it's turned, not places on the HID touchscreen.
+    wda: bool,
+}
+
+/// How the worker that's running takes places.
+struct Places {
+    orientation: Orientation,
+    upright: (u32, u32),
+    wda: bool,
+}
+
+impl Places {
+    /// A point on the screen as it's turned, as the worker takes it.
+    fn of(&self, (x, y): (i32, i32)) -> Value {
+        match self.wda {
+            true => json!([x.max(0), y.max(0)]),
+            false => json!(hid_place(self.orientation.upright((x as f64, y as f64), self.upright), self.upright)),
+        }
+    }
 }
 
 impl Iphone {
@@ -113,15 +136,15 @@ impl Iphone {
     /// not, so the next one starts afresh: a lost tunnel doesn't come back.
     /// One that refuses a touch because the phone is locked is kept: its
     /// tunnel is fine, and the touch goes once the phone is unlocked.
-    fn ask(&self, request: Value) -> Result<(Value, (u32, u32)), String> {
+    fn ask(&self, request: Value) -> Result<(Value, (u32, u32), bool), String> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.running.is_none() {
             state.running = Some(self.start(&mut state)?);
         }
         let running = state.running.as_mut().expect("started");
-        let upright = running.upright;
+        let (upright, wda) = (running.upright, running.wda);
         match running.worker.ask(&request, REQUEST) {
-            Ok(answer) if answer["error"].is_null() => Ok((answer, upright)),
+            Ok(answer) if answer["error"].is_null() => Ok((answer, upright, wda)),
             Ok(answer) if answer["locked"] == true => {
                 Err(format!("{}: {}", request["op"].as_str().unwrap_or("request"), text(&answer["error"])))
             }
@@ -141,6 +164,8 @@ impl Iphone {
     /// Gets a worker: the one kept warm, else a new one. A new one checks
     /// the phone's iOS and that the developer disk image is mounted, which
     /// goes away when the phone restarts: only then does slate mount it.
+    /// A phone older than iOS 27 needs WebDriverAgent built for it: slate
+    /// builds it the first time.
     fn start(&self, state: &mut State) -> Result<Running, String> {
         let (mut worker, mut ready) = (state.start)(&self.udid)?;
         if ready["mount"] == true {
@@ -150,6 +175,11 @@ impl Iphone {
                 .tools
                 .run("xcrun", &words(&mount), &[])
                 .map_err(|why| format!("mounting the developer disk image: {why}"))?;
+            (worker, ready) = (state.start)(&self.udid)?;
+        }
+        if ready["wda"] == true {
+            worker.stop();
+            super::iphone_wda::build(state.tools.as_mut(), &home()?, &self.udid)?;
             (worker, ready) = (state.start)(&self.udid)?;
         }
         let name = ready["name"].as_str().unwrap_or(&self.udid).to_owned();
@@ -178,20 +208,14 @@ impl Iphone {
             worker.stop();
             return Err(format!("the HID worker didn't give the screen's size: {ready}"));
         };
-        Ok(Running { worker, upright: (width, height) })
+        Ok(Running { worker, upright: (width, height), wda: ready["touch"] == "wda" })
     }
 
-    /// How SpringBoard is turned now, and the upright screen.
-    fn turned(&self) -> Result<(Orientation, (u32, u32)), String> {
-        let (answer, upright) = self.ask(json!({ "op": "orientation" }))?;
-        Ok((Orientation::from(answer["orientation"].as_u64().unwrap_or(1)), upright))
-    }
-
-    /// A point on the screen as it's turned, as a place on the HID
-    /// touchscreen, which is always upright.
-    fn place(&self, (x, y): (i32, i32)) -> Result<[u32; 2], String> {
-        let (orientation, upright) = self.turned()?;
-        Ok(hid_place(orientation.upright((x as f64, y as f64), upright), upright))
+    /// How SpringBoard is turned now, the upright screen, and how the
+    /// worker takes places.
+    fn turned(&self) -> Result<Places, String> {
+        let (answer, upright, wda) = self.ask(json!({ "op": "orientation" }))?;
+        Ok(Places { orientation: Orientation::from(answer["orientation"].as_u64().unwrap_or(1)), upright, wda })
     }
 }
 
@@ -205,19 +229,18 @@ impl Touch for Iphone {
     }
 
     fn screen(&self) -> Result<(u32, u32), String> {
-        let (orientation, (width, height)) = self.turned()?;
+        let Places { orientation, upright: (width, height), .. } = self.turned()?;
         Ok(if orientation.is_landscape() { (height, width) } else { (width, height) })
     }
 
     fn tap(&self, x: i32, y: i32, count: u32) -> Result<(), String> {
-        let at = self.place((x, y))?;
+        let at = self.turned()?.of((x, y));
         self.ask(json!({ "op": "tap", "at": at, "count": count.max(1) })).map(drop)
     }
 
     fn swipe(&self, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<(), String> {
-        let (orientation, upright) = self.turned()?;
-        let place = |(x, y): (i32, i32)| hid_place(orientation.upright((x as f64, y as f64), upright), upright);
-        self.ask(json!({ "op": "drag", "from": place(from), "to": place(to), "ms": ms })).map(drop)
+        let places = self.turned()?;
+        self.ask(json!({ "op": "drag", "from": places.of(from), "to": places.of(to), "ms": ms })).map(drop)
     }
 
     fn key(&self, key: &str) -> Result<(), String> {
@@ -237,7 +260,7 @@ impl Touch for Iphone {
     /// The frontmost app's elements with a label, read through the
     /// accessibility daemon, framed in points of the screen as it's turned.
     fn elements(&self) -> Result<Vec<Element>, String> {
-        let (answer, _) = self.ask(json!({ "op": "elements" }))?;
+        let (answer, ..) = self.ask(json!({ "op": "elements" }))?;
         Ok(elements(&answer["elements"]))
     }
 }
@@ -311,8 +334,8 @@ fn too_old(name: &str, version: &str) -> Option<String> {
     let major = version.split('.').next()?.parse::<u32>().ok()?;
     (major < FIRST_IOS).then(|| {
         format!(
-            "{name} runs iOS {version}; touches from the Mac reach an iPhone on iOS {FIRST_IOS} or later, \
-             through CoreDevice's HID service. Older phones need an XCUITest runner slate doesn't have yet"
+            "{name} runs iOS {version}; slate touches an iPhone on iOS {FIRST_IOS} or later, through a tunnel \
+             CoreDevice opens to it"
         )
     })
 }
@@ -777,14 +800,45 @@ mod tests {
 
     #[test]
     fn an_older_iphone_is_refused_before_it_is_touched() {
-        let old = phone("18.7", 1, None);
+        let old = phone("16.7", 1, None);
         let why = old.iphone.tap(1, 2, 1).unwrap_err();
-        assert!(why.contains("Morgans iPhone runs iOS 18.7") && why.contains("iOS 27 or later"), "{why}");
+        assert!(why.contains("Morgans iPhone runs iOS 16.7") && why.contains("iOS 17 or later"), "{why}");
         assert!(old.sent.lock().unwrap().is_empty());
         assert_eq!(*old.stops.lock().unwrap(), 1, "its worker is stopped");
         let unread = phone("", 1, None);
         unread.iphone.tap(1, 2, 1).unwrap();
         assert_eq!(*unread.starts.lock().unwrap(), 1, "a version it can't read doesn't stop it");
+    }
+
+    #[test]
+    fn a_phone_before_ios_27_is_touched_in_points_through_webdriveragent() {
+        let mut turned = ready("18.7.12", 3);
+        turned["touch"] = json!("wda");
+        let phone = phone_saying(vec![turned], "18.7.12", None);
+        assert_eq!(phone.iphone.screen().unwrap(), (874, 402));
+        phone.iphone.tap(10, 20, 2).unwrap();
+        phone.iphone.swipe((-5, 30), (400, 30), 300).unwrap();
+        phone.iphone.home().unwrap();
+        assert_eq!(
+            sent(&phone),
+            [
+                json!({"op": "tap", "at": [10, 20], "count": 2}),
+                json!({"op": "drag", "from": [0, 30], "to": [400, 30], "ms": 300}),
+                json!({"op": "button", "page": 12, "code": 64, "hold": 0.05}),
+            ],
+            "points of the screen as it's turned, not HID places"
+        );
+    }
+
+    #[test]
+    fn builds_webdriveragent_when_the_worker_finds_none() {
+        let unbuilt = json!({"error": "WebDriverAgent isn't built for this phone", "wda": true, "ios": "18.7.12"});
+        let phone = phone_saying(vec![unbuilt], "18.7.12", None);
+        let why = phone.iphone.tap(1, 2, 1).unwrap_err();
+        assert!(why.contains("no Apple Development certificate"), "it went to sign the build: {why}");
+        assert_eq!(*phone.stops.lock().unwrap(), 1, "the worker that found none is stopped");
+        let ran = phone.xcrun.lock().unwrap().clone();
+        assert!(ran[0].starts_with("security find-certificate"), "{ran:?}");
     }
 
     #[test]
@@ -868,7 +922,8 @@ mod tests {
         assert_eq!(ios_version(&listed("27.3"), &UDID.to_lowercase()), Some(("Morgans iPhone".into(), "27.3".into())));
         assert_eq!(ios_version(&listed("27.3"), "other"), None);
         assert_eq!(ios_version("not json", UDID), None);
-        assert!(too_old("x", "26.4").is_some_and(|why| why.contains("x runs iOS 26.4")));
+        assert!(too_old("x", "16.7").is_some_and(|why| why.contains("x runs iOS 16.7")));
+        assert_eq!(too_old("x", "18.7.12"), None);
         assert_eq!(too_old("x", "27.0"), None);
         assert_eq!(too_old("x", "beta"), None);
     }

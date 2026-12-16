@@ -3,8 +3,9 @@
 # inside the app: real taps, long presses and swipes, and the Back and Home
 # buttons. The slate_flutter example is the app, on an Android phone or
 # emulator over adb (`adb shell input`), on an iOS simulator over idb
-# (`idb ui`) and on a real iPhone on iOS 27 or later over CoreDevice's HID
-# service (a pymobiledevice3 worker run with uv).
+# (`idb ui`) and on a real iPhone over CoreDevice's HID service on iOS 27
+# or later, or WebDriverAgent from iOS 17 (a pymobiledevice3 worker run
+# with uv either way).
 #
 # On each device it checks that
 #   - a test file of taps, a double tap, a long press and swipes like a

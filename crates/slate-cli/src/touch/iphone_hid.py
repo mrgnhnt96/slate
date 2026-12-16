@@ -1,5 +1,9 @@
-# Touches a real iPhone (iOS 27 or later) through CoreDevice's HID service,
-# the way a finger does, from the Mac. slate's iPhone backend writes this
+# Touches a real iPhone through CoreDevice's HID service, the way a finger
+# does, from the Mac: on iOS 27 or later. An older phone (iOS 17 to 26) is
+# touched through WebDriverAgent, an XCUITest runner on the phone, which
+# slate builds for it once and this worker runs with xcodebuild while it
+# runs; it's reached through the same tunnel, on port 8100, so neither the
+# Mac's network nor its own cursor is used. slate's iPhone backend writes this
 # file next to the pymobiledevice3 it installs once, and starts it as
 #
 #   <env>/bin/python iphone_hid.py <udid> <socket> <idle seconds> <version>
@@ -17,11 +21,14 @@
 # A client starts with {"op": "hello"}, answered once the phone is ready:
 #
 #   {"ready": true, "width": 402, "height": 874, "orientation": 1,
-#    "ios": "27.3", "name": "Morgans iPhone", "pid": 123}
+#    "touch": "hid", "ios": "27.3", "name": "Morgans iPhone", "pid": 123}
 #
-# with the screen's size in points, upright, and how SpringBoard is turned;
-# or why it couldn't start, {"error": "...", "ios": ..., "name": ...}, with
-# "mount": true when the disk image isn't mounted, and then it stops. Then:
+# with the screen's size in points, upright, how SpringBoard is turned and
+# what touches it, "hid" or "wda"; or why it couldn't start,
+# {"error": "...", "ios": ..., "name": ...}, with "mount": true when the
+# disk image isn't mounted, or "wda": true when the phone needs
+# WebDriverAgent and slate hasn't built it for this phone (in
+# wda/<udid> next to the socket), and then it stops. Then:
 #
 #   {"op": "orientation"}                       -> {"orientation": 1..4}
 #   {"op": "tap", "at": [x, y], "count": 2}     -> {"ok": true}
@@ -31,15 +38,20 @@
 #   {"op": "elements"}  -> {"elements": [{"label": "Allow", "frame": [x, y, w, h]}, ...]}
 #
 # Places are the HID touchscreen's own, 0..65535 across and down the
-# upright screen: slate turns points into them. A drag that doesn't move is
-# a press held for `ms`. A request that fails answers {"error": "..."}.
+# upright screen: slate turns points into them. Through WebDriverAgent
+# they're points of the screen as it's turned, which it takes as they are.
+# A drag that doesn't move is a press held for `ms`. A request that fails
+# answers {"error": "..."}.
 #
 # A tap, drag or key on a locked phone, or one whose screen is off, is
 # refused with {"error": "...", "locked": true}: iOS takes those touches and
 # drops them, or hands them to the lock screen, while the app, suspended,
 # stops answering. Buttons still go, so Home and the side button work.
-# Phones before iOS 27.2 can't say, and are touched as they are.
+# Phones from iOS 27 to 27.1 can't say, and are touched as they are; one
+# touched through WebDriverAgent is asked through it.
 #
+# Through WebDriverAgent, `elements` is its read of the frontmost app's
+# tree (the phone has no remoteAXService before iOS 27). Otherwise
 # `elements` reads the screen through the accessibility daemon's
 # remoteAXService (axauditd), as Xcode's Device Hub does: it walks the
 # frontmost app's accessibility tree and gives every element with a label,
@@ -105,6 +117,12 @@ LOCKED = "com.apple.springboard.lockstate"
 BLANKED = "com.apple.springboard.hasBlankedScreen"
 # The accessibility session closes after this long without a screen read.
 AX_IDLE_SECONDS = 30
+
+
+def major(version):
+    """An iOS version's first number, 0 when it can't be read."""
+    head = (version or "").split(".")[0]
+    return int(head) if head.isdigit() else 0
 
 
 def log(text):
@@ -693,12 +711,224 @@ async def end_orphan(rsd, marker):
         os.unlink(marker)
 
 
+# The first iOS whose HID service takes touches from the Mac: an older
+# phone is touched through WebDriverAgent.
+HID_FIRST_IOS = 27
+# WebDriverAgent's port on the phone, reached through the tunnel.
+WDA_PORT = 8100
+# How long WebDriverAgent gets to answer once xcodebuild has started it:
+# about fifteen seconds, more the first time, when it's installed.
+WDA_START_SECONDS = 150
+# How long one request to WebDriverAgent gets.
+WDA_REQUEST_SECONDS = 30
+# How long xcodebuild gets to stop before it's killed.
+WDA_STOP_SECONDS = 10
+# The attributes a screen read leaves out, so WebDriverAgent asks less.
+WDA_LEFT_OUT = "visible,accessible,enabled,value,placeholderValue,selected,hittable,index"
+# The keys a HID usage code types, through WebDriverAgent.
+WDA_KEYS = {40: "\n", 42: "\b", 43: "\t", 44: " "}
+# The buttons on HID's consumer page WebDriverAgent presses, by name.
+WDA_BUTTONS = {0x40: "home", 0xE9: "volumeUp", 0xEA: "volumeDown"}
+
+
+class WdaError(Exception):
+    pass
+
+
+class Wda:
+    """WebDriverAgent, an XCUITest runner, on a phone too old for the HID
+    service: xcodebuild runs it from the build slate made for this phone,
+    and its HTTP server is reached through the phone's tunnel."""
+
+    def __init__(self, rsd, process, log_path):
+        self.rsd = rsd
+        self.process = process
+        self.log_path = log_path
+        self.session = None
+
+    @staticmethod
+    def built(home, udid):
+        """The build slate made for this phone, or None."""
+        products = os.path.join(home, "wda", udid, "Build", "Products")
+        with contextlib.suppress(FileNotFoundError):
+            runs = sorted(name for name in os.listdir(products) if name.endswith(".xctestrun"))
+            if runs:
+                return os.path.join(products, runs[-1])
+        return None
+
+    @classmethod
+    async def start(cls, rsd, udid, xctestrun):
+        folder = os.path.dirname(os.path.dirname(os.path.dirname(xctestrun)))
+        log_path = os.path.join(folder, "run.log")
+        with open(log_path, "w") as out:
+            process = await asyncio.create_subprocess_exec(
+                "xcodebuild", "test-without-building", "-xctestrun", xctestrun,
+                "-destination", f"id={udid}", "-derivedDataPath", os.path.join(folder, "run"),
+                stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
+            )
+        wda = cls(rsd, process, log_path)
+        log(f"WebDriverAgent starting: xcodebuild {process.pid}")
+        try:
+            await wda.ready()
+            await wda.new_session()
+        except BaseException:
+            await wda.stop()
+            raise
+        return wda
+
+    async def ready(self):
+        began = time.monotonic()
+        while time.monotonic() - began < WDA_START_SECONDS:
+            if self.process.returncode is not None:
+                raise WdaError(f"WebDriverAgent stopped while starting: {self.tail()}")
+            with contextlib.suppress(OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, WdaError, ValueError):
+                status = await self.http("GET", "/status", timeout=3)
+                if status.get("ready"):
+                    log(f"WebDriverAgent ready in {time.monotonic() - began:.1f}s")
+                    return
+            await asyncio.sleep(1)
+        raise WdaError(f"WebDriverAgent didn't answer in {WDA_START_SECONDS}s: {self.tail()}")
+
+    def tail(self):
+        with contextlib.suppress(OSError):
+            with open(self.log_path, errors="replace") as file:
+                lines = [line.strip() for line in file if line.strip()]
+            said = [line for line in lines if "error" in line.lower() or "fail" in line.lower()]
+            return " / ".join((said or lines)[-3:]) + f" (its log: {self.log_path})"
+        return f"(its log: {self.log_path})"
+
+    async def http(self, method, path, body=None, timeout=WDA_REQUEST_SECONDS):
+        """One request, on a connection of its own; its answer's value."""
+        reader, writer = await asyncio.wait_for(self.rsd.open_connection(self.rsd.service.address[0], WDA_PORT), timeout)
+        try:
+            data = json.dumps(body).encode() if body is not None else b""
+            head = (
+                f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n"
+            )
+            writer.write(head.encode() + data)
+            await writer.drain()
+
+            async def answer():
+                lines = (await reader.readuntil(b"\r\n\r\n")).decode(errors="replace").split("\r\n")
+                length = next((int(line.split(":", 1)[1]) for line in lines if line.lower().startswith("content-length:")), 0)
+                return lines[0], await reader.readexactly(length)
+
+            status, payload = await asyncio.wait_for(answer(), timeout)
+        finally:
+            writer.close()
+        value = json.loads(payload or b"{}").get("value")
+        if " 200 " not in f"{status} ":
+            kind = value.get("error", "") if isinstance(value, dict) else ""
+            message = value.get("message", status) if isinstance(value, dict) else status
+            raise WdaError(f"{kind}: {message}" if kind else message)
+        return value
+
+    async def new_session(self):
+        # A Flutter app never goes idle: don't wait for it to.
+        capabilities = {"shouldWaitForQuiescence": False, "waitForIdleTimeout": 0}
+        created = await self.http("POST", "/session", {"capabilities": {"alwaysMatch": capabilities}})
+        self.session = created.get("sessionId") if isinstance(created, dict) else None
+        if not self.session:
+            raise WdaError(f"WebDriverAgent made no session: {created}")
+
+    async def in_session(self, method, path, body=None):
+        """A request in the session, made again in a new one when the
+        session is gone."""
+        try:
+            return await self.http(method, f"/session/{self.session}{path}", body)
+        except WdaError as error:
+            if "session" not in str(error):
+                raise
+        await self.new_session()
+        return await self.http(method, f"/session/{self.session}{path}", body)
+
+    async def actions(self, moves):
+        finger = {"type": "pointer", "id": "finger", "parameters": {"pointerType": "touch"}, "actions": moves}
+        await self.in_session("POST", "/actions", {"actions": [finger]})
+
+    async def tap(self, at, count):
+        x, y = at
+        moves = []
+        for n in range(max(count, 1)):
+            if n:
+                moves.append({"type": "pause", "duration": round(BETWEEN_TAPS_SECONDS * 1000)})
+            moves += [
+                {"type": "pointerMove", "duration": 0, "x": x, "y": y},
+                {"type": "pointerDown", "button": 0},
+                {"type": "pause", "duration": round(TAP_SECONDS * 1000)},
+                {"type": "pointerUp", "button": 0},
+            ]
+        await self.actions(moves)
+
+    async def drag(self, start, end, ms):
+        (x1, y1), (x2, y2) = start, end
+        held = (
+            {"type": "pause", "duration": max(ms, 0)}
+            if (x1, y1) == (x2, y2)
+            else {"type": "pointerMove", "duration": max(ms, 0), "x": x2, "y": y2}
+        )
+        await self.actions([
+            {"type": "pointerMove", "duration": 0, "x": x1, "y": y1},
+            {"type": "pointerDown", "button": 0},
+            held,
+            {"type": "pointerUp", "button": 0},
+        ])
+
+    async def button(self, page, code):
+        name = WDA_BUTTONS.get(code) if page == 0x0C else None
+        if name is None:
+            raise WdaError(f"WebDriverAgent presses Home and the volume buttons, not HID {page:#x}/{code:#x}")
+        if name == "home":
+            await self.http("POST", "/wda/homescreen")
+        else:
+            await self.in_session("POST", "/wda/pressButton", {"name": name})
+
+    async def key(self, usage):
+        text = WDA_KEYS.get(usage)
+        if text is None:
+            raise WdaError(f"WebDriverAgent types Return, Backspace, Tab and Space, not HID usage {usage}")
+        await self.in_session("POST", "/wda/keys", {"value": [text]})
+
+    async def locked(self):
+        return bool(await self.http("GET", "/wda/locked"))
+
+    async def elements(self):
+        """Every element of the frontmost app with a label and a frame on
+        the screen, in points of the screen as it's turned."""
+        tree = await self.in_session("GET", f"/source?format=json&excluded_attributes={WDA_LEFT_OUT}")
+        found, stack = [], [tree] if isinstance(tree, dict) else []
+        while stack and len(found) < AX_ELEMENTS:
+            element = stack.pop()
+            stack.extend(reversed(element.get("children") or []))
+            label, rect = element.get("label"), element.get("rect") or {}
+            frame = [rect.get(key) for key in ("x", "y", "width", "height")]
+            if label and label.strip() and all(isinstance(n, (int, float)) for n in frame) and frame[2] > 0 and frame[3] > 0:
+                found.append({"label": label, "frame": frame})
+        return found
+
+    async def stop(self):
+        """Stops xcodebuild, and with it the runner on the phone."""
+        if self.process.returncode is not None:
+            return
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(self.process.pid, signal.SIGTERM)
+        try:
+            await asyncio.wait_for(self.process.wait(), WDA_STOP_SECONDS)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.process.pid, signal.SIGKILL)
+
+
 class Phone:
     """The tunnel, the touch session and the services kept open on them."""
 
-    def __init__(self, udid, marker):
+    def __init__(self, udid, marker, home):
         self.udid = udid
         self.marker = marker
+        self.home = home
+        self.wda = None
         self.stack = contextlib.AsyncExitStack()
         self.rsd = None
         self.hid = None
@@ -726,12 +956,22 @@ class Phone:
             if not await mounted(self.rsd):
                 return {"error": "the developer disk image isn't mounted", "mount": True, **about}
             width, height = await screen_points(self.rsd)
-            await self.end_orphan()
-            self.hid = await self.stack.enter_async_context(touch_session(self.rsd))
+            if 0 < major(about["ios"]) < HID_FIRST_IOS:
+                xctestrun = Wda.built(self.home, self.udid)
+                if xctestrun is None:
+                    return {"error": "WebDriverAgent isn't built for this phone", "wda": True, **about}
+                # It says whether the phone is locked; the notification
+                # proxy has no lock state to read before iOS 27.2.
+                self.tells_lock = False
+                self.wda = await Wda.start(self.rsd, self.udid, xctestrun)
+            else:
+                await self.end_orphan()
+                self.hid = await self.stack.enter_async_context(touch_session(self.rsd))
             orientation = await self.orientation()
         except Exception as error:
             return {"error": f"{type(error).__name__}: {error}", **about}
-        return {"ready": True, "width": width, "height": height, "orientation": orientation, **about}
+        touch = "wda" if self.wda else "hid"
+        return {"ready": True, "width": width, "height": height, "orientation": orientation, "touch": touch, **about}
 
     async def orientation(self):
         # One SpringBoard connection for every request: a new one costs
@@ -747,6 +987,10 @@ class Phone:
     async def unseen(self):
         """Why a touch now wouldn't reach the app, or None when it would or
         the phone can't say: it's locked, or its screen is off."""
+        if self.wda is not None:
+            if await self.wda.locked():
+                return f"{self.name} is locked, so a touch would reach the lock screen, not the app: unlock it, and turn Auto-Lock off"
+            return None
         if not self.tells_lock:
             return None
         try:
@@ -788,6 +1032,8 @@ class Phone:
             log(f"ending a session left open: {type(error).__name__}: {error}")
 
     async def elements(self):
+        if self.wda is not None:
+            return await self.wda.elements()
         self.ax_used = time.monotonic()
         if self.ax is not None and self.ax.conn._closed:
             log("the accessibility connection was closed by the phone")
@@ -831,6 +1077,8 @@ class Phone:
             return {"elements": await self.elements()}
         if op in ("tap", "drag", "key") and (why := await self.unseen()):
             return {"error": why, "locked": True}
+        if self.wda is not None:
+            return await self.play_wda(op, request)
         if op == "tap":
             await tap(self.hid, request["at"], request.get("count", 1))
         elif op == "drag":
@@ -843,10 +1091,30 @@ class Phone:
             return {"error": f"no such request: {op!r}"}
         return {"ok": True}
 
+    async def play_wda(self, op, request):
+        """A touch through WebDriverAgent, whose places are points of the
+        screen as it's turned, not the HID touchscreen's."""
+        if op == "tap":
+            await self.wda.tap(request["at"], request.get("count", 1))
+        elif op == "drag":
+            await self.wda.drag(request["from"], request["to"], request.get("ms", 300))
+        elif op == "button":
+            await self.wda.button(request["page"], request["code"])
+        elif op == "key":
+            await self.wda.key(request["usage"])
+        else:
+            return {"error": f"no such request: {op!r}"}
+        return {"ok": True}
+
     async def alive(self):
+        if self.wda is not None and self.wda.process.returncode is not None:
+            raise WdaError(f"WebDriverAgent stopped: {self.wda.tail()}")
         await asyncio.wait_for(self.rsd.get_value(key="DeviceName"), HEARTBEAT_TIMEOUT)
 
     async def close(self):
+        if self.wda is not None:
+            with contextlib.suppress(Exception):
+                await self.wda.stop()
         with contextlib.suppress(Exception):
             await self.close_ax()
         with contextlib.suppress(Exception):
@@ -914,7 +1182,8 @@ class Server:
 
 async def serve(udid, path, idle):
     loop = asyncio.get_running_loop()
-    phone = Phone(udid, os.path.join(os.path.dirname(path), f"ax-{udid}.pid"))
+    home = os.path.dirname(path)
+    phone = Phone(udid, os.path.join(home, f"ax-{udid}.pid"), home)
     server = Server(phone, idle)
 
     def stopped_by(each):

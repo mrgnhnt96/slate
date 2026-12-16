@@ -7,8 +7,8 @@
 //! The backend for a connection comes with its [`Client`]: an Android phone
 //! or emulator through slate's injector, one process on the device for the
 //! run ([`Android`]), an iOS simulator over one connection to its
-//! `idb_companion` ([`Simulator`]), and a real iPhone on iOS 27 or later over
-//! CoreDevice's HID service ([`Iphone`]).
+//! `idb_companion` ([`Simulator`]), and a real iPhone over CoreDevice's HID
+//! service on iOS 27 or later, or WebDriverAgent before it ([`Iphone`]).
 //!
 //! The OS's own screen can be read too, for what the app's tree never has:
 //! `tap os "Allow"` finds a permission prompt's button by its label
@@ -25,6 +25,7 @@ use crate::report::Problem;
 
 mod android;
 mod iphone;
+mod iphone_wda;
 mod simulator;
 
 pub use android::Android;
