@@ -32,13 +32,14 @@ use crate::touch;
 use crate::{ActArgs, ShotArgs, TreeArgs};
 
 /// The steps that aren't act forms, and the command or step to use instead.
-const NOT_ACTS: [(&str, &str); 6] = [
+const NOT_ACTS: [(&str, &str); 7] = [
     ("wait", "a wait is the client's own sleep; put it in a steps file for slate drive --to"),
     ("until", "use an until step in a steps file for slate drive --to"),
     ("expect", "use an expect step in a steps file for slate drive --to, or check slate tree"),
     ("shot", "use slate shot"),
     ("tree", "use slate tree"),
     ("compare", "use a compare step in a steps file for slate drive --to"),
+    ("accessibility", "use slate doctor accessibility, or a check accessibility step in a test"),
 ];
 
 /// Swaps each selector target in an act body for the `ref` of the node it
@@ -314,6 +315,7 @@ pub fn play_step(client: &Client, info: &Info, step: &Step, out: &Path) -> Resul
         }
         Step::Scroll(scroll) if by_pages(info, scroll) => scroll_pages(client, info, scroll)?,
         Step::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
+        Step::Accessibility(check) => crate::doctor::a11y::step(client, check)?,
         Step::Until(wanted) => until(client, wanted)?,
         Step::Expect(check) => expect(client, check)?,
         Step::Shot(name) => {

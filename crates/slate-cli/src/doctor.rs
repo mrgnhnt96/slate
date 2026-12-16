@@ -1,6 +1,10 @@
-//! `slate doctor ids`: what makes an app hard to test by its ids. It reads
-//! one screen of a connected app, or every screen some tests pass through, and
-//! reports accessibility ids two nodes share and controls with none.
+//! `slate doctor`: what makes an app hard to test or to use. Each check reads
+//! one screen of a connected app, or every screen some tests pass through.
+//! `slate doctor ids` reports accessibility ids two nodes share and controls
+//! with none; `slate doctor accessibility` ([`a11y`]) what a person using
+//! VoiceOver or a keyboard runs into.
+
+pub mod a11y;
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -17,7 +21,7 @@ use crate::report::{Code, Exit, Format, Problem};
 use crate::{DriveArgs, connect, remote, run};
 
 #[derive(Debug, clap::Args)]
-pub struct IdsArgs {
+pub struct DoctorArgs {
     /// Tests to play, checking the screen as each starts and after each of its steps. Without them, only the
     /// screen the connection shows now is checked.
     #[arg(long, num_args = 1.., value_name = "FILE")]
@@ -92,7 +96,13 @@ pub struct Findings {
     skipped_nodes: BTreeSet<String>,
 }
 
-/// Looks over the screens it's given.
+/// Something that looks over each screen some tests pass through.
+pub trait Look: Send + Sync {
+    /// Checks the screen the app shows now; `at` says which that is.
+    fn see(&self, client: &Client, at: &str);
+}
+
+/// Looks over the screens it's given for ids.
 #[derive(Default)]
 pub struct Walk {
     skips: Vec<Selector>,
@@ -106,14 +116,6 @@ impl Walk {
 
     fn found(&self) -> MutexGuard<'_, Findings> {
         self.found.lock().unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    /// Checks the screen the app shows now; `at` says which that is.
-    pub fn see(&self, client: &Client, at: &str) {
-        match client.tree() {
-            Ok(answer) => self.check(&answer.tree(), at),
-            Err(_) => self.found().unread += 1,
-        }
     }
 
     fn check(&self, tree: &Tree, at: &str) {
@@ -173,6 +175,15 @@ impl Walk {
     }
 }
 
+impl Look for Walk {
+    fn see(&self, client: &Client, at: &str) {
+        match client.tree() {
+            Ok(answer) => self.check(&answer.tree(), at),
+            Err(_) => self.found().unread += 1,
+        }
+    }
+}
+
 /// The nodes a selector would see, each with the id around it.
 fn shown<'a>(nodes: &'a [Node], within: Option<&'a str>, into: &mut Vec<(&'a Node, Option<&'a str>)>) {
     for node in nodes.iter().filter(|node| !node.hidden) {
@@ -220,18 +231,27 @@ fn what(role: &str, label: Option<&str>) -> String {
     }
 }
 
-/// The selectors of a skip file.
-fn skips(path: &Path) -> Result<Vec<Selector>, Exit> {
+/// The lines of a skip file that say something, with their numbers.
+fn skip_lines(path: &Path) -> Result<Vec<(usize, String)>, Exit> {
     let text =
         std::fs::read_to_string(path).map_err(|error| Exit::config(format!("reading {}: {error}", path.display())))?;
-    text.lines()
+    Ok(text
+        .lines()
         .enumerate()
         .map(|(index, line)| (index + 1, line.trim()))
         // `#send` is a selector, so comments are `//`.
         .filter(|(_, line)| !line.is_empty() && !line.starts_with("//"))
+        .map(|(number, line)| (number, line.to_owned()))
+        .collect())
+}
+
+/// The selectors of a skip file.
+fn skips(path: &Path) -> Result<Vec<Selector>, Exit> {
+    skip_lines(path)?
+        .into_iter()
         .map(|(number, line)| {
-            Selector::parse(line)
-                .map_err(|error| Exit::parse(format!("{}:{number}: {}", path.display(), error.pointed(line))))
+            Selector::parse(&line)
+                .map_err(|error| Exit::parse(format!("{}:{number}: {}", path.display(), error.pointed(&line))))
         })
         .collect()
 }
@@ -274,34 +294,61 @@ fn tell(found: &Findings, out: &mut impl Write) -> std::io::Result<()> {
 }
 
 /// `slate doctor ids`.
-pub fn ids(args: &IdsArgs) -> Result<Code, Exit> {
+pub fn ids(args: &DoctorArgs) -> Result<Code, Exit> {
     let walk = Arc::new(Walk::new(args.skip.as_deref().map(skips).transpose()?.unwrap_or_default()));
-    let mut code = Code::Pass;
+    let code = walk_over(args, walk.clone())?;
+    let found = walk.found();
+    let clean = found.duplicates.is_empty() && found.missing.is_empty();
+    finish(args, code, found.screens, &*found, clean, |out| tell(&found, out))
+}
+
+/// `slate doctor accessibility`.
+pub fn accessibility(args: &DoctorArgs) -> Result<Code, Exit> {
+    let walk = Arc::new(a11y::Walk::new(args.skip.as_deref().map(a11y::skips).transpose()?.unwrap_or_default()));
+    let code = walk_over(args, walk.clone())?;
+    let found = walk.found();
+    finish(args, code, found.screens, &*found, found.findings.is_empty(), |out| a11y::tell(&found, out))
+}
+
+/// Shows `look` the screen the connection shows now, or, with `--steps`,
+/// every screen the tests pass through. Gives how the tests ended.
+fn walk_over(args: &DoctorArgs, look: Arc<dyn Look>) -> Result<Code, Exit> {
     if args.steps.is_empty() {
         let name = args.to.as_deref().unwrap_or(connect::DEFAULT_NAME);
-        let tree = remote::connection(name)?.tree().map_err(Problem::from)?.tree();
-        walk.check(&tree, "on the screen");
-    } else {
-        let thrown_away = tempfile::tempdir().map_err(|error| Exit::config(format!("making a run folder: {error}")))?;
-        code = run::drive_with(&drive_args(args, thrown_away.path()), Some(walk.clone()))?;
+        let client = remote::connection(name)?;
+        client.tree().map_err(Problem::from)?;
+        look.see(&client, "on the screen");
+        return Ok(Code::Pass);
     }
-    let found = walk.found();
-    if found.screens == 0 {
+    let thrown_away = tempfile::tempdir().map_err(|error| Exit::config(format!("making a run folder: {error}")))?;
+    run::drive_with(&drive_args(args, thrown_away.path()), Some(look))
+}
+
+/// Prints what was found, as JSON or as `tell` says, and gives the code to
+/// exit with: the tests' own, or 1 when something was found.
+fn finish(
+    args: &DoctorArgs,
+    code: Code,
+    screens: usize,
+    found: &impl Serialize,
+    clean: bool,
+    tell: impl FnOnce(&mut std::io::StdoutLock<'static>) -> std::io::Result<()>,
+) -> Result<Code, Exit> {
+    if screens == 0 {
         return Err(Exit::connect("no screen was read: the tests' app has to serve its tree"));
     }
     let mut out = std::io::stdout().lock();
     let written = if args.json {
-        serde_json::to_string_pretty(&*found).map_err(std::io::Error::from).and_then(|text| writeln!(out, "{text}"))
+        serde_json::to_string_pretty(found).map_err(std::io::Error::from).and_then(|text| writeln!(out, "{text}"))
     } else {
-        tell(&found, &mut out)
+        tell(&mut out)
     };
     written.map_err(|error| Exit::connect(format!("writing what was found: {error}")))?;
-    let clean = found.duplicates.is_empty() && found.missing.is_empty();
     Ok(if code == Code::Pass && !clean { Code::Failed } else { code })
 }
 
 /// The drive that walks `args.steps`.
-fn drive_args(args: &IdsArgs, thrown_away: &Path) -> DriveArgs {
+fn drive_args(args: &DoctorArgs, thrown_away: &Path) -> DriveArgs {
     DriveArgs {
         steps: args.steps.clone(),
         out: args.out.clone().unwrap_or_else(|| thrown_away.to_path_buf()),

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
-use slate::steps::{self, Compare, NodeValue, SetValue, Step};
+use slate::steps::{self, Accessibility, Compare, NodeValue, SetValue, Step};
 use slate::test_lang::values::{Eval, Expr, Statement};
 use slate::test_lang::{Ask, Flow, Guard, Hole, Imported, Name, NameKind, Over, Param, Rows, RunVars, Values, When};
 use slate::wire::Info;
@@ -24,7 +24,7 @@ use crate::DriveArgs;
 use crate::client::Client;
 use crate::config::{self, Set, Vars};
 use crate::debug::{Breakpoint, Command, Debugger};
-use crate::doctor::Walk;
+use crate::doctor::Look;
 use crate::drive::Launch;
 use crate::env::{self, Environment, Provided, Record};
 use crate::lang;
@@ -579,7 +579,7 @@ pub struct Options {
     /// Pauses at breakpoints: `--break-at`.
     pub debug: Option<Debugger>,
     /// Reads each screen the tests pass through: `slate doctor ids`.
-    pub walk: Option<Arc<Walk>>,
+    pub walk: Option<Arc<dyn Look>>,
     /// What random picks start from: `--seed`, or one made for the run.
     pub seed: u64,
     /// The run's secrets, masked in files a test saves.
@@ -1590,19 +1590,28 @@ fn capped(step: &Step, left: Option<u64>) -> Step {
     step
 }
 
-/// A step as it goes to the server: the files a `drop` names are named from
-/// the folder of the file it's written in, wherever the app runs from.
+/// A step as it goes to the server: the files a `drop` names, and the skip
+/// file of a `check accessibility`, are named from the folder of the file
+/// it's written in, wherever the app runs from.
 fn sent(step: &Step, test_file: &Path) -> Step {
-    let Step::Drop(drop) = step else {
-        return step.clone();
+    let folder = || {
+        let folder = test_file.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf())
     };
-    let folder = test_file.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-    let mut drop = drop.clone();
-    for path in &mut drop.paths {
-        *path = folder.join(&*path).to_string_lossy().into_owned();
+    match step {
+        Step::Drop(drop) => {
+            let folder = folder();
+            let mut drop = drop.clone();
+            for path in &mut drop.paths {
+                *path = folder.join(&*path).to_string_lossy().into_owned();
+            }
+            Step::Drop(drop)
+        }
+        Step::Accessibility(Accessibility { skip: Some(skip) }) => {
+            Step::Accessibility(Accessibility { skip: Some(folder().join(skip).to_string_lossy().into_owned()) })
+        }
+        step => step.clone(),
     }
-    Step::Drop(drop)
 }
 
 /// Before the steps: the app answers, does every act form the steps need,
@@ -1789,7 +1798,7 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
 
 /// [`drive`], with `walk` reading each screen and the run told on stderr, so
 /// stdout is the walker's.
-pub fn drive_with(args: &DriveArgs, walk: Option<Arc<Walk>>) -> Result<Code, Exit> {
+pub fn drive_with(args: &DriveArgs, walk: Option<Arc<dyn Look>>) -> Result<Code, Exit> {
     let aside = walk.is_some();
     let debugging = !args.break_at.is_empty();
     // A debugger reads the run line by line, and drives one test at a time.

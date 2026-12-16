@@ -566,3 +566,35 @@ fn log_shows_in_the_report_and_save_writes_a_listed_file() {
     assert!(saved[0].path.ends_with("my users.csv"), "{saved:?}");
     assert!(matches!(saved[0].kind, SavedKind::Data));
 }
+
+#[test]
+fn check_accessibility_fails_on_what_it_finds_and_its_skip_file_is_beside_the_test() {
+    let fake = Fake::start(|request| match request.line().as_str() {
+        "GET /info" => Reply::json(200, fake::info(&["press", "focus"])),
+        "GET /tree" => Reply::json(
+            200,
+            json!({"rev": 1, "window": {"width": 400.0, "height": 300.0, "scale": 2.0},
+                "nodes": [{"ref": 1, "role": "Window", "enabled": true, "focused": false,
+                "frame": {"x": 0.0, "y": 0.0, "width": 400.0, "height": 300.0},
+                "children": [{"ref": 2, "role": "Button", "id": "close", "enabled": true, "focused": false,
+                    "frame": {"x": 0.0, "y": 0.0, "width": 40.0, "height": 40.0}, "actions": ["press"]}]}]}),
+        ),
+        _ => Reply::error(501, "unsupported", "not here"),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a11y.skip"), "label: #close\n").unwrap();
+    let test = |text: &str| {
+        crate::lang::tests(&dir.path().join("t.slate"), text, &mut crate::run::unexpanded)
+            .unwrap_or_else(|problem| panic!("{problem}"))
+            .remove(0)
+    };
+
+    let (report, _) = played(&fake, &test("test \"t\" {\n  check accessibility\n}\n"));
+    assert_eq!(steps(&report), [("check accessibility", Status::Failed)], "{:?}", report.steps[0].problem);
+    let message = &report.steps[0].problem.as_ref().unwrap().message;
+    assert!(message.contains("no label: Button #close"), "{message}");
+    assert!(message.contains("tab and order weren't checked"), "{message}");
+
+    let (report, _) = played(&fake, &test("test \"t\" {\n  check accessibility skip \"a11y.skip\"\n}\n"));
+    assert_eq!(report.steps[0].status, Status::Passed, "{:?}", report.steps[0].problem);
+}
