@@ -19,6 +19,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
+use slate::look::Key;
 use slate::wire::{ENV_PORT, ENV_TOKEN};
 
 use super::{Applied, Environment, NotApplied, Permission, Record, Reinstall, State};
@@ -520,6 +521,8 @@ pub struct Setup<'a> {
     /// What a relaunch gives the app to serve with: the connection's.
     pub token: &'a str,
     pub port: u16,
+    /// The connection's time and look, which a relaunch gives it again.
+    pub look: &'a BTreeMap<String, String>,
     /// How long a prompt is let settle before it's tapped.
     pub settle: Duration,
 }
@@ -751,23 +754,22 @@ impl Setup<'_> {
                 if !activity.contains('/') {
                     return Err(Exit::connect(format!("{package} has no launcher activity ({})", resolved.trim())));
                 }
-                let started = self
-                    .tools
-                    .run(
-                        "adb",
-                        &adb(serial, &["shell", "am", "start", "-W", "-n", activity, "--es", ENV_TOKEN, self.token]),
-                        &[],
-                    )
-                    .map_err(Exit::connect)?;
+                let mut start =
+                    adb(serial, &["shell", "am", "start", "-W", "-n", activity, "--es", ENV_TOKEN, self.token]);
+                start.extend(crate::connect::extras(self.look));
+                let started = self.tools.run("adb", &start, &[]).map_err(Exit::connect)?;
                 if let Some(error) = started.lines().find(|line| line.starts_with("Error")) {
                     return Err(Exit::connect(format!("am start {activity}: {}", error.trim())));
                 }
             }
             Target::Simulator { device, bundle } => {
-                let env = [
+                let mut env = vec![
                     (format!("SIMCTL_CHILD_{ENV_TOKEN}"), self.token.to_owned()),
                     (format!("SIMCTL_CHILD_{ENV_PORT}"), self.port.to_string()),
                 ];
+                let zone = self.look.get(Key::Zone.env()).map(|zone| ("TZ", zone));
+                let look = self.look.iter().map(|(name, value)| (name.as_str(), value)).chain(zone);
+                env.extend(look.map(|(name, value)| (format!("SIMCTL_CHILD_{name}"), value.clone())));
                 self.tools
                     .run("xcrun", &strings(&["simctl", "launch", "--terminate-running-process", device, bundle]), &env)
                     .map_err(Exit::connect)?;
@@ -779,7 +781,7 @@ impl Setup<'_> {
                          it again: slate connect again",
                     ));
                 };
-                let env = json!({ ENV_TOKEN: self.token, ENV_PORT: device_port.to_string() }).to_string();
+                let env = crate::connect::device_env(self.token, *device_port, self.look);
                 let args = strings(&[
                     "devicectl",
                     "device",
@@ -857,6 +859,7 @@ pub fn ensure(env: &Environment, connection: &Connection, path: &std::path::Path
         tools: &mut tools,
         token: &connection.token,
         port: connection.port,
+        look: &connection.look,
         settle: slate::steps::OS_SETTLE,
     };
     let keep = super::reinstall::keep_dir(path);

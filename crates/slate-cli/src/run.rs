@@ -2013,6 +2013,7 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<dyn Look>>) -> Result<Code,
     let launch = (args.to.is_none() && !args.app.is_empty()).then(|| Launch {
         app: args.app.clone(),
         size: app.and_then(|app| app.size),
+        look: app.map_or_else(Vec::new, |app| app.look.env()),
         wait: settings.wait.value,
         timeout: settings.test.value,
     });

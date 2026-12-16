@@ -4,6 +4,7 @@
 //! `act`, `shot` and `drive --to` can reach it. `docs/protocol.md` has the
 //! launch commands this runs.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use slate::look::{Key, Look};
 use slate::protocol::{ENV_ENABLED, ENV_SIZE};
 use slate::wire::{ENV_PORT, ENV_TOKEN, FIRST_PORT, Info, LAST_PORT, PROTOCOL, android_socket, token_is_valid};
 
@@ -31,6 +33,10 @@ pub struct Connection {
     pub link: Link,
     /// The app, as `GET /info` described it.
     pub app: String,
+    /// The time and look it was launched with, as the launch values, so a
+    /// relaunch gives it them again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub look: BTreeMap<String, String>,
 }
 
 /// How the Mac reaches the app, and whether `slate connect` launched it.
@@ -115,7 +121,11 @@ impl Tools for System {
         use std::os::unix::process::CommandExt;
         let out = std::fs::File::create(log).map_err(|error| format!("making {}: {error}", log.display()))?;
         let err = out.try_clone().map_err(|error| error.to_string())?;
-        let child = Command::new(program)
+        let mut command = Command::new(program);
+        for key in Key::ALL {
+            command.env_remove(key.env());
+        }
+        let child = command
             .args(args)
             .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::null())
@@ -218,11 +228,41 @@ fn adb(serial: &Option<String>, args: &[&str]) -> Vec<String> {
     all
 }
 
+/// The launch values as `am start` string extras. `adb shell` runs its words
+/// through the device's shell, where one starting with `#` begins a comment,
+/// so each value is quoted for it.
+pub fn extras(look: &BTreeMap<String, String>) -> Vec<String> {
+    look.iter().flat_map(|(name, value)| ["--es".to_owned(), name.clone(), format!("'{value}'")]).collect()
+}
+
+/// The `-e` object of `devicectl device process launch`: the token, the port
+/// and the look, with `TZ` for its zone.
+pub fn device_env(token: &str, port: u16, look: &BTreeMap<String, String>) -> String {
+    let mut env = serde_json::Map::from_iter([
+        (ENV_PORT.to_owned(), port.to_string().into()),
+        (ENV_TOKEN.to_owned(), token.into()),
+    ]);
+    env.extend(look.iter().map(|(name, value)| (name.clone(), value.as_str().into())));
+    if let Some(zone) = look.get(Key::Zone.env()) {
+        env.insert("TZ".to_owned(), zone.as_str().into());
+    }
+    serde_json::Value::Object(env).to_string()
+}
+
 /// Makes the link to the app, launching it first unless told to attach, and
 /// gives the connection before anything has answered on it.
-pub fn link(args: &ConnectArgs, token: &str, tools: &mut dyn Tools, logs: &Path) -> Result<Connection, String> {
+pub fn link(
+    args: &ConnectArgs,
+    look: &Look,
+    token: &str,
+    tools: &mut dyn Tools,
+    logs: &Path,
+) -> Result<Connection, String> {
     let launch = !args.attach;
-    let connection = |port, link| Connection { port, token: token.to_owned(), link, app: String::new() };
+    let kept: BTreeMap<String, String> =
+        look.values().map(|(name, value)| (name.to_owned(), value.to_owned())).collect();
+    let connection =
+        |port, link| Connection { port, token: token.to_owned(), link, app: String::new(), look: kept.clone() };
     if let Some(package) = &args.android {
         let serial = &args.serial;
         if launch {
@@ -247,11 +287,10 @@ pub fn link(args: &ConnectArgs, token: &str, tools: &mut dyn Tools, logs: &Path)
             if !activity.contains('/') {
                 return Err(format!("{package} has no launcher activity on the device ({})", resolved.trim()));
             }
-            let started = tools.run(
-                "adb",
-                &adb(serial, &["shell", "am", "start", "-S", "-W", "-n", activity, "--es", ENV_TOKEN, token]),
-                &[],
-            )?;
+            let mut start =
+                adb(serial, &["shell", "am", "start", "-S", "-W", "-n", activity, "--es", ENV_TOKEN, token]);
+            start.extend(extras(&kept));
+            let started = tools.run("adb", &start, &[])?;
             // `am start` reports a bad component on stdout and still exits 0.
             if let Some(error) = started.lines().find(|line| line.starts_with("Error")) {
                 return Err(format!("am start {activity}: {}", error.trim()));
@@ -277,10 +316,11 @@ pub fn link(args: &ConnectArgs, token: &str, tools: &mut dyn Tools, logs: &Path)
             (None, false) => FIRST_PORT,
         };
         if launch {
-            let env = [
+            let mut env = vec![
                 (format!("SIMCTL_CHILD_{ENV_TOKEN}"), token.to_owned()),
                 (format!("SIMCTL_CHILD_{ENV_PORT}"), port.to_string()),
             ];
+            env.extend(look.env().into_iter().map(|(name, value)| (format!("SIMCTL_CHILD_{name}"), value)));
             tools.run(
                 "xcrun",
                 &strings(&["simctl", "launch", "--terminate-running-process", &device, bundle]),
@@ -293,7 +333,7 @@ pub fn link(args: &ConnectArgs, token: &str, tools: &mut dyn Tools, logs: &Path)
         let udid = args.udid.clone().ok_or("--ios needs --udid, the phone's id (xcrun devicectl list devices)")?;
         let device_port = args.port.unwrap_or(FIRST_PORT);
         if launch {
-            let env = serde_json::json!({ ENV_TOKEN: token, ENV_PORT: device_port.to_string() }).to_string();
+            let env = device_env(token, device_port, &kept);
             tools.run(
                 "xcrun",
                 &strings(&[
@@ -339,6 +379,7 @@ pub fn link(args: &ConnectArgs, token: &str, tools: &mut dyn Tools, logs: &Path)
     if let Some(size) = args.size {
         env.push((ENV_SIZE.to_owned(), size.to_string()));
     }
+    env.extend(look.env());
     let name = Path::new(program).file_name().map_or("app".into(), |name| name.to_string_lossy());
     let app_pid = tools.start(program, rest, &env, &logs.join(format!("{name}-{port}.log")))?;
     Ok(connection(port, Link::Mac { app_pid: Some(app_pid) }))
@@ -465,6 +506,14 @@ pub fn unlink(connection: &Connection, keep_app: bool, tools: &mut dyn Tools) ->
 pub fn run(args: &ConnectArgs) -> Result<(), String> {
     let dir = connections_dir()?;
     check_name(&args.name)?;
+    // Attaching launches nothing, so there's nothing to give a time and look.
+    let attaches = args.attach || (args.mac && args.app.is_empty());
+    if attaches && !args.look.look().is_empty() {
+        return Err("--time, --zone, --appearance, --accent, --text-size and --locale are given at launch, \
+                    and attaching launches nothing"
+            .into());
+    }
+    let look = if attaches { Look::default() } else { crate::config::look(args.config.as_deref(), &args.look.look())? };
     let token = match &args.token {
         Some(token) if token_is_valid(token) => token.clone(),
         Some(_) => return Err("--token should be 32 to 256 letters, digits, - or _".into()),
@@ -482,7 +531,7 @@ pub fn run(args: &ConnectArgs) -> Result<(), String> {
     }
     let logs = dir.join("logs");
     std::fs::create_dir_all(&logs).map_err(|error| format!("making {}: {error}", logs.display()))?;
-    let mut connection = link(args, &token, &mut System, &logs)?;
+    let mut connection = link(args, &look, &token, &mut System, &logs)?;
     if let Link::Simulator { launched: false, .. } = connection.link
         && args.port.is_none()
     {
@@ -572,9 +621,14 @@ mod tests {
             ],
             ..Default::default()
         };
-        let connection =
-            link(&args(&["--android", "com.example.app", "--serial", "emu-1"]), TOKEN, &mut script, Path::new("/tmp"))
-                .unwrap();
+        let connection = link(
+            &args(&["--android", "com.example.app", "--serial", "emu-1"]),
+            &Look::default(),
+            TOKEN,
+            &mut script,
+            Path::new("/tmp"),
+        )
+        .unwrap();
         assert_eq!(
             script.calls,
             [
@@ -602,10 +656,12 @@ mod tests {
             ..Default::default()
         };
         let problem =
-            link(&args(&["--android", "com.example.app"]), TOKEN, &mut script, Path::new("/tmp")).unwrap_err();
+            link(&args(&["--android", "com.example.app"]), &Look::default(), TOKEN, &mut script, Path::new("/tmp"))
+                .unwrap_err();
         assert!(problem.contains("does not exist"), "{problem}");
         let mut script = Script { outputs: vec![Ok("No activity found\n".into())], ..Default::default() };
-        let problem = link(&args(&["--android", "com.nope"]), TOKEN, &mut script, Path::new("/tmp")).unwrap_err();
+        let problem = link(&args(&["--android", "com.nope"]), &Look::default(), TOKEN, &mut script, Path::new("/tmp"))
+            .unwrap_err();
         assert!(problem.contains("no launcher activity"), "{problem}");
     }
 
@@ -614,6 +670,7 @@ mod tests {
         let mut script = Script { outputs: vec![Ok("6000".into())], ..Default::default() };
         let connection = link(
             &args(&["--android", "com.example.app", "--attach", "--token", TOKEN]),
+            &Look::default(),
             TOKEN,
             &mut script,
             Path::new("/"),
@@ -627,9 +684,14 @@ mod tests {
     #[test]
     fn a_simulator_gets_the_token_and_port_through_simctl_child_variables() {
         let mut script = Script::default();
-        let connection =
-            link(&args(&["--simulator", "com.example.app", "--port", "7600"]), TOKEN, &mut script, Path::new("/"))
-                .unwrap();
+        let connection = link(
+            &args(&["--simulator", "com.example.app", "--port", "7600"]),
+            &Look::default(),
+            TOKEN,
+            &mut script,
+            Path::new("/"),
+        )
+        .unwrap();
         assert_eq!(
             script.calls,
             [format!(
@@ -642,10 +704,47 @@ mod tests {
     }
 
     #[test]
+    fn every_launch_carries_the_time_and_look_and_the_connection_keeps_them() {
+        let mut look = Look::default();
+        for (key, value) in [(Key::Zone, "UTC"), (Key::Accent, "#1e88e5")] {
+            look.set(key, value).unwrap();
+        }
+        let launch = |line: &[&str], outputs: Vec<Result<String, String>>| {
+            let mut script = Script { outputs, ..Script::default() };
+            let connection = link(&args(line), &look, TOKEN, &mut script, Path::new("/tmp")).unwrap();
+            assert_eq!(connection.look["SLATE_ACCENT"], "#1e88e5");
+            script.calls
+        };
+        let calls = launch(
+            &["--android", "com.example.app"],
+            vec![Ok("com.example.app/.Main\n".into()), Ok(String::new()), Ok("53122\n".into())],
+        );
+        // Quoted for the device's shell, where # starts a comment; no TZ.
+        let extras = format!("--es SLATE_TOKEN {TOKEN} --es SLATE_ACCENT '#1e88e5' --es SLATE_ZONE 'UTC'");
+        assert!(calls[1].ends_with(&extras), "{}", calls[1]);
+        let calls = launch(&["--simulator", "com.example.app"], Vec::new());
+        for value in ["SIMCTL_CHILD_SLATE_ZONE=UTC ", "SIMCTL_CHILD_SLATE_ACCENT=#1e88e5 ", "SIMCTL_CHILD_TZ=UTC "] {
+            assert!(calls[0].contains(value), "{}", calls[0]);
+        }
+        let calls = launch(&["--ios", "com.example.app", "--udid", "U1"], Vec::new());
+        for value in [r##""SLATE_ACCENT":"#1e88e5""##, r#""SLATE_ZONE":"UTC""#, r#""TZ":"UTC""#] {
+            assert!(calls[0].contains(value), "{}", calls[0]);
+        }
+        let calls = launch(&["--mac", "--", "app"], Vec::new());
+        assert!(calls[0].contains("SLATE_ZONE=UTC SLATE_ACCENT=#1e88e5 TZ=UTC app"), "{}", calls[0]);
+    }
+
+    #[test]
     fn a_phone_is_launched_with_devicectl_and_reached_through_iproxy() {
         let mut script = Script::default();
-        let mut connection =
-            link(&args(&["--ios", "com.example.app", "--udid", "U1"]), TOKEN, &mut script, Path::new("/tmp")).unwrap();
+        let mut connection = link(
+            &args(&["--ios", "com.example.app", "--udid", "U1"]),
+            &Look::default(),
+            TOKEN,
+            &mut script,
+            Path::new("/tmp"),
+        )
+        .unwrap();
         assert_eq!(
             script.calls[0],
             format!(
@@ -667,6 +766,7 @@ mod tests {
         let mut script = Script::default();
         let connection = link(
             &args(&["--mac", "--port", "7700", "--size", "800x600", "--", "app", "-v"]),
+            &Look::default(),
             TOKEN,
             &mut script,
             Path::new("/"),
@@ -680,11 +780,23 @@ mod tests {
         assert!(script.stopped.is_empty(), "--keep-app leaves it");
         unlink(&connection, false, &mut script);
         assert_eq!(script.stopped, [777]);
-        let shown =
-            link(&args(&["--mac", "--shown", "--", "app"]), TOKEN, &mut Script::default(), Path::new("/")).unwrap();
+        let shown = link(
+            &args(&["--mac", "--shown", "--", "app"]),
+            &Look::default(),
+            TOKEN,
+            &mut Script::default(),
+            Path::new("/"),
+        )
+        .unwrap();
         assert_ne!(shown.port, 0);
-        let attach =
-            link(&args(&["--mac", "--port", "7528", "--token", TOKEN]), TOKEN, &mut script, Path::new("/")).unwrap();
+        let attach = link(
+            &args(&["--mac", "--port", "7528", "--token", TOKEN]),
+            &Look::default(),
+            TOKEN,
+            &mut script,
+            Path::new("/"),
+        )
+        .unwrap();
         assert_eq!(attach.link, Link::Mac { app_pid: None });
     }
 
@@ -708,6 +820,7 @@ mod tests {
             token: TOKEN.into(),
             link: Link::Simulator { device: "booted".into(), bundle: "com.example.app".into(), launched: true },
             app: "Example".into(),
+            look: BTreeMap::new(),
         };
         let path = connection.save(&connections, "phone").unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);

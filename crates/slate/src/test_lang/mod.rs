@@ -99,6 +99,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::look::{Key, Look};
 use crate::protocol::Size;
 use crate::steps::Step;
 
@@ -375,6 +376,8 @@ pub struct App {
     pub reuse: Option<bool>,
     /// `env NAME "value"`.
     pub env: Vec<(String, String)>,
+    /// `time`, `zone`, `appearance`, `accent`, `text_size` and `locale`.
+    pub look: Look,
 }
 
 /// A `test "name" @tag needs a, b {` block.
@@ -1985,7 +1988,15 @@ impl<'a> Reader<'a> {
         }
         let mut app = App { name, line, ..App::default() };
         self.body(line, "the app block", |reader, mut cursor| {
-            if let Err(error) = app_line(&mut app, &mut cursor) {
+            let had_both = app.look.get(Key::Time).is_some() && app.look.get(Key::Zone).is_some();
+            let at = cursor.here();
+            let checked = app_line(&mut app, &mut cursor)
+                // Told on the line that makes the pair.
+                .and_then(|()| match app.look.check() {
+                    Err(problem) if !had_both => Err(cursor.error_at(at, problem)),
+                    _ => Ok(()),
+                });
+            if let Err(error) = checked {
                 reader.errors.push(error);
             }
         });
@@ -2139,7 +2150,7 @@ fn check_test_name(name: &str) -> Result<(), String> {
 /// One line of the app block.
 fn app_line(app: &mut App, cursor: &mut Cursor) -> Result<(), Error> {
     let at = cursor.here();
-    let key = cursor.word("run, size, port, shown, reuse or env")?;
+    let key = cursor.word("run, size, port, shown, reuse, env or a time and look setting")?;
     let twice = |cursor: &Cursor, set: bool| {
         if set { Err(cursor.error_at(at, format!("the app block says {key} twice"))) } else { Ok(()) }
     };
@@ -2190,9 +2201,16 @@ fn app_line(app: &mut App, cursor: &mut Cursor) -> Result<(), Error> {
             app.env.push((name, value));
         }
         _ => {
-            return Err(
-                cursor.error_at(at, format!("the app block takes run, size, port, shown, reuse and env, not {key}"))
-            );
+            let Some(setting) = Key::ALL.into_iter().find(|setting| setting.name() == key) else {
+                let settings = Key::ALL.map(Key::name).join(", ");
+                return Err(cursor.error_at(
+                    at,
+                    format!("the app block takes run, size, port, shown, reuse, env, {settings}, not {key}"),
+                ));
+            };
+            twice(cursor, app.look.get(setting).is_some())?;
+            let (at, value) = cursor.chunk(&format!("the {key}, without quotes"))?;
+            app.look.set(setting, value).map_err(|problem| cursor.error_at(at, problem))?;
         }
     }
     cursor.end()

@@ -154,6 +154,39 @@ fn app_block_problems() {
 }
 
 #[test]
+fn the_app_block_sets_the_time_and_look() {
+    let file = parse(
+        "app {\n  time 2026-03-14T09:26\n  zone Europe/Berlin  // where\n  appearance dark\n  accent #1E88E5 // blue\n  \
+         text_size 1.5\n  locale de-DE\n}\n",
+    )
+    .unwrap();
+    let look = file.app.unwrap().look;
+    assert_eq!(
+        look.values().collect::<Vec<_>>(),
+        [
+            ("SLATE_TIME", "2026-03-14T09:26:00"),
+            ("SLATE_ZONE", "Europe/Berlin"),
+            ("SLATE_APPEARANCE", "dark"),
+            ("SLATE_ACCENT", "#1e88e5"),
+            ("SLATE_TEXT_SIZE", "1.5"),
+            ("SLATE_LOCALE", "de-DE"),
+        ]
+    );
+    let first = |text: &str| errors(text).remove(0);
+    let error = first("app {\n  locale de_DE\n}\n");
+    assert_eq!((error.line, error.column), (2, 10));
+    assert!(error.message.contains("de-DE"), "{}", error.message);
+    let error = first("app {\n  accent red\n}\n");
+    assert!(error.message.contains("#rrggbb"), "{}", error.message);
+    let error = first("app {\n  appearance dark\n  appearance light\n}\n");
+    assert_eq!(error.message, "the app block says appearance twice");
+    // The pair is told once, on the line that makes it.
+    let all = errors("app {\n  time 2026-03-29T02:30\n  zone Europe/Berlin\n  size 800x600\n}\n");
+    assert_eq!((all.len(), all[0].line), (1, 3));
+    assert!(all[0].message.contains("doesn't exist"), "{}", all[0].message);
+}
+
+#[test]
 fn every_pointer_step() {
     let click = |place, button, count, modifiers: Option<&str>| {
         Step::Click(Click { place, button, count, modifiers: modifiers.map(Into::into), os: false })

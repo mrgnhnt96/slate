@@ -21,6 +21,7 @@ render = ["gpui", "gpui-kit/test-support"]
 async-channel = { version = "2", optional = true }
 gpui-kit = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
+jiff.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

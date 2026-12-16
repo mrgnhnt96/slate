@@ -2,7 +2,7 @@
 
 The rules for fixing the app's clock and choosing its look for a test: the time and time zone, light or dark, the accent colour, the text size and the language. A run sets them in `slate.toml`, a `.slate` file's `app` block or flags. Slate launches the app with them, the app takes them, and screenshot baselines then match exactly from run to run, with no mask over the clock. One suite can then be run in each look.
 
-None of this is built yet. This page is the spec the work to come builds to: `slate.toml`, app blocks and flags take the settings, a GPUI app takes them through the `slate` crate, and `slate_flutter` applies them in a Flutter app. Where this page and the code disagree, one of them is a bug.
+`slate.toml`, app blocks and flags take the settings, and Slate launches the app with them. The rest isn't built yet: this page is the spec that work builds to, in which a GPUI app takes them through the `slate` crate, and `slate_flutter` applies them in a Flutter app. Where this page and the code disagree, one of them is a bug.
 
 **Contents:** [The settings](#the-settings) · [Where they go](#where-they-go) · [How they reach the app](#how-they-reach-the-app) · [The clock](#the-clock) · [A GPUI app](#a-gpui-app) · [A Flutter app](#a-flutter-app) · [What the app reports](#what-the-app-reports) · [When the app can't take one](#when-the-app-cant-take-one) · [Baselines for each look](#baselines-for-each-look) · [What Slate never does](#what-slate-never-does)
 

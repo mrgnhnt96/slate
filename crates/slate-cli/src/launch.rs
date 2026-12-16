@@ -28,6 +28,7 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use slate::look::Key;
 use slate::protocol::{ENV_ENABLED, ENV_SIZE};
 use slate::wire::{ENV_PORT, ENV_TOKEN, Info, PROTOCOL};
 
@@ -213,7 +214,7 @@ impl Want {
             .map(|(name, value)| Ok((name, self.vars.expand(value, &keep)?)))
             .collect::<Result<_, String>>()?;
         let seed = self.app.seed.as_ref().map(|seed| (seed.dir.display().to_string(), seed.copy));
-        let what = serde_json::json!({
+        let mut what = serde_json::json!({
             "program": self.app.program,
             "args": args,
             "size": self.app.size.map(|size| size.to_string()),
@@ -222,6 +223,10 @@ impl Want {
             "seed": seed,
             "cwd": self.app.cwd,
         });
+        // Left out when nothing is set, so instances kept before still match.
+        if !self.app.look.is_empty() {
+            what["look"] = serde_json::json!(self.app.look.values().collect::<Vec<_>>());
+        }
         Ok(hash(&what.to_string()))
     }
 
@@ -260,7 +265,11 @@ impl Spawn for System {
         use std::os::unix::process::CommandExt;
         let out = File::create(&plan.log).map_err(|error| format!("making {}: {error}", plan.log.display()))?;
         let err = out.try_clone().map_err(|error| error.to_string())?;
-        let child = Command::new(&plan.program)
+        let mut command = Command::new(&plan.program);
+        for key in Key::ALL {
+            command.env_remove(key.env());
+        }
+        let child = command
             .args(&plan.args)
             .envs(plan.env.iter().map(|(name, value)| (name, value)))
             .current_dir(&plan.cwd)
@@ -403,6 +412,8 @@ impl Instances<'_> {
         if let Some(size) = want.app.size {
             env.push((ENV_SIZE.to_owned(), size.to_string()));
         }
+        // After the app's own, so TZ is the zone the run sets.
+        env.extend(want.app.look.env());
         let log = self.dir.join(format!("{id}.log"));
         let plan = Plan { program: want.app.program.clone(), args, env, cwd: want.app.cwd.clone(), log, port };
         let pid = self.spawn.spawn(&plan)?;
@@ -687,6 +698,8 @@ pub struct UpArgs {
     /// Show the app's window instead of keeping it hidden.
     #[arg(long)]
     pub shown: bool,
+    #[command(flatten)]
+    pub look: crate::look::LookArgs,
     /// The app and its arguments, after `--`, instead of app.path.
     #[arg(last = true, value_name = "APP")]
     pub app: Vec<String>,
@@ -735,6 +748,7 @@ pub fn config_command(args: &ConfigArgs) -> Result<(), String> {
 pub fn up_command(args: &UpArgs) -> Result<(), String> {
     let flags = crate::config::Flags {
         app: args.app.clone(),
+        look: args.look.look(),
         shown: args.shown.then_some(true),
         reuse: Some(true),
         ..args.project.flags()
@@ -892,6 +906,28 @@ mod tests {
 
     fn env<'a>(plan: &'a Plan, name: &str) -> Option<&'a str> {
         plan.env.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn a_launch_gives_the_time_and_look_and_one_look_is_not_reused_for_another() {
+        let _one = one_at_a_time();
+        let dir = tempfile::tempdir().unwrap();
+        let mut apps = FakeApps::default();
+        let mut say = |_: &str| {};
+        let plain = want(dir.path(), "");
+        // Shown apps get them too: they aren't part of SLATE=1.
+        let mut set = want(dir.path(), "");
+        set.app.shown = true;
+        set.app.look.set(slate::look::Key::Zone, "UTC").unwrap();
+        let _leases = instances(dir.path(), &mut apps, &mut say).acquire(&set, 1, false).unwrap();
+        let plan = &apps.plans[0];
+        assert_eq!(
+            (env(plan, "SLATE_ZONE"), env(plan, "TZ"), env(plan, ENV_ENABLED)),
+            (Some("UTC"), Some("UTC"), None)
+        );
+        let mut other = plain.clone();
+        other.app.look.set(slate::look::Key::Appearance, "dark").unwrap();
+        assert_ne!(other.key(), plain.key());
     }
 
     #[test]

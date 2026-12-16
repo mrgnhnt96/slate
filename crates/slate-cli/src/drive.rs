@@ -27,6 +27,8 @@ pub struct Launch {
     /// The app and its arguments.
     pub app: Vec<String>,
     pub size: Option<Size>,
+    /// The time and look, as the launch's environment (`Look::env`).
+    pub look: Vec<(String, String)>,
     /// Milliseconds from opening the window to the first step.
     pub wait: u64,
     /// Milliseconds the steps get after the wait and their own waits.
@@ -137,6 +139,7 @@ fn launch_test(launch: &Launch, test: &Test) -> Result<Launched, String> {
     if let Some((token, port)) = &link {
         env.extend([(ENV_TOKEN, Path::new(token)), (ENV_PORT, Path::new(port))]);
     }
+    env.extend(launch.look.iter().map(|(name, value)| (name.as_str(), Path::new(value))));
     let mut app = launch_app(&launch.app, launch.size, launch.wait, &env)?;
     let client = link.map(|(token, port)| Client::new(port.parse().expect("a port"), &token));
     let timeout = Duration::from_millis(launch.wait + launch.timeout) + steps::duration(&test.steps());
@@ -395,7 +398,7 @@ mod tests {
     }
 
     fn args(app: &str) -> Launch {
-        Launch { app: vec![app.into()], size: None, wait: 0, timeout: 100 }
+        Launch { app: vec![app.into()], size: None, look: Vec::new(), wait: 0, timeout: 100 }
     }
 
     #[test]
