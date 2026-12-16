@@ -48,7 +48,7 @@ const STEPS: &[(&str, &str, &str)] = &[
     ("right click", "right click ${1:selector}", "right click a node"),
     ("hover", "hover ${1:selector}", "the pointer onto a node"),
     ("unhover", "unhover ${1:selector}", "the pointer out of the window"),
-    ("move to", "move to ${1:x}, ${2:y}", "the pointer to a point"),
+    ("move to", "move to ${1:selector}", "the pointer onto a node or point; with a press held, a drag's moves"),
     ("long press", "long press ${1:selector} for ${2:1s}", "hold a node down"),
     ("tap", "tap ${1:selector}", "a node's own press action"),
     ("tap like a finger", "tap ${1:selector} like a finger", "a real tap the phone's OS sends"),
@@ -58,6 +58,8 @@ const STEPS: &[(&str, &str, &str)] = &[
     ("focus", "focus ${1:selector}", "focus a node"),
     ("type", "type \"${1:text}\" into ${2:selector}", "type text, into a node"),
     ("press", "press ${1:cmd-k}", "keys, as the app's keymap reads them"),
+    ("press and hold", "press ${1:selector}", "the button down on a node, held until a release"),
+    ("release", "release", "let go of the button a press holds"),
     ("clear", "clear ${1:selector}", "empty a text field"),
     ("set", "set ${1:selector} to ${2:value}", "a node's value"),
     ("choose", "choose ${1:selector} from ${2:selector}", "pick from a menu"),
@@ -502,6 +504,9 @@ mod tests {
         assert!(labels(7, None).contains(&"click".to_owned()));
         assert!(labels(10, None).contains(&"wait for".to_owned()));
         assert!(labels(10, None).contains(&"wait for idle".to_owned()));
+        for step in ["press and hold", "move to", "release"] {
+            assert!(labels(10, None).contains(&step.to_owned()), "{step}");
+        }
         assert!(labels(10, None).contains(&"if".to_owned()) && labels(7, None).contains(&"if else".to_owned()));
         assert!(labels(10, None).contains(&"send".to_owned()));
         assert_eq!(labels(17, None), ["test", "test for", "app", "fn", "screen", "alias", "import"]);
