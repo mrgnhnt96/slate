@@ -737,7 +737,7 @@ fn read_node(element: Id, content: NSRect, depth: usize, elements: &mut Vec<Id>)
     // SAFETY: `element` is a live accessibility element (an AccessKit node);
     // every getter here is part of NSAccessibility and answers nil, an
     // NSString, an NSNumber, a BOOL or an NSRect.
-    let (role, id, label, raw_value, frame, enabled, focused, can_press, can_focus, can_set) = unsafe {
+    let (role, id, label, raw_value, frame, enabled, focused, selected, can_press, can_focus, can_set) = unsafe {
         let allowed = |selector: Sel| -> bool {
             let allowed: BOOL = msg_send![element, isAccessibilitySelectorAllowed: selector];
             allowed == YES
@@ -749,6 +749,11 @@ fn read_node(element: Id, content: NSRect, depth: usize, elements: &mut Vec<Id>)
         let frame: NSRect = msg_send![element, accessibilityFrame];
         let enabled: BOOL = msg_send![element, isAccessibilityEnabled];
         let focused: BOOL = msg_send![element, isAccessibilityFocused];
+        // AccessKit answers it for an item in a list, table or tab bar.
+        let selected = allowed(sel!(isAccessibilitySelected)).then(|| {
+            let selected: BOOL = msg_send![element, isAccessibilitySelected];
+            selected == YES
+        });
         (
             string(role),
             string(id),
@@ -757,6 +762,7 @@ fn read_node(element: Id, content: NSRect, depth: usize, elements: &mut Vec<Id>)
             frame,
             enabled == YES,
             focused == YES,
+            selected,
             allowed(sel!(accessibilityPerformPress)),
             allowed(sel!(setAccessibilityFocused:)),
             allowed(sel!(setAccessibilityValue:)),
@@ -783,8 +789,11 @@ fn read_node(element: Id, content: NSRect, depth: usize, elements: &mut Vec<Id>)
         value,
         hint: None,
         checked,
-        selected: None,
+        selected,
         expanded: None,
+        busy: None,
+        invalid: None,
+        current: None,
         frame: window_frame(frame, content),
         enabled,
         focused,

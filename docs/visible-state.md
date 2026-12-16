@@ -202,8 +202,8 @@ A node that came into the tree, or left it, during the step is listed as added o
 
 | Part | Today |
 | --- | --- |
-| Tree states | `checked`, `selected` and `expanded` are fields, and `enabled` and `focused` are read. On a Mac app only `checked`, `enabled` and `focused` are read; `selected` and `expanded` never are. A Flutter app reports `selected`, `expanded`, `checked`, `enabled` and `focused`. `busy`, `invalid` and `current` aren't in the tree. |
-| `is <state>` | `enabled`, `disabled`, `focused`, `checked` and `selected` check the tree only. There's no `is expanded`, `busy`, `invalid` or `current`, and no pixel check. |
+| Tree states | All eight are in the tree, selectors and node fields. A Mac app reports `selected`, `checked` and `expanded` from what the app set (a row's `selected` included), with `disabled` and `focused`; a web view in it adds `busy`, `invalid` and `current`. A Flutter app reports `selected`, `checked`, `expanded`, `disabled`, `focused` and `invalid`. |
+| `is <state>` | All eight check the tree only, and there's no pixel check. |
 | `is visible` | Its middle is in the window and not scrolled out of its scroll area. Covered, transparent and unpainted nodes count as visible. |
 | `shows` | Not built. |
 | Script values | An `expect` takes a script value as its subject, and there's no `assume`. |

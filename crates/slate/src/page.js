@@ -162,6 +162,13 @@
       else if (el.tagName === 'SUMMARY' && el.parentElement?.tagName === 'DETAILS') {
         node.expanded = el.parentElement.open;
       } else if (ariaBool(el, 'aria-expanded') !== null) node.expanded = ariaBool(el, 'aria-expanded');
+      if (ariaBool(el, 'aria-busy') !== null) node.busy = ariaBool(el, 'aria-busy');
+      // aria-invalid and aria-current also take words (spelling, page):
+      // any but false is on.
+      for (const [name, field] of [['aria-invalid', 'invalid'], ['aria-current', 'current']]) {
+        const value = el.getAttribute(name);
+        if (value !== null && value !== '') node[field] = value !== 'false';
+      }
       node.enabled = !el.matches(':disabled') && el.getAttribute('aria-disabled') !== 'true';
       node.focused = el === active;
       node.hidden = hides || getComputedStyle(el).visibility !== 'visible';

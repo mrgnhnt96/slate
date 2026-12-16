@@ -1,5 +1,5 @@
 import 'dart:convert';
-import 'dart:ui' show CheckedState, Rect, SemanticsAction, Tristate;
+import 'dart:ui' show CheckedState, Rect, SemanticsAction, SemanticsValidationResult, Tristate;
 
 import 'package:flutter/rendering.dart';
 
@@ -68,6 +68,7 @@ class SlateNode {
     this.checked,
     this.selected,
     this.expanded,
+    this.invalid,
     this.hidden = false,
     this.actions = const [],
     this.children = const [],
@@ -102,6 +103,11 @@ class SlateNode {
       checked: flags.isToggled != Tristate.none ? flags.isToggled == Tristate.isTrue : _checked(flags.isChecked),
       selected: flags.isSelected.toBoolOrNull(),
       expanded: flags.isExpanded.toBoolOrNull(),
+      invalid: switch (data.validationResult) {
+        SemanticsValidationResult.none => null,
+        SemanticsValidationResult.valid => false,
+        SemanticsValidationResult.invalid => true,
+      },
       hidden: flags.isHidden,
       frame: SlateFrame.fromRect(
         Rect.fromLTRB(
@@ -148,6 +154,7 @@ class SlateNode {
       checked == null &&
       selected == null &&
       expanded == null &&
+      invalid == null &&
       enabled &&
       !focused &&
       actions.isEmpty;
@@ -174,6 +181,7 @@ class SlateNode {
     checked: checked,
     selected: selected,
     expanded: expanded,
+    invalid: invalid,
     hidden: hidden,
     actions: actions,
     children: children,
@@ -191,6 +199,11 @@ class SlateNode {
   final bool? checked;
   final bool? selected;
   final bool? expanded;
+
+  /// Whether a field's value fails its validation:
+  /// `Semantics(validationResult:)`. Flutter has no busy or current flag, so
+  /// a Flutter node never has those.
+  final bool? invalid;
   final bool hidden;
 
   /// Its middle is out of view. Set by [SlateTree.markClipped].
@@ -228,6 +241,7 @@ class SlateNode {
     'checked': ?checked,
     'selected': ?selected,
     'expanded': ?expanded,
+    'invalid': ?invalid,
     if (hidden) 'hidden': true,
     if (clipped) 'clipped': true,
     'frame': frame.toJson(),

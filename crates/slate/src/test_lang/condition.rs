@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! #send                                 some node matches
-//! #send is enabled                      visible, hidden, enabled, disabled, focused, checked, selected
+//! #send is enabled                      visible, hidden, enabled, or a state: selected, checked, expanded,
+//!                                       disabled, focused, busy, invalid, current
 //! #send is not focused
 //! textbox "Message" is empty            its text is empty; is not empty
 //! text(#status) == "Sent"               also !=
@@ -13,20 +14,10 @@
 
 use regex::Regex;
 
-use crate::check::{Check, Condition, Count, Number, State, TextTest};
+use crate::check::{Check, Condition, Count, Number, STATES, TextTest};
 
 use super::Error;
 use super::cursor::Cursor;
-
-const STATES: &[(&str, State)] = &[
-    ("visible", State::Visible),
-    ("hidden", State::Hidden),
-    ("enabled", State::Enabled),
-    ("disabled", State::Disabled),
-    ("focused", State::Focused),
-    ("checked", State::Checked),
-    ("selected", State::Selected),
-];
 
 /// A check: a selector and what should hold for what it matches.
 pub(super) fn check(cursor: &mut Cursor) -> Result<Check, Error> {
@@ -73,10 +64,10 @@ fn is(cursor: &mut Cursor) -> Result<Condition, Error> {
     }
     match STATES.iter().find(|(name, _)| *name == word) {
         Some((_, state)) => Ok(Condition::Is { state: *state, not }),
-        None => Err(cursor.error_at(
-            at,
-            format!("{word} isn't a state: is visible, hidden, enabled, disabled, focused, checked, selected or empty"),
-        )),
+        None => {
+            let names: Vec<&str> = STATES.iter().map(|(name, _)| *name).collect();
+            Err(cursor.error_at(at, format!("{word} isn't a state: is {} or empty", names.join(", "))))
+        }
     }
 }
 

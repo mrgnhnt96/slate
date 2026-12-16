@@ -135,7 +135,7 @@ A selector says which nodes, the way a person would describe them. It's checked 
 | `[value="3"]`, `[id~="row"]`, `[label^="Re"]`, `[label=/x/]` | Any text property: `role`, `mac_role`, `id`, `label`, `value`, `view`, `source`, or `actions` (one of them). |
 | `[value]`, `[!value]` | Has the property, or not. |
 | `[x=10]`, `[width=8]` | Its frame, in window points. |
-| `[enabled]`, `[!focused]`, `[checked=false]` | A state: `enabled`, `focused`, `selected`, `checked`, `expanded`, `hidden`, `clipped`. |
+| `[enabled]`, `[!focused]`, `[checked=false]` | A state: `enabled`, `disabled`, `focused`, `selected`, `checked`, `expanded`, `busy`, `invalid`, `current`, `hidden`, `clipped`. |
 | `row in #inbox` | A row anywhere inside `#inbox`. |
 | `#list > row` | A row directly inside `#list`. |
 | `label "To" + textinput` | The text field right after the label, among its siblings. |
@@ -156,9 +156,10 @@ A `tree` step's file holds the window's nodes, each with:
 | --- | --- |
 | `role`, `mac_role` | What it is, as the app named it (`Label`) and as macOS does (`StaticText`). |
 | `id` | Its `.accessibility_id(...)`. |
-| `label`, `value`, `checked` | Its text, what it holds, whether a toggle or tab is on. |
+| `label`, `value` | Its text and what it holds. |
 | `frame` | Where it is, in window points from the top left. |
-| `enabled`, `focused`, `selected`, `expanded`, `hidden`, `clipped` | Its state. The last four are written only when set. Slate doesn't read `selected`, `expanded` and `hidden` from macOS yet, so on a Mac app only `clipped` is set. |
+| `selected`, `checked`, `expanded`, `busy`, `invalid`, `current` | Its states, each written only when the app set it (`.aria_selected(...)`, `.aria_toggled(...)`, `.aria_expanded(...)`; a web view's `aria-busy`, `aria-invalid`, `aria-current`). [docs/visible-state.md](docs/visible-state.md) has what each means. |
+| `enabled`, `focused`, `hidden`, `clipped` | Whether it takes input and has the keyboard focus, and the last two only when set. Slate doesn't read `hidden` from macOS yet. |
 | `actions` | `press`, `focus`, `set_value`: what a step can do to it through accessibility. |
 | `view`, `source` | The GPUI view that rendered it and where it was built (`src/inbox.rs:42:9`, debug builds only), where Slate can pair macOS's nodes with GPUI's. |
 | `children` | The nodes inside it. |
@@ -275,7 +276,7 @@ A check is a node and what holds of it ([checks](#checks)):
 | Check | Holds when |
 | --- | --- |
 | `#send` | A node matches. |
-| `#send is enabled`, `is not focused`, `is visible`, `is hidden`, `is empty` | Its state: `visible`, `hidden`, `enabled`, `disabled`, `focused`, `checked`, `selected`, `empty`, each also after `is not`. |
+| `#send is enabled`, `is not focused`, `is visible`, `is hidden`, `is empty` | Its state: `visible`, `hidden`, `enabled`, `disabled`, `focused`, `selected`, `checked`, `expanded`, `busy`, `invalid`, `current`, `empty`, each also after `is not`. A state other than `enabled`, `disabled` and `focused` fails either way on a node the app gave no such state. |
 | `text(#message) == "Hi"`, `!= "Hi"` | Its text is, or isn't, exactly that. |
 | `text(#message) contains "by"`, `starts with "Hi"`, `matches /^Hi \w+$/i`, `is empty` | A text test, each also after `not`. A regex is between slashes, `\/` for a slash, with flags `i`, `m`, `s` and `x` after it. |
 | `count(row in #inbox) == 3`, `>= 3`, `<= 3`, `> 2`, `< 4`, `between 1 and 3` | How many nodes match. |
@@ -334,7 +335,7 @@ test "marking one read" {
 | --- | --- |
 | `"text"`, `42`, `-1.5`, `true`, `null`, `[1, 2, 3]`, `{name: "Ann", age: 3}` | Inline data. |
 | `text(#sel)`, `number(#sel)`, `count(#sel)`, `node(#sel)` | Read from the app's tree as the line plays: a node's text (its value, else its label), that text as a number, how many nodes match, the node itself. |
-| `find <selector>` | The list of nodes that match. With `{ name: <value>, … }` after it, a record for each: a selector in a field is looked for inside that match, and `.label`, `.id` (any of role, id, label, value, text, hint, checked, selected, expanded, enabled, focused, hidden, frame, x, y, width, height, center) read the match itself. |
+| `find <selector>` | The list of nodes that match. With `{ name: <value>, … }` after it, a record for each: a selector in a field is looked for inside that match, and `.label`, `.id` (any of role, id, label, value, text, hint, selected, checked, expanded, enabled, disabled, focused, busy, invalid, current, hidden, frame, x, y, width, height, center) read the match itself. |
 | `shell json "<command>"` (`csv`, `text`) | A command's output, run by `sh` in the test file's folder: JSON as values, CSV as a list of records by its header row, text as text. It has 30 s and 1 MiB of output; past either it is stopped with every process it started. A command that fails stops the test (exit 3). |
 | `shell result "<command>"` | `{ code, stdout, stderr }`: the exit code and what it printed. A non-zero exit is no error here; a timeout or too much output still stops the test. |
 | `shell … env { NAME: value }` | Variables the command sees (numbers and booleans as text, records and lists as JSON). |

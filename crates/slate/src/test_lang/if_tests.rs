@@ -122,7 +122,7 @@ fn problems_in_ifs_say_where() {
     // A condition with a problem says it as expect does.
     assert_eq!(
         one("  if #a is wiggly {\n    tap #a\n  }"),
-        "2:12: wiggly isn't a state: is visible, hidden, enabled, disabled, focused, checked, selected or empty"
+        "2:12: wiggly isn't a state: is visible, hidden, enabled, disabled, focused, checked, selected, expanded, busy, invalid, current or empty"
     );
     assert!(one("  if nope == 3 {\n    tap #a\n  }").contains("`nope` isn't a variable"));
     // Its } closes the test, so the test's own } closes nothing.

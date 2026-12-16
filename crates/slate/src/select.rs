@@ -12,6 +12,8 @@
 //! [value="3"] [label~="in"]    any property: = exactly, ~= contains (any case), ^= starts with
 //! [label=/^In/]                a regex on a property
 //! [enabled] [!checked]         a flag is on or off; a text or list property is there or not
+//!                              (flags: enabled, disabled, focused, selected, checked, expanded,
+//!                              busy, invalid, current, hidden, clipped)
 //! row in #inbox                rows anywhere inside the inbox
 //! #inbox > row                 rows straight under the inbox
 //! label "Name" + textbox       the textbox right after the label
@@ -51,7 +53,7 @@ use std::str::FromStr;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::tree::{Node, Tree, same_role};
+use crate::tree::{Node, NodeState, Tree, same_role};
 
 /// A selector, read and checked.
 #[derive(Clone, Debug)]
@@ -330,6 +332,10 @@ enum Prop {
     Checked,
     Selected,
     Expanded,
+    Disabled,
+    Busy,
+    Invalid,
+    Current,
     Hidden,
     Clipped,
     Actions,
@@ -360,6 +366,10 @@ const PROPS: &[(&str, Prop)] = &[
     ("checked", Prop::Checked),
     ("selected", Prop::Selected),
     ("expanded", Prop::Expanded),
+    ("disabled", Prop::Disabled),
+    ("busy", Prop::Busy),
+    ("invalid", Prop::Invalid),
+    ("current", Prop::Current),
     ("hidden", Prop::Hidden),
     ("clipped", Prop::Clipped),
     ("actions", Prop::Actions),
@@ -378,6 +388,10 @@ impl Prop {
             | Prop::Checked
             | Prop::Selected
             | Prop::Expanded
+            | Prop::Disabled
+            | Prop::Busy
+            | Prop::Invalid
+            | Prop::Current
             | Prop::Hidden
             | Prop::Clipped => Kind::Flag,
             Prop::Actions => Kind::List,
@@ -1261,10 +1275,14 @@ impl PropFilter {
             Prop::View => text(node.view.as_deref()),
             Prop::Source => text(node.source.as_deref()),
             Prop::Enabled => flag(node.enabled),
-            Prop::Focused => flag(node.focused),
-            Prop::Checked => flag(node.checked == Some(true)),
-            Prop::Selected => flag(node.selected == Some(true)),
-            Prop::Expanded => flag(node.expanded == Some(true)),
+            Prop::Focused => flag(node.is(NodeState::Focused)),
+            Prop::Checked => flag(node.is(NodeState::Checked)),
+            Prop::Selected => flag(node.is(NodeState::Selected)),
+            Prop::Expanded => flag(node.is(NodeState::Expanded)),
+            Prop::Disabled => flag(node.is(NodeState::Disabled)),
+            Prop::Busy => flag(node.is(NodeState::Busy)),
+            Prop::Invalid => flag(node.is(NodeState::Invalid)),
+            Prop::Current => flag(node.is(NodeState::Current)),
             Prop::Hidden => flag(hidden),
             Prop::Clipped => flag(node.clipped),
             Prop::Actions => match &self.test {
@@ -1369,6 +1387,13 @@ mod tests {
         assert_eq!(found("checkbox[!checked]"), ["cc-me"]);
         assert!(found("[checked]").is_empty());
         assert!(found("[expanded]").is_empty());
+        assert_eq!(found("button[disabled]"), ["send"]);
+        assert_eq!(found("button[!disabled]"), ["cancel"]);
+        assert_eq!(found("row[busy]"), ["row-0"]);
+        assert_eq!(found("textinput[invalid]"), ["message"]);
+        assert_eq!(found("row[current]"), ["Inbox"]);
+        // Not current, and not something that can be: both off.
+        assert_eq!(found("#sidebar > row[!current]"), ["Archive", "Sent"]);
     }
 
     #[test]
