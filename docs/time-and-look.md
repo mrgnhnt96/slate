@@ -100,7 +100,7 @@ The fixed time doesn't move. Every read of the clock gives the same time for the
 
 - The clock is the time of day the app shows, not a timer. Animations, timeouts and settling run on the system's monotonic time and aren't touched. Measure how long something takes with `Instant` in Rust or `Stopwatch` in Dart, never by subtracting two readings of the clock, which are always equal.
 - Without `zone`, `time` is read in the device's own time zone, so the app shows `09:26` on any Mac or phone, but a zone name or offset it prints is the device's. With `zone`, those are the zone's too.
-- Only reads that go through Slate's clock see the fixed time: `slate::clock` in a GPUI app, `package:clock`'s `clock` in a Flutter app. A view that reads the system time itself (`SystemTime::now()`, `chrono::Local::now()`, `DateTime.now()`) still shows the real time. Slate can't see which an app does, so a missed read shows up as a baseline that doesn't match on the next run. Running a suite twice against the same baselines, as the proof does, finds them.
+- Only reads that go through Slate's clock see the fixed time: `slate::clock` in a GPUI app, `package:clock`'s `clock` in a Flutter app. A view that reads the system time itself (`SystemTime::now()`, `chrono::Local::now()`, `DateTime.now()`) still shows the real time. Slate can't see which an app does, so a missed read shows up as a baseline that doesn't match on the next run. Running a suite twice against the same baselines, as [`scripts/prove-looks.sh`](../scripts/prove-looks.sh) does, finds them.
 
 ## A GPUI app
 
@@ -226,6 +226,8 @@ baselines/gpui-macos/accent-1e88e5/home.png           accent #1e88e5
 - `time` and `zone` don't pick a folder: they hold a shot still, they don't change its look. Keep one time for a suite's baselines. A run with another time compares against the same ones and fails wherever the time shows.
 - `appearance = "light"` set on purpose is its own folder, `light`, apart from the one with no look set, since a device's own appearance can be either.
 - `report.json` gives the run's `look`, as the app reported it, and `report.html` shows it at the top.
+
+Until slate picks the folder, a suite names a baseline for each look itself: [`looks.slate`](../crates/slate/examples/looks/looks.slate) compares `"${look}"`, with the look given as `--var look=…` beside the look's flags.
 
 ## What Slate never does
 
