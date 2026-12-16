@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:slate_flutter/slate_flutter.dart' show SlateLoading;
 import 'package:slate_flutter/src/driver.dart';
 import 'package:slate_flutter/src/handler.dart';
 import 'package:slate_flutter/src/messages.g.dart';
@@ -93,6 +94,33 @@ void main() {
       expect(info['mode'], 'debug');
       expect(info['app'], {'id': 'dev.slate.test', 'name': 'Test', 'version': '1.0.0', 'build': '1'});
       expect(info['act'], containsAll(['press', 'set_text', 'type']));
+      expect(info['idle'], isTrue);
+    });
+  });
+
+  testWidgets('GET /idle and POST /wait with idle say what is still busy', (tester) async {
+    await serve(tester, () async {
+      final loading = SlateLoading('the inbox');
+      try {
+        final idle = await send('GET', '/idle');
+        expect(idle.status, 200);
+        expect((idle.json! as Map)['idle'], isFalse);
+        expect(((idle.json! as Map)['busy'] as List).last, {
+          'kind': 'loading',
+          'message': 'the app is loading the inbox',
+        });
+
+        final wait = await send('POST', '/wait', json: {'idle': true, 'timeout': 0});
+        expect(wait.status, 408);
+        final error = (wait.json! as Map)['error'] as Map;
+        expect(error['code'], 'timeout');
+        expect(
+          error['message'],
+          allOf(startsWith('still busy after 0 ms: '), endsWith('the app is loading the inbox')),
+        );
+      } finally {
+        loading.done();
+      }
     });
   });
 

@@ -80,11 +80,33 @@ Other things the tree does that are worth knowing:
 
 ## What it does
 
-`GET /info`, `GET /tree`, `POST /act`, `POST /wait` and `GET /shot`, with the checks the protocol asks for: a loopback `Host`, no `Origin`, the token, and a body of 1 MiB at most. Requests are answered one at a time.
+`GET /info`, `GET /tree`, `POST /act`, `POST /wait`, `GET /idle` and `GET /shot`, with the checks the protocol asks for: a loopback `Host`, no `Origin`, the token, and a body of 1 MiB at most. Requests are answered one at a time.
 
 `POST /act` does `press`, `long_press`, `focus`, `set_text`, `scroll` with a node, `show`, `increase`, `decrease` and `type` (which adds to the focused text field's text). A `long_press` from a steps file comes with its `duration`, which this server takes but can't hold for: a semantics long press has no hold time. Pointer steps (`click`, `move`, `drag`, `scroll` at a point), `key`, `menu`, `menus` and `resize` answer `501 unsupported`. `GET /info` lists what this server does.
 
+After an act the server draws a frame and waits until the app is idle, for at most a second, before it answers.
+
 `GET /shot` is a PNG of the root layer in device pixels, with the pixels per point in its `Slate-Scale` header.
+
+## Let tests wait for loads
+
+`GET /idle`, and `wait for idle` in a test, say the app is idle when no frame is waiting to be drawn, no animation is running and nothing the app marked is loading. The app can be still, with nothing to draw, while a fetch is on its way; only the app knows that, so mark each load a test should wait for:
+
+```dart
+final messages = await SlateLoading.during('the inbox', fetchInbox());
+```
+
+For work that ends somewhere else, hold the mark and end it:
+
+```dart
+final loading = SlateLoading('the inbox');
+// ...
+loading.done();
+```
+
+While the server serves, text cursors don't blink (`EditableText.debugDeterministicCursor`): on iOS a blinking cursor is an animation that never ends, and a steady one makes shots the same each time.
+
+A wait that runs out names it: `still busy after 5000 ms: the app is loading the inbox`. A mark is a list entry, so it's fine in builds that don't serve.
 
 ## Develop
 
