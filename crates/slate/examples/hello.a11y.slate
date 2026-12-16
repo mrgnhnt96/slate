@@ -4,5 +4,6 @@
 
 test "accessibility" @a11y {
   wait for text(#status) == "Loaded after open" within 3s
+  wait for text(#lazy) == "Built in render" within 3s
   check accessibility
 }
