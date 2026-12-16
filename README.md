@@ -936,6 +936,8 @@ slate cleanup          # quit the instances slate launched that no run is using;
 
 Named test environments, which put the app's permissions, build and device in a known state before the first test, are planned in [docs/environments.md](docs/environments.md); none of it is built yet.
 
+Fixing the app's clock and choosing its look for a test (the time and time zone, light or dark, the accent colour, the text size and the language), so screenshot baselines match without masking the clock, is planned in [docs/time-and-look.md](docs/time-and-look.md); none of it is built yet.
+
 ## Add Slate to an app
 
 ```toml
