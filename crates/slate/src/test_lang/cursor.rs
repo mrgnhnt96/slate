@@ -244,6 +244,29 @@ impl<'a> Cursor<'a> {
         (end > 0).then(|| &rest[..end])
     }
 
+    /// Whether a place comes next rather than keys, for `press`: a node by
+    /// its id, a label in quotes, a property in brackets, `*`, `parent of`,
+    /// `at x, y` or `x, y`, or a screen or alias this file defines.
+    pub fn place_next(&mut self) -> bool {
+        self.skip_space();
+        let rest = self.rest();
+        let numbers = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-');
+        let word = rest.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).next().unwrap_or("");
+        let joined = &rest[word.len()..];
+        let after = joined.trim_start();
+        // `[label=…]` or `row:has(…)`, not a key like cmd-[ or shift-;.
+        let filter = |text: &str| {
+            text.strip_prefix(['[', ':']).is_some_and(|text| text.starts_with(|c: char| c.is_alphabetic() || c == '!'))
+        };
+        rest.starts_with(['#', '*'])
+            || rest.contains('"')
+            || (!word.ends_with('-') && filter(joined))
+            || (numbers.len() < rest.len() && numbers.trim_start().starts_with(','))
+            || (word == "at" && after.starts_with(|c: char| c.is_ascii_digit() || c == '-'))
+            || (word == "parent" && after.starts_with("of"))
+            || self.refs.get(word).is_some()
+    }
+
     /// Goes back to where [`Cursor::here`] said.
     pub fn rewind(&mut self, at: usize) {
         self.pos = at;

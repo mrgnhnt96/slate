@@ -541,7 +541,7 @@ fn endpoint(key: &str) -> Option<&'static str> {
 
 /// The act forms a GPUI app does, by their key: every step but the six
 /// that have their own endpoint.
-const ACTS: [&str; 18] = [
+const ACTS: [&str; 21] = [
     "key",
     "type",
     "click",
@@ -560,6 +560,9 @@ const ACTS: [&str; 18] = [
     "resize",
     "press",
     "focus",
+    "press_at",
+    "move_to",
+    "release",
 ];
 
 fn has_selector(value: &Value) -> bool {

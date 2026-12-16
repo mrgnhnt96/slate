@@ -26,6 +26,12 @@ test "actions" @actions {
   choose menuitem "Pear" from #fruit
   wait for "Fruit: Pear"
 
+  press #chip
+  move to #bin-a
+  wait for "Bin A: chip over it"
+  shot "mid-drag"
+  release
+  wait for "Bin A: chip"
   drag #chip to #bin-b over 200ms
   wait for "Bin B: chip"
   drop "files/notes.md", "files/todo.txt" on #files

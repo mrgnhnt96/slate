@@ -22,8 +22,9 @@
 //! did to it (hovered, left, clicked, double or right clicked, held), a
 //! volume slider (0 to 100 in tens, set by a click along it or by its
 //! accessibility value), a fruit dropdown whose options open in a popup, a
-//! chip to drag into one of two bins, a zone that lists files dropped on
-//! it, and a "Remember me" checkbox that a click ticks and unticks.
+//! chip to drag into one of two bins (each says so while the chip is over
+//! it), a zone that lists files dropped on it, and a "Remember me" checkbox
+//! that a click ticks and unticks.
 //!
 //! A "Pop out" button by the clock, and `cmd-n`, open a second window titled
 //! "hello popout" the way an app opens a popout or a panel: with GPUI's
@@ -125,6 +126,8 @@ struct Hello {
     fruits_open: bool,
     /// The bin the chip was dropped in.
     bin: Option<&'static str>,
+    /// The bin the chip is being dragged over, while it is.
+    over: Option<&'static str>,
     dropped: Vec<String>,
     /// Whether the "Remember me" checkbox is ticked.
     remember: bool,
@@ -198,6 +201,7 @@ impl Hello {
             fruit: None,
             fruits_open: false,
             bin: None,
+            over: None,
             dropped: Vec::new(),
             remember: false,
             lazy: None,
@@ -518,7 +522,13 @@ impl Hello {
     /// A bin the chip can be dragged into.
     fn bin(&self, id: &'static str, name: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
         let holds = self.bin == Some(name);
-        let label = if holds { format!("{name}: chip") } else { format!("{name}: empty") };
+        let label = if holds {
+            format!("{name}: chip")
+        } else if self.over == Some(name) && cx.has_active_drag() {
+            format!("{name}: chip over it")
+        } else {
+            format!("{name}: empty")
+        };
         div()
             .id(id)
             .role(Role::Group)
@@ -526,7 +536,15 @@ impl Hello {
             .accessibility_id(id)
             .on_drop(cx.listener(move |this, _: &Chip, _, cx| {
                 this.bin = Some(name);
+                this.over = None;
                 cx.notify();
+            }))
+            .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<Chip>, _, cx| {
+                let inside = event.bounds.contains(&event.event.position);
+                if inside != (this.over == Some(name)) {
+                    this.over = if inside { Some(name) } else { this.over.filter(|over| *over != name) };
+                    cx.notify();
+                }
             }))
             .drag_over::<Chip>(|style, _, _, _| style.bg(rgb(0xe1bee7)))
             .flex_1()

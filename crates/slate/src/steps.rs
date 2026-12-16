@@ -29,6 +29,10 @@
 //!   { "drag": { "from": { "x": 320, "y": 400 }, "to": { "x": 480, "y": 400 } } },
 //!   { "drag": { "from": "card-1", "to": { "node": "done", "at": { "y": 10 } }, "duration": 300 } },
 //!   { "drag": { "from": "volume-thumb", "by": { "x": 40, "y": 0 } } },
+//!   { "press_at": "card-1" },
+//!   { "move_to": { "node": "done", "duration": 300 } },
+//!   { "shot": "mid-drag" },
+//!   { "release": {} },
 //!   { "choose": { "node": "fruit", "option": { "role": "menu item", "label": "Pear" } } },
 //!   { "drop": { "paths": ["notes.md"], "node": "attachments" } },
 //!   { "menu": "View > Hide Sidebar" },
@@ -56,10 +60,16 @@
 //! the step and lists them, unless it says which with `first`, `last` or
 //! `nth`.
 //!
-//! A pointer step (`click`, `hover`, `long_press`, `scroll`, `drag`, `drop`)
-//! lands on a [`Place`]: a point (`{"x": 10, "y": 20}`), the middle of a node
+//! A pointer step (`click`, `hover`, `long_press`, `scroll`, `drag`, `drop`,
+//! `press_at`, `move_to`) lands on a [`Place`]: a point (`{"x": 10, "y": 20}`), the middle of a node
 //! (`"send"`, `{"select": "…"}`), or a point in a node (`{"node": "volume",
 //! "at": 30}`, see [`At`]).
+//!
+//! `press_at`, `move_to` and `release` are a drag in stages: the button goes
+//! down on a place and stays down, each `move_to` moves the pointer with it
+//! held, and `release` lets it go where the pointer is. Steps between them
+//! (a `shot`, an `expect`) see the app mid-drag. A drive that ends with the
+//! button still down lets it go.
 //!
 //! Clicks, drags and hovers over a native view the app laid over its GPUI
 //! view (a `wry` WKWebView) go to that view as AppKit events, and keys and
@@ -125,6 +135,15 @@ pub enum Step {
     /// The left button pressed at one place, the pointer moved to another
     /// (or by an offset) with it held, then released there.
     Drag(Drag),
+    /// The left button pressed on a place and held down until a `release`
+    /// step lets it go: the start of a drag in stages.
+    PressAt(PressAt),
+    /// The pointer moving to a place: with the button held from a
+    /// `press_at`, a drag's moves; else onto it, as `hover` does.
+    MoveTo(MoveTo),
+    /// The button a `press_at` holds down, let go where the pointer is:
+    /// `{"release": {}}`. Fails when nothing is held.
+    Release(Release),
     /// Empties a text field: its text selected and deleted.
     Clear(Target),
     /// Sets a node's value, through accessibility when the node takes one
@@ -968,6 +987,88 @@ pub fn drag_point(from: Point, to: Point, index: u32, moves: u32) -> Point {
     Point { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t }
 }
 
+/// A `press_at` step: the left button pressed on a place and held.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PressAt {
+    pub place: Place,
+    /// Modifier keys held with the button, like `"alt"`, through the moves
+    /// until the release.
+    pub modifiers: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PressAtOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modifiers: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for PressAt {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (place, PressAtOptions { modifiers }) = read_pointer(deserializer, &["modifiers"])?;
+        let place = place.ok_or_else(|| D::Error::custom(format!("a press_at {PLACE_NEEDS}")))?;
+        Ok(PressAt { place, modifiers })
+    }
+}
+
+impl Serialize for PressAt {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        write_pointer(serializer, Some(&self.place), PressAtOptions { modifiers: self.modifiers.clone() })
+    }
+}
+
+/// A `move_to` step: the pointer moving to a place in `moves` steps, over
+/// `duration` when it says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoveTo {
+    pub place: Place,
+    /// How many pointer moves it takes to get there with the button held,
+    /// each drawn before the next, as a drag's are.
+    pub moves: u32,
+    /// Milliseconds the moves take, spread over them.
+    pub duration: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveToOptions {
+    #[serde(default = "default_moves")]
+    moves: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for MoveTo {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (place, MoveToOptions { moves, duration }) = read_pointer(deserializer, &["moves", "duration"])?;
+        let place = place.ok_or_else(|| D::Error::custom(format!("a move_to {PLACE_NEEDS}")))?;
+        Ok(MoveTo { place, moves, duration })
+    }
+}
+
+impl Serialize for MoveTo {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        write_pointer(serializer, Some(&self.place), MoveToOptions { moves: self.moves, duration: self.duration })
+    }
+}
+
+impl MoveTo {
+    /// A move to a place in [`DRAG_MOVES`] moves.
+    pub fn to(place: Place) -> Self {
+        MoveTo { place, moves: DRAG_MOVES, duration: None }
+    }
+
+    /// The pause after each move.
+    pub fn frame(&self) -> Duration {
+        self.duration.map_or(DRAG_FRAME, |ms| Duration::from_millis(ms) / self.moves.max(1))
+    }
+}
+
+/// A `release` step: `{"release": {}}`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Release {}
+
 /// A `set_value` step: the node, and its new value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1122,6 +1223,12 @@ impl Step {
             }
             Step::Scroll(scroll) => scroll.describe(),
             Step::Drag(drag) => drag.describe(),
+            Step::PressAt(press) => match &press.modifiers {
+                Some(keys) => format!("press {} and hold, with {keys}", press.place.describe()),
+                None => format!("press {} and hold", press.place.describe()),
+            },
+            Step::MoveTo(to) => format!("move to {}", to.place.describe()),
+            Step::Release(_) => "release".into(),
             Step::Clear(node) => format!("clear {}", node.describe()),
             Step::SetValue(set) => format!("set {} to {}", set.node.describe(), set.value),
             Step::Choose(Choose { node: Some(node), option, .. }) => {
@@ -1179,6 +1286,9 @@ impl Step {
             Step::Move(_) => "move",
             Step::Scroll(_) => "scroll",
             Step::Drag(_) => "drag",
+            Step::PressAt(_) => "press_at",
+            Step::MoveTo(_) => "move_to",
+            Step::Release(_) => "release",
             Step::Menu(_) => "menu",
             Step::Menus(_) => "menus",
             Step::Hover(_) => "hover",
@@ -1233,7 +1343,8 @@ impl Step {
             Step::Click(Click { place, .. })
             | Step::LongPress(LongPress { place, .. })
             | Step::Drop(FileDrop { place, .. })
-            | Step::Scroll(Scroll { place: Some(place), .. }) => Some(place),
+            | Step::Scroll(Scroll { place: Some(place), .. })
+            | Step::PressAt(PressAt { place, .. }) => Some(place),
             Step::Drag(drag) => Some(&drag.from),
             _ => None,
         }
@@ -1249,6 +1360,9 @@ impl Step {
             Step::LongPress(press) => aims(&press.place) + Duration::from_millis(press.duration),
             Step::Drag(drag) => aims(&drag.from) + drag.frame() * (drag.moves + 1),
             Step::Drop(drop) => aims(&drop.place) + DRAG_FRAME * 2,
+            Step::PressAt(press) => aims(&press.place) + DRAG_FRAME,
+            Step::MoveTo(to) => aims(&to.place) + to.frame() * to.moves,
+            Step::Release(_) => DRAG_FRAME,
             Step::Scroll(Scroll { until: Some(_), timeout, .. }) => Duration::from_millis(*timeout),
             Step::Choose(choose) => Duration::from_millis(choose.timeout),
             Step::Clear(_) | Step::SetValue(_) => SETTLE * 2,
@@ -1304,6 +1418,20 @@ impl Step {
                     return Err("a drag like a finger can't hold modifier keys".into());
                 }
                 modifiers(&drag.modifiers)
+            }
+            Step::PressAt(press) => {
+                press.place.check()?;
+                modifiers(&press.modifiers)
+            }
+            Step::MoveTo(to) => {
+                to.place.check()?;
+                if !(1..=100).contains(&to.moves) {
+                    return Err(format!("moves {} should be 1 to 100", to.moves));
+                }
+                if to.duration.is_some_and(|ms| ms > 60_000) {
+                    return Err("a move's duration should be at most 60000 ms".into());
+                }
+                Ok(())
             }
             Step::SetValue(SetValue { value: NodeValue::Number(number), .. }) if !number.is_finite() => {
                 Err("the value isn't a number".into())
@@ -1763,6 +1891,42 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_in_stages_reads_and_writes_its_json() {
+        let steps = parse(
+            r#"[
+                {"press_at": {"node": "card", "at": 25, "modifiers": "alt"}},
+                {"move_to": {"x": 10, "y": 20, "moves": 4, "duration": 400}},
+                {"move_to": "done"},
+                {"release": {}}
+            ]"#,
+        )
+        .unwrap();
+        let press = PressAt {
+            place: Place::Node { node: Target::Id("card".into()), at: Some(At::Along(25.)) },
+            modifiers: Some("alt".into()),
+        };
+        let to = MoveTo { place: Place::Point(Point { x: 10., y: 20. }), moves: 4, duration: Some(400) };
+        assert_eq!(
+            steps,
+            [
+                Step::PressAt(press),
+                Step::MoveTo(to.clone()),
+                Step::MoveTo(MoveTo::to(Place::node(Target::Id("done".into())))),
+                Step::Release(Release {}),
+            ]
+        );
+        for step in &steps {
+            let json = serde_json::to_value(step).unwrap();
+            assert_eq!(&serde_json::from_value::<Step>(json).unwrap(), step);
+            assert!(step.acts(), "{}", step.describe());
+        }
+        assert_eq!(serde_json::to_value(&steps[3]).unwrap(), serde_json::json!({"release": {}}));
+        assert_eq!(steps[0].describe(), "press \"card\" at 25% and hold, with alt");
+        assert_eq!(to.frame(), Duration::from_millis(100));
+        assert_eq!(Step::MoveTo(to).duration(), Duration::from_millis(400));
+    }
+
+    #[test]
     fn a_drag_moves_evenly_and_ends_where_it_says() {
         let (from, to) = (Point { x: 100., y: 50. }, Point { x: 200., y: 30. });
         assert_eq!(drag_point(from, to, 1, 4), Point { x: 125., y: 45. });
@@ -1847,6 +2011,12 @@ mod tests {
             (r#"[{"drop": {"paths": ["a.txt"]}}]"#, "a drop needs x and y, or a node"),
             (r#"[{"clear": 3}]"#, "a node is an id"),
             (r#"[{"drag": {"from": {"x": 1, "y": 2}, "to": {"x": 3, "y": 4}, "moves": 0}}]"#, "moves 0"),
+            (r#"[{"press_at": {"modifiers": "alt"}}]"#, "a press_at needs x and y, or a node"),
+            (r#"[{"press_at": {"node": "a", "button": "right"}}]"#, "unknown field `button`"),
+            (r#"[{"press_at": {"node": "a", "modifiers": "meta"}}]"#, "isn't a modifier"),
+            (r#"[{"move_to": {"node": "a", "moves": 0}}]"#, "moves 0"),
+            (r#"[{"move_to": {"duration": 9}}]"#, "a move_to needs x and y, or a node"),
+            (r#"[{"release": {"node": "a"}}]"#, "unknown field `node`"),
             (
                 r#"[{"drag": {"from": {"x": 1, "y": 2}, "to": {"x": 3, "y": 4}, "modifiers": "meta"}}]"#,
                 "isn't a modifier",

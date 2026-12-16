@@ -2,6 +2,9 @@
 //! presses, scrolls, drags and file drops through the pointer, and presses,
 //! focus, values and choices through accessibility.
 //!
+//! A drag in stages (`press_at`, `move_to`, `release`) keeps the held button
+//! between steps, so the steps between them see the app mid-drag.
+//!
 //! A step on a node finds it in the accessibility tree first. A pointer step
 //! puts the pointer on it, draws, and looks again: a node that moved in the
 //! meantime (it went stale) is found again and aimed at once more, but only
@@ -11,6 +14,7 @@
 //! Pointer events over a native view the app laid over GPUI's (a web view)
 //! go to that view as AppKit events (`native`), as `drive` does for clicks.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -21,8 +25,8 @@ use gpui_kit::{
 
 use crate::drive::{dispatch, frame, play_input, read_tree, wait_for_node};
 use crate::steps::{
-    At, Choose, Click, Drag, Edge, FileDrop, LongPress, NodeValue, Place, Point, SETTLE, Scroll, Step, Until,
-    drag_point,
+    At, Choose, Click, Drag, Edge, FileDrop, LongPress, MoveTo, NodeValue, Place, Point, PressAt, SETTLE, Scroll, Step,
+    Until, drag_point,
 };
 use crate::tree::{Node, Target, Tree};
 
@@ -201,6 +205,67 @@ pub(crate) async fn drag(handle: AnyWindowHandle, drag: &Drag, cx: &mut AsyncApp
         pause(handle, drag.frame(), cx).await;
     }
     pointer.send(handle, Motion::Up, to, cx)
+}
+
+/// The left button a `press_at` holds down, until a `release`: the window
+/// it went down in, how it goes there, and where the pointer is now.
+struct Held {
+    handle: AnyWindowHandle,
+    pointer: Pointer,
+    at: Point,
+}
+
+thread_local! {
+    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+}
+
+/// Whether a `press_at` holds the button down.
+pub(crate) fn holding() -> bool {
+    HELD.with_borrow(Option::is_some)
+}
+
+const HELD_DOWN: &str = "the button is held down from a press; release it first";
+
+/// An error for a pointer step that presses the button itself while a
+/// `press_at` holds it.
+pub(crate) fn not_held() -> Result<(), String> {
+    if holding() { Err(HELD_DOWN.into()) } else { Ok(()) }
+}
+
+/// The left button pressed on a place and held, until a `release`.
+pub(crate) async fn press_at(handle: AnyWindowHandle, press: &PressAt, cx: &mut AsyncApp) -> Result<(), String> {
+    not_held()?;
+    let at = aim(handle, &press.place, cx).await?;
+    let pointer = Pointer::at(handle, at, press.modifiers.as_deref(), cx)?;
+    pointer.send(handle, Motion::Down, at, cx)?;
+    HELD.set(Some(Held { handle, pointer, at }));
+    Ok(())
+}
+
+/// The pointer moving to a place: with the button held, in `moves` moves,
+/// a frame after each, as a drag's; else onto it, as a hover.
+pub(crate) async fn move_to(handle: AnyWindowHandle, to: &MoveTo, cx: &mut AsyncApp) -> Result<(), String> {
+    let Some(from) = HELD.with_borrow(|held| held.as_ref().map(|held| held.at)) else {
+        return aim(handle, &to.place, cx).await.map(drop);
+    };
+    let target = locate(handle, &to.place, cx).await?;
+    for index in 1..=to.moves {
+        let at = drag_point(from, target, index, to.moves);
+        let Some(held) = HELD.take() else {
+            return Err("the button was let go mid-move".into());
+        };
+        let sent = held.pointer.send(held.handle, Motion::Drag, at, cx);
+        HELD.set(Some(Held { at, ..held }));
+        sent?;
+        pause(handle, to.frame(), cx).await;
+    }
+    Ok(())
+}
+
+/// Lets go of the button a `press_at` holds, where the pointer is.
+pub(crate) fn release(cx: &mut AsyncApp) -> Result<(), String> {
+    let held = HELD.take().ok_or("nothing is held down to release; press a place first")?;
+    held.pointer.send(held.handle, Motion::Up, held.at, cx)
 }
 
 /// How far a scroll `to` an edge goes: past any content's end, which the
