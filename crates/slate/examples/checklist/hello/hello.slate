@@ -85,10 +85,8 @@ test "actions" @actions {
   wait for "Pad: right clicked"
   long press #pad for 900ms
   wait for "Pad: held"
-  wait 600ms
   click #pad
   wait for "Pad: clicked"
-  wait 600ms
   triple click #pad
   wait for "Pad: triple clicked"
   unhover #pad
@@ -144,6 +142,7 @@ test "actions" @actions {
 
 test "waits and expects" @waits {
   reset()
+  // A plain timed wait, kept to prove it: this test is about waiting.
   wait 200ms
   wait for #status is visible within 3s
   wait for text(#status) == "Loaded after open" within 3s

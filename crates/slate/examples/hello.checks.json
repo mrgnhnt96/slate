@@ -36,6 +36,5 @@
   { "expect": { "node": "volume", "value": { "greater": 30 } } },
   { "expect": { "node": "volume", "value": { "less": 50 } } },
   { "expect": { "node": "volume", "value": { "between": [40, 40] } } },
-  { "wait": 100 },
   { "tree": "after" }
 ]
