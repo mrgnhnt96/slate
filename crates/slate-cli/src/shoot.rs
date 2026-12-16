@@ -187,7 +187,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shot.png");
         RgbaImage::from_pixel(8, 6, Rgba([200, 0, 0, 255])).save(&path).unwrap();
-        let shot = Shot { window_id: 1, scale: 2., width: 4., height: 3., image: Some(path), render_error: None };
+        let shot =
+            Shot { window_id: 1, scale: 2., width: 4., height: 3., image: Some(path), render_error: None, look: None };
         let (image, source) = capture(&shot, dir.path()).unwrap();
         assert_eq!(source, Source::App);
         assert_eq!(image.dimensions(), (8, 6));

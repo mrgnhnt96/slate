@@ -2,7 +2,7 @@
 
 The rules for fixing the app's clock and choosing its look for a test: the time and time zone, light or dark, the accent colour, the text size and the language. A run sets them in `slate.toml`, a `.slate` file's `app` block or flags. Slate launches the app with them, the app takes them, and screenshot baselines then match exactly from run to run, with no mask over the clock. One suite can then be run in each look.
 
-`slate.toml`, app blocks and flags take the settings, and Slate launches the app with them. The rest isn't built yet: this page is the spec that work builds to, in which a GPUI app takes them through the `slate` crate, and `slate_flutter` applies them in a Flutter app. Where this page and the code disagree, one of them is a bug.
+`slate.toml`, app blocks and flags take the settings, Slate launches the app with them, and a GPUI app takes them through the `slate` crate and a Flutter app through `slate_flutter`, each reporting them in its `look`. The rest isn't built yet: this page is the spec that work builds to, in which a run stops when the app can't take one, and baselines go in a folder per look. Where this page and the code disagree, one of them is a bug.
 
 **Contents:** [The settings](#the-settings) · [Where they go](#where-they-go) · [How they reach the app](#how-they-reach-the-app) · [The clock](#the-clock) · [A GPUI app](#a-gpui-app) · [A Flutter app](#a-flutter-app) · [What the app reports](#what-the-app-reports) · [When the app can't take one](#when-the-app-cant-take-one) · [Baselines for each look](#baselines-for-each-look) · [What Slate never does](#what-slate-never-does)
 
@@ -108,7 +108,7 @@ A GPUI app takes the settings through the `slate` crate, when slate launched it:
 
 | Setting | Who applies it, and how |
 | --- | --- |
-| `time` | The app reads the time with `slate::clock::now()`, a `SystemTime`: the fixed time under Slate, `SystemTime::now()` otherwise. |
+| `time` | The app reads the time with `slate::clock::now()`, a `SystemTime`: the fixed time under Slate, `SystemTime::now()` otherwise. `slate::clock::today()` gives that time's date in the app's zone. |
 | `zone` | slate launches the app with `TZ`, so `chrono::Local` and anything else that asks the system for the local zone gets it. `slate::clock::zone()` gives its name, `Option<&'static str>`. |
 | `appearance` | Slate forces the app's appearance before the app's first window opens: `slate::application()` and `slate::hidden()` set it, as `App::set_window_appearance` does. An app that builds its `Application` without either doesn't take `appearance`. `Window::appearance()` and `App::window_appearance()` report it, so an app that follows the system, such as one that calls gpui-kit's `Theme::sync_system_appearance`, follows it. |
 | `accent` | The app, in a handler: `slate::look::on_accent(cx, \|accent, window, cx\| …)`, with the colour as `0xrrggbb`, a `u32` for `rgb()`. |

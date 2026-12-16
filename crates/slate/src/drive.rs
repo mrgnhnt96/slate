@@ -46,7 +46,7 @@ pub(crate) fn start(handle: AnyWindowHandle, steps_file: PathBuf, out: PathBuf, 
 }
 
 async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut AsyncApp) -> Drive {
-    let mut drive = Drive::default();
+    let mut drive = Drive { look: crate::apply::report(), ..Drive::default() };
     let steps = match steps::read(steps_file) {
         Ok(steps) => steps,
         Err(problem) => {
@@ -369,7 +369,8 @@ const COMPOSITE: std::time::Duration = std::time::Duration::from_millis(150);
 /// with `screencapture -l` (which needs Screen Recording permission).
 async fn shoot(handle: AnyWindowHandle, out: &Path, name: &str, cx: &mut AsyncApp) -> Result<DriveShot, String> {
     let shot = capture(handle, &out.join(format!("{name}.png")), cx).await?;
-    Ok(DriveShot { name: name.to_string(), shot })
+    // The drive says the look once, not each shot.
+    Ok(DriveShot { name: name.to_string(), shot: Shot { look: None, ..shot } })
 }
 
 /// Saves the window to `path`, rendered by the app when it can, else with

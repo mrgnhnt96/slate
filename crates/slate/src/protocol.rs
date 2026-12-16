@@ -157,6 +157,10 @@ pub struct Shot {
     pub image: Option<PathBuf>,
     /// Why the app couldn't render the window itself, if it tried.
     pub render_error: Option<String>,
+    /// What the app took of its time and look; none from an app built
+    /// before it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<crate::look::Report>,
 }
 
 impl Shot {
@@ -304,6 +308,7 @@ mod tests {
             height: 820.,
             image: Some(dir.join(IMAGE_FILE)),
             render_error: None,
+            look: None,
         };
         shot.write(&dir).unwrap();
         assert_eq!(Shot::read(&dir).unwrap(), Some(shot));
@@ -313,7 +318,8 @@ mod tests {
 
     #[test]
     fn points_round_to_whole_pixels() {
-        let shot = Shot { window_id: 1, scale: 2., width: 1279.6, height: 0.2, image: None, render_error: None };
+        let shot =
+            Shot { window_id: 1, scale: 2., width: 1279.6, height: 0.2, image: None, render_error: None, look: None };
         assert_eq!(shot.points(), (1280, 1));
     }
 }

@@ -1,9 +1,20 @@
 //! The time and look a run sets for a launch: what `slate.toml`, a `.slate`
 //! file's `app` block and flags say, and the `SLATE_*` values the app is
 //! launched with (`docs/time-and-look.md`).
+//!
+//! In an app, [`crate::look()`] gives what this launch was given, and
+//! `on_accent`, `on_text_size` and `on_locale` (with the `gpui` feature)
+//! register the handlers that apply the settings GPUI has no system setting
+//! for. [`Report`] is what the app says it took.
+
+use std::collections::BTreeMap;
 
 use jiff::civil::DateTime;
 use jiff::tz::{AmbiguousOffset, TimeZone};
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "gpui")]
+pub use crate::apply::{on_accent, on_locale, on_text_size};
 
 /// One setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +82,7 @@ impl Key {
 }
 
 /// `2026-03-14T09:26` or `2026-03-14T09:26:30`.
-fn time(text: &str) -> Result<DateTime, String> {
+pub(crate) fn time(text: &str) -> Result<DateTime, String> {
     let wrong = || format!("time is a date and time like 2026-03-14T09:26 or 2026-03-14T09:26:30, not {text:?}");
     // Where the digits are; the rest must be as written here.
     let shape = "0000-00-00T00:00:00";
@@ -107,7 +118,7 @@ fn time(text: &str) -> Result<DateTime, String> {
 }
 
 /// The zone called `name`, in this computer's time zone database.
-fn zone(name: &str) -> Result<TimeZone, String> {
+pub(crate) fn zone(name: &str) -> Result<TimeZone, String> {
     TimeZone::get(name)
         .ok()
         // The database answers to any case; a phone's may not.
@@ -135,7 +146,77 @@ pub struct Look {
     values: [Option<String>; 6],
 }
 
+/// Light or dark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appearance {
+    Light,
+    Dark,
+}
+
 impl Look {
+    /// What this process was launched with, when slate launched it (under
+    /// `SLATE=1` or with a launch token); nothing otherwise. A value that
+    /// isn't one slate writes is said on stderr and left out.
+    pub fn from_env() -> Self {
+        let (look, problems) = Self::from_vars(|name| std::env::var(name).ok());
+        for problem in problems {
+            eprintln!("slate: {problem}");
+        }
+        look
+    }
+
+    /// Reads the launch values through `var`, returning what couldn't be
+    /// read alongside.
+    pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> (Self, Vec<String>) {
+        let mut look = Look::default();
+        let mut problems = Vec::new();
+        let enabled = var(crate::protocol::ENV_ENABLED).is_some_and(|value| value.trim() == "1");
+        let token = var(crate::wire::ENV_TOKEN).is_some_and(|token| crate::wire::token_is_valid(&token));
+        if !enabled && !token {
+            return (look, problems);
+        }
+        for key in Key::ALL {
+            if let Some(text) = var(key.env())
+                && let Err(problem) = look.set(key, &text)
+            {
+                problems.push(format!("{}: {problem}", key.env()));
+            }
+        }
+        (look, problems)
+    }
+
+    /// `time`, as the time the app shows.
+    pub fn time(&self) -> Option<DateTime> {
+        time(self.get(Key::Time)?).ok()
+    }
+
+    /// `zone`, the IANA name.
+    pub fn zone(&self) -> Option<&str> {
+        self.get(Key::Zone)
+    }
+
+    pub fn appearance(&self) -> Option<Appearance> {
+        match self.get(Key::Appearance)? {
+            "dark" => Some(Appearance::Dark),
+            _ => Some(Appearance::Light),
+        }
+    }
+
+    /// `accent` as `0xrrggbb`, for `rgb()`.
+    pub fn accent(&self) -> Option<u32> {
+        u32::from_str_radix(self.get(Key::Accent)?.strip_prefix('#')?, 16).ok()
+    }
+
+    /// `text_size`, the scale of the default size.
+    pub fn text_size(&self) -> Option<f32> {
+        self.get(Key::TextSize)?.parse().ok()
+    }
+
+    /// `locale`, a BCP 47 tag.
+    pub fn locale(&self) -> Option<&str> {
+        self.get(Key::Locale)
+    }
+
     pub fn get(&self, key: Key) -> Option<&str> {
         self.values[key as usize].as_deref()
     }
@@ -189,6 +270,51 @@ impl Look {
                 Err(format!("time {at} doesn't exist in {name}: the clocks go forward past it"))
             }
             _ => Ok(()),
+        }
+    }
+}
+
+/// What the app took of its look: the `look` field of `GET /info`,
+/// `shot.json` and the drive file.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    /// The settings this app can take, by their keys.
+    #[serde(default)]
+    pub takes: Vec<String>,
+    /// Each setting the app applied, with the value it applied, in the form
+    /// `slate.toml` takes: `text_size` a number, the rest strings.
+    #[serde(default)]
+    pub set: BTreeMap<String, serde_json::Value>,
+}
+
+impl Report {
+    /// Whether the app can take `key`.
+    pub fn takes(&self, key: Key) -> bool {
+        self.takes.iter().any(|name| name == key.name())
+    }
+
+    /// The value the app applied for `key`, as slate writes it.
+    pub fn set(&self, key: Key) -> Option<String> {
+        match self.set.get(key.name())? {
+            serde_json::Value::String(text) => key.read(text).ok(),
+            serde_json::Value::Number(number) => key.read(&number.to_string()).ok(),
+            _ => None,
+        }
+    }
+
+    /// Notes that the app takes `key`, and that it applied `value` for it
+    /// when there's one.
+    pub fn took(&mut self, key: Key, value: Option<&str>) {
+        if !self.takes(key) {
+            self.takes.push(key.name().to_owned());
+        }
+        if let Some(text) = value {
+            let number = (key == Key::TextSize)
+                .then(|| text.parse::<f64>().ok())
+                .flatten()
+                .and_then(serde_json::Number::from_f64);
+            let value = number.map_or_else(|| serde_json::Value::String(text.to_owned()), serde_json::Value::Number);
+            self.set.insert(key.name().to_owned(), value);
         }
     }
 }
@@ -253,5 +379,53 @@ mod tests {
         let env = |name: &str, value: &str| (name.to_owned(), value.to_owned());
         assert_eq!(set.env(), [env("SLATE_ZONE", "UTC"), env("SLATE_ACCENT", "#1e88e5"), env("TZ", "UTC")]);
         assert!(Look::default().env().is_empty());
+    }
+
+    fn launched(vars: &[(&str, &str)]) -> (Look, Vec<String>) {
+        let vars: std::collections::HashMap<&str, &str> = vars.iter().copied().collect();
+        Look::from_vars(|name| vars.get(name).map(|value| (*value).to_owned()))
+    }
+
+    #[test]
+    fn an_app_takes_its_launch_values_only_when_slate_launched_it() {
+        let values = [("SLATE_APPEARANCE", "dark"), ("SLATE_ACCENT", "#1e88e5"), ("SLATE_TEXT_SIZE", "1.5")];
+        assert!(launched(&values).0.is_empty());
+        let token = "t".repeat(32);
+        for on in [("SLATE", "1"), ("SLATE_TOKEN", token.as_str())] {
+            let (look, problems) = launched(&[&values[..], &[on]].concat());
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(look.appearance(), Some(Appearance::Dark));
+            assert_eq!(look.accent(), Some(0x1e88e5));
+            assert_eq!(look.text_size(), Some(1.5));
+            assert_eq!((look.time(), look.zone(), look.locale()), (None, None, None));
+        }
+        let (look, problems) = launched(&[("SLATE", "1"), ("SLATE_LOCALE", "de_DE"), ("SLATE_ZONE", "UTC")]);
+        assert_eq!(look.locale(), None);
+        assert_eq!(look.zone(), Some("UTC"));
+        assert!(problems[0].starts_with("SLATE_LOCALE: "), "{problems:?}");
+    }
+
+    #[test]
+    fn the_report_says_what_the_app_takes_and_what_it_set() {
+        let mut report = Report::default();
+        report.took(Key::Time, Some("2026-03-14T09:26:00"));
+        report.took(Key::Zone, None);
+        report.took(Key::TextSize, Some("1.5"));
+        report.took(Key::Accent, Some("#1e88e5"));
+        assert_eq!(report.takes, ["time", "zone", "text_size", "accent"]);
+        assert!(report.takes(Key::Zone) && !report.takes(Key::Locale));
+        assert_eq!(report.set(Key::Zone), None);
+        assert_eq!(report.set(Key::TextSize).as_deref(), Some("1.5"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "takes": ["time", "zone", "text_size", "accent"],
+                "set": {"time": "2026-03-14T09:26:00", "text_size": 1.5, "accent": "#1e88e5"}
+            })
+        );
+        let read: Report = serde_json::from_value(json).unwrap();
+        assert_eq!(read.set(Key::Time).as_deref(), Some("2026-03-14T09:26:00"));
+        assert_eq!(read.set(Key::Accent).as_deref(), Some("#1e88e5"));
     }
 }

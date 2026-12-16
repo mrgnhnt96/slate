@@ -58,6 +58,10 @@ pub struct Info {
     /// and `POST /wait` with `idle`. False from a server older than that.
     #[serde(default)]
     pub idle: bool,
+    /// What the app took of its time and look (`docs/time-and-look.md`);
+    /// none from a server older than that, which takes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<crate::look::Report>,
 }
 
 impl Info {

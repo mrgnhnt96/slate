@@ -963,7 +963,15 @@ A run can fix the app's clock and choose its look. Set each in `slate.toml`'s `[
 
 `slate check` and the language server refuse a wrong value, and `slate config` prints each setting and where it came from. Slate launches the app with what's set as `SLATE_TIME`, `SLATE_ZONE`, `SLATE_APPEARANCE`, `SLATE_ACCENT`, `SLATE_TEXT_SIZE` and `SLATE_LOCALE`: in the environment (with `TZ` for the zone) on a Mac, an iOS simulator and an iPhone, and as activity extras on Android. `slate connect` reads them from the nearest `slate.toml`, or the one `--config` names, and takes no flag for them when it attaches to an app already running. An instance launched with one look is only reused by a run that asks for the same one.
 
-An app doesn't take these yet: that work, and checking that it did, is planned in [docs/time-and-look.md](docs/time-and-look.md).
+A GPUI app takes them through the `slate` crate. It reads the time from `slate::clock::now()` in place of `SystemTime::now()`, and Slate sets its appearance when it starts through `slate::application()` or `slate::hidden()`. It applies the accent, text size and locale in handlers it registers before `slate::attach`:
+
+```rust
+slate::look::on_accent(cx, |accent, _, cx| Theme::global_mut(cx).accent = rgb(accent).into());
+slate::look::on_text_size(cx, |scale, window, _| window.set_rem_size(window.rem_size() * scale));
+slate::look::on_locale(cx, |locale, _, _| component::set_locale(locale));
+```
+
+A Flutter app takes them when it starts through `SlateServer.runApp` in place of `runApp`, and reads the time from `package:clock`'s `clock`. Either app reports what it took in `/info`'s `look`. A run that checks the app took them, and baselines in a folder per look, are planned. [docs/time-and-look.md](docs/time-and-look.md) has the details.
 
 Named test environments, which put the app's permissions, build and device in a known state before the first test, are planned in [docs/environments.md](docs/environments.md); none of it is built yet.
 

@@ -24,13 +24,17 @@ pub fn enabled() -> bool {
 }
 
 /// `gpui_kit::application()`, which under Slate starts as an accessory app:
-/// no Dock icon, no menu bar, and never the frontmost app.
+/// no Dock icon, no menu bar, and never the frontmost app. Launched with an
+/// appearance (`SLATE_APPEARANCE`), it's light or dark before its first
+/// window opens, as `App::set_window_appearance` makes it.
 pub fn application() -> Application {
     hidden(gpui_kit::application())
 }
 
-/// Makes an app built some other way start as an accessory app under Slate.
+/// Makes an app built some other way start as an accessory app under Slate,
+/// in the appearance it was launched with, as [`application`] does.
 pub fn hidden(app: Application) -> Application {
+    crate::apply::build();
     if enabled() { app.with_windowing(WindowingRequest::Headless) } else { app }
 }
 
@@ -53,6 +57,10 @@ pub fn window_options(mut options: WindowOptions, cx: &App) -> WindowOptions {
 
 /// Call from the main window's build closure in `open_window`.
 ///
+/// For the main window, the first one, it first calls the handlers the app
+/// registered with `slate::look::on_accent` and the rest for what the launch
+/// sets (`docs/time-and-look.md`).
+///
 /// It serves the window on the Mac's loopback for `slate` to read and drive
 /// (`docs/protocol.md`), and says where on stderr: always in a debug build,
 /// and in a release build only when launched with `SLATE_TOKEN`.
@@ -67,7 +75,11 @@ pub fn attach(window: &mut Window, cx: &mut App) {
     let config = config();
     // The first window the app attaches is the one it serves.
     static SERVED: AtomicBool = AtomicBool::new(false);
-    let serving = !SERVED.swap(true, Ordering::SeqCst) && crate::server::start(window.window_handle(), cx);
+    let main = !SERVED.swap(true, Ordering::SeqCst);
+    if main {
+        crate::apply::attach(window, cx);
+    }
+    let serving = main && crate::server::start(window.window_handle(), cx);
     if !config.enabled {
         return;
     }
@@ -204,6 +216,7 @@ fn describe(window: &Window) -> Result<Shot, String> {
         height: f32::from(viewport.height),
         image: None,
         render_error: None,
+        look: crate::apply::report(),
     })
 }
 

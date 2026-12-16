@@ -10,6 +10,11 @@ port = 7650
 reuse = false
 shown = false
 env = { CHECKLIST_USER = "${user}" }
+# hello follows the window's appearance and shows the clock, so the suite
+# fixes both and its baselines hold on a dark Mac and at any hour.
+time = "2026-03-14T09:26"
+zone = "UTC"
+appearance = "light"
 
 [timeouts]
 launch = 30000

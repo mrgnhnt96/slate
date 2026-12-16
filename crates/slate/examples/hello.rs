@@ -129,10 +129,22 @@ struct Hello {
     /// The window's own focus, which it starts with, so keys like Tab reach
     /// the view before any control has the focus.
     focus: FocusHandle,
+    /// Whether the window is dark, as of the last render.
+    dark: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Hello {
+    /// A text field's and the list's background.
+    fn field(&self) -> u32 {
+        if self.dark { 0x2b2823 } else { 0xffffff }
+    }
+
+    /// A text field's and the list's border, unfocused.
+    fn line(&self) -> u32 {
+        if self.dark { 0x5e584c } else { 0xbdb6a6 }
+    }
+
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
             // So `wait for idle` waits for the load and the ticks.
@@ -185,6 +197,7 @@ impl Hello {
             lazy: None,
             broken: Break::from_args(),
             focus,
+            dark: false,
             _subscriptions: vec![heard],
         }
     }
@@ -212,8 +225,8 @@ impl Hello {
             .overflow_y_scroll()
             .rounded(px(8.))
             .border_2()
-            .border_color(if focused { rgb(0x1565c0) } else { rgb(0xbdb6a6) })
-            .bg(rgb(0xffffff))
+            .border_color(if focused { rgb(0x1565c0) } else { rgb(self.line()) })
+            .bg(rgb(self.field()))
             .children((0..ROWS).map(|row| {
                 let selected = row == self.selected;
                 div()
@@ -311,8 +324,8 @@ impl Hello {
                                     .items_center()
                                     .rounded(px(6.))
                                     .border_1()
-                                    .border_color(rgb(0xbdb6a6))
-                                    .bg(rgb(0xffffff))
+                                    .border_color(rgb(self.line()))
+                                    .bg(rgb(self.field()))
                                     .child(format!("{fruit} {}", if self.fruits_open { "▴" } else { "▾" })),
                             )
                             .when(self.fruits_open, |dropdown| dropdown.child(deferred(self.fruits(cx)))),
@@ -404,7 +417,7 @@ impl Hello {
                     .rounded(px(4.))
                     .border_1()
                     .border_color(rgb(0x8d6e63))
-                    .bg(if on { rgb(0x1565c0) } else { rgb(0xffffff) })
+                    .bg(if on { rgb(0x1565c0) } else { rgb(self.field()) })
                     .text_color(rgb(0xffffff))
                     .text_size(px(12.))
                     .when(on, |tick| tick.child("✓")),
@@ -426,8 +439,8 @@ impl Hello {
             .right_0()
             .rounded(px(6.))
             .border_1()
-            .border_color(rgb(0xbdb6a6))
-            .bg(rgb(0xffffff))
+            .border_color(rgb(self.line()))
+            .bg(rgb(self.field()))
             .children(FRUITS.into_iter().map(|name| {
                 div()
                     .id(name)
@@ -516,7 +529,7 @@ impl Hello {
             .items_center()
             .rounded(px(6.))
             .border_1()
-            .border_color(rgb(0xbdb6a6))
+            .border_color(rgb(self.line()))
             .when(holds, |bin| bin.bg(rgb(0xf3e5f5)))
             .child(label)
     }
@@ -588,7 +601,12 @@ impl Render for Hello {
         };
         let active = if window.is_window_active() { "yes" } else { "no" };
         let message_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
-        let title = if self.palette { "Palette open (cmd-k)" } else { "Slate hello" };
+        // The window's appearance, which Slate sets when the launch has one.
+        self.dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+        let look = cx.try_global::<Look>().cloned().unwrap_or_default();
+        let words = Words::of(look.locale.as_deref());
+        let title = if self.palette { "Palette open (cmd-k)" } else { words.title };
+        let stamp = words.stamp(slate::clock::now());
         div()
             .key_context("Hello")
             .track_focus(&self.focus)
@@ -604,10 +622,32 @@ impl Render for Hello {
             .gap(px(12.))
             .p(px(24.))
             .pt(px(44.))
-            .bg(rgb(0xf5f1e8))
-            .text_color(rgb(0x1d1b16))
-            .child(div().text_size(px(24.)).when(self.palette, |title| title.text_color(rgb(0x6a1b9a))).child(title))
-            .child(div().text_size(px(14.)).child(format!(
+            .bg(rgb(if self.dark { 0x1f1d19 } else { 0xf5f1e8 }))
+            .text_color(rgb(if self.dark { 0xf0ece2 } else { 0x1d1b16 }))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(rems(1.5))
+                            .when(self.palette, |title| title.text_color(rgb(0x6a1b9a)))
+                            .child(title),
+                    )
+                    .child(
+                        // The time the app shows, from Slate's clock, so a
+                        // shot of it holds when the test fixes the time.
+                        div()
+                            .id("clock")
+                            .role(Role::Label)
+                            .aria_label(stamp.clone())
+                            .accessibility_id("clock")
+                            .text_size(rems(0.875))
+                            .child(stamp),
+                    ),
+            )
+            .child(div().text_size(rems(0.875)).child(format!(
                 "Ticks while hidden: {} · Window active: {active} · List focus events: {}",
                 self.ticks, self.list_focus_events
             )))
@@ -653,8 +693,8 @@ impl Render for Hello {
                                     .px(px(10.))
                                     .rounded(px(8.))
                                     .border_1()
-                                    .border_color(if message_focused { rgb(0x1565c0) } else { rgb(0xbdb6a6) })
-                                    .bg(rgb(0xffffff))
+                                    .border_color(if message_focused { rgb(0x1565c0) } else { rgb(self.line()) })
+                                    .bg(rgb(self.field()))
                                     .child(Input::new(&self.input)),
                             )
                             .child(
@@ -675,7 +715,7 @@ impl Render for Hello {
                                         cx.notify();
                                     }))
                                     .rounded(px(8.))
-                                    .bg(rgb(0x2e7d32))
+                                    .bg(rgb(look.accent.unwrap_or(0x2e7d32)))
                                     .hover(|button| button.bg(rgb(0xef6c00)))
                                     .px(px(16.))
                                     .py(px(10.))
@@ -689,9 +729,77 @@ impl Render for Hello {
     }
 }
 
+/// What the launch's handlers set: the accent and the language.
+#[derive(Clone, Default)]
+struct Look {
+    accent: Option<u32>,
+    locale: Option<String>,
+}
+
+impl Global for Look {}
+
+/// The words that change with the language: English, German and French,
+/// and English for the rest.
+struct Words {
+    title: &'static str,
+    days: [&'static str; 7],
+    months: [&'static str; 12],
+    /// The day, month and year, in the order and form the language writes
+    /// them.
+    date: fn(&str, i8, &str, i16) -> String,
+}
+
+impl Words {
+    fn of(locale: Option<&str>) -> Self {
+        match locale.and_then(|tag| tag.split('-').next()) {
+            Some("de") => Words {
+                title: "Slate hallo",
+                days: ["Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa.", "So."],
+                months: [
+                    "Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.", "Okt.", "Nov.", "Dez.",
+                ],
+                date: |day, date, month, year| format!("{day}, {date}. {month} {year}"),
+            },
+            Some("fr") => Words {
+                title: "Slate bonjour",
+                days: ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."],
+                months: [
+                    "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc.",
+                ],
+                date: |day, date, month, year| format!("{day} {date} {month} {year}"),
+            },
+            _ => Words {
+                title: "Slate hello",
+                days: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+                months: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+                date: |day, date, month, year| format!("{day} {date} {month} {year}"),
+            },
+        }
+    }
+
+    /// The date and time of `now` in the app's time zone (`TZ`, which slate
+    /// sets to the launch's zone): `Sat 14 Mar 2026, 09:26`.
+    fn stamp(&self, now: std::time::SystemTime) -> String {
+        let Ok(now) = jiff::Timestamp::try_from(now) else {
+            return String::new();
+        };
+        let now = now.to_zoned(jiff::tz::TimeZone::system());
+        let day = self.days[usize::from(now.weekday().to_monday_zero_offset().unsigned_abs())];
+        let month = self.months[usize::from(now.month().unsigned_abs()) - 1];
+        let date = (self.date)(day, now.day(), month, now.year());
+        format!("{date}, {:02}:{:02}", now.hour(), now.minute())
+    }
+}
+
 fn main() {
     slate::application().run(|cx| {
         gpui_kit::base::init(cx);
+        // The look a test launches the app with: the accent colours the
+        // button, the text size scales the text, and the locale picks the
+        // words. Registered before `slate::attach`, which calls them.
+        slate::look::on_accent(cx, |accent, _, cx| cx.default_global::<Look>().accent = Some(accent));
+        slate::look::on_text_size(cx, |scale, window, _| window.set_rem_size(window.rem_size() * scale));
+        slate::look::on_locale(cx, |locale, _, cx| cx.default_global::<Look>().locale = Some(locale.to_owned()));
         cx.bind_keys([
             KeyBinding::new("cmd-k", TogglePalette, None),
             KeyBinding::new("tab", FocusNext, None),
