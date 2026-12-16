@@ -41,6 +41,8 @@ class SlateHandler {
           await _json(response, await driver.tree());
         case ('POST', '/act'):
           await _json(response, await driver.act(await _body(request)));
+        case ('GET', '/idle'):
+          await _json(response, driver.idle());
         case ('POST', '/wait'):
           await _json(response, await driver.wait(await _body(request)));
         case ('GET', '/permissions'):

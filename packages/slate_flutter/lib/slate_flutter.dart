@@ -2,4 +2,5 @@
 /// its nodes and screenshots, over HTTP on the device's loopback.
 library;
 
+export 'src/loading.dart' show SlateLoading;
 export 'src/server.dart' show SlateServer;

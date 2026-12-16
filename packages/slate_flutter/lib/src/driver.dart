@@ -8,6 +8,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 
 import 'errors.dart';
+import 'loading.dart';
 import 'messages.g.dart';
 import 'target.dart';
 import 'tree.dart';
@@ -38,12 +39,23 @@ const Set<String> _unsupported = {'key', 'click', 'move', 'drag', 'menu', 'menus
 const Map<String, String> _ownEndpoint = {
   'wait': 'slate sleeps for a wait itself',
   'until': 'send it to POST /wait',
+  'idle': 'send it to POST /wait',
   'shot': 'use GET /shot',
   'tree': 'use GET /tree',
 };
 
 const Duration _defaultTimeout = Duration(milliseconds: 5000);
 const Duration _maxTimeout = Duration(milliseconds: 120000);
+
+/// How often a wait for idle looks again.
+const Duration _idleLook = Duration(milliseconds: 50);
+
+/// The longest an act waits for the app to be idle before it answers.
+const Duration _actSettle = Duration(milliseconds: 1000);
+
+/// One thing that keeps the app from being idle, as `GET /idle` gives it:
+/// its `kind` for programs and its `message` for people.
+typedef Busy = ({String kind, String message});
 
 /// Reads the app's view and acts on it: what each endpoint does, without
 /// the HTTP.
@@ -140,6 +152,7 @@ class SlateDriver {
     'mode': kReleaseMode ? 'release' : (kProfileMode ? 'profile' : 'debug'),
     'window': await window(),
     'act': actForms,
+    'idle': true,
   };
 
   /// `GET /tree`.
@@ -227,16 +240,75 @@ class SlateDriver {
     return {};
   }
 
+  /// `GET /idle`.
+  Map<String, Object?> idle() {
+    final busy = _busy();
+    return {
+      'idle': busy.isEmpty,
+      'busy': [
+        for (final busy in busy) {'kind': busy.kind, 'message': busy.message},
+      ],
+    };
+  }
+
+  /// What keeps the app from being idle now, empty when it is: an
+  /// animation, else a frame waiting to be drawn, then each thing the app
+  /// marked with [SlateLoading]. Flutter has no busy flag, so no node is
+  /// busy. Reading it draws nothing.
+  List<Busy> _busy() {
+    final scheduler = SchedulerBinding.instance;
+    return [
+      // Each ticker that's running and not muted asks for every frame.
+      if (scheduler.transientCallbackCount > 0)
+        (kind: 'animation', message: 'an animation is running')
+      else if (scheduler.hasScheduledFrame || scheduler.schedulerPhase != SchedulerPhase.idle)
+        (kind: 'frame', message: 'a frame is waiting to be drawn'),
+      for (final what in loadingNow()) (kind: 'loading', message: 'the app is loading $what'),
+    ];
+  }
+
+  /// Waits until the app is idle, looking again every 50 ms, up to
+  /// [timeout]. Gives what was still busy at the last look when it runs
+  /// out, and nothing when the app is idle.
+  Future<List<Busy>> _waitForIdle(Duration timeout) async {
+    final watch = Stopwatch()..start();
+    // A widget test's pauses move its own clock, not the stopwatch.
+    var paused = Duration.zero;
+    while (true) {
+      final busy = _busy();
+      if (busy.isEmpty) return busy;
+      final waited = watch.elapsed > paused ? watch.elapsed : paused;
+      if (waited >= timeout) return busy;
+      final pause = timeout - waited < _idleLook ? timeout - waited : _idleLook;
+      await _pause(pause);
+      paused += pause;
+    }
+  }
+
   /// `POST /wait`.
   Future<Map<String, Object?>> wait(Object? body) async {
-    final fields = bodyFields(body, 'wait', optional: const {'node', 'gone', 'changed', 'timeout'});
+    final fields = bodyFields(body, 'wait', optional: const {'node', 'gone', 'changed', 'idle', 'timeout'});
     final timeout = bodyTimeout(fields['timeout']);
     final watch = Stopwatch()..start();
     bool late() => watch.elapsed >= timeout;
 
+    final idle = switch (fields['idle']) {
+      null => false,
+      final bool idle => idle,
+      _ => throw const SlateError.badRequest('idle: should be true or false'),
+    };
+    if (idle) {
+      if (fields.containsKey('node') || fields.containsKey('gone') || fields.containsKey('changed')) {
+        throw const SlateError.badRequest('wait: send one of node, changed or idle');
+      }
+      final busy = await _waitForIdle(timeout);
+      if (busy.isEmpty) return {};
+      throw SlateError(408, 'timeout', stillBusy(busy, timeout));
+    }
+
     if (fields.containsKey('changed')) {
       if (fields.containsKey('node') || fields.containsKey('gone')) {
-        throw const SlateError.badRequest('wait: send either node or changed');
+        throw const SlateError.badRequest('wait: send one of node, changed or idle');
       }
       final rev = fields['changed'];
       if (rev is! int) throw const SlateError.badRequest('changed: should be a tree\'s rev');
@@ -249,7 +321,7 @@ class SlateDriver {
       }
     }
 
-    if (!fields.containsKey('node')) throw const SlateError.badRequest('wait: send node or changed');
+    if (!fields.containsKey('node')) throw const SlateError.badRequest('wait: send node, changed or idle');
     final target = Target.parse(fields['node'], 'node');
     final gone = switch (fields['gone']) {
       null => false,
@@ -287,15 +359,22 @@ class SlateDriver {
     }
   }
 
-  /// After an action: 50 ms, then a frame, so the next request sees what
-  /// it did.
+  /// After an action: a frame, so the next request sees what it did, then
+  /// until the app is idle, for at most a second. The action happened
+  /// either way, so the act answers either way; a wait for idle is what
+  /// says what's still busy.
   Future<void> _settle() async {
-    await _pause(const Duration(milliseconds: 50));
     await _frame();
+    await _waitForIdle(_actSettle);
   }
 }
 
 const Duration _poll = Duration(milliseconds: 16);
+
+/// The message of a wait for idle that ran out, as the GPUI server words
+/// it: `still busy after 5000 ms: an animation is running`.
+String stillBusy(List<Busy> busy, Duration timeout) =>
+    'still busy after ${timeout.inMilliseconds} ms: ${busy.map((busy) => busy.message).join('; ')}';
 
 /// Draws a frame, or gives up after a second, as a paused app draws none.
 Future<void> _drawFrame() async {
