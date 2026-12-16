@@ -115,6 +115,11 @@ pub struct Entry {
     /// The tool that started it for slate, such as `idb`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// The entry of the process it runs for, such as the iPhone's worker
+    /// for the WebDriverAgent it runs: it stops when that one stops, or is
+    /// found gone, and isn't judged by its own slate or idle time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_of: Option<String>,
 }
 
 impl Entry {
@@ -378,13 +383,19 @@ impl Registry {
         self.change(|entries| entries.retain(|entry| entry.id != id))
     }
 
-    /// Takes out the entries `take` picks, to stop them.
+    /// Takes out the entries `take` picks, and those part of them, to stop
+    /// them.
     fn take(&self, mut take: impl FnMut(&Entry) -> bool) -> Result<Vec<Entry>, String> {
         if !self.exists() {
             return Ok(Vec::new());
         }
         self.change(|entries| {
-            let (taken, kept) = std::mem::take(entries).into_iter().partition(|entry| take(entry));
+            let (mut taken, kept): (Vec<Entry>, Vec<Entry>) =
+                std::mem::take(entries).into_iter().partition(|entry| take(entry));
+            let ids: HashSet<&str> = taken.iter().map(|entry| entry.id.as_str()).collect();
+            let (parts, kept): (Vec<Entry>, Vec<Entry>) =
+                kept.into_iter().partition(|entry| entry.part_of.as_deref().is_some_and(|id| ids.contains(id)));
+            taken.extend(parts);
             *entries = kept;
             taken
         })
@@ -414,6 +425,7 @@ pub struct New {
     pub warm: Option<Duration>,
     pub stop: Option<Vec<String>>,
     pub by: Option<String>,
+    pub part_of: Option<String>,
 }
 
 impl New {
@@ -431,6 +443,7 @@ impl New {
             used: now(),
             stop: self.stop,
             by: self.by,
+            part_of: self.part_of,
         }
     }
 }
@@ -469,6 +482,30 @@ pub fn list(new: New) -> Option<String> {
             eprintln!("slate: can't list a process it started ({why})");
             None
         }
+    }
+}
+
+/// Lists a process another listed one started and runs, part of it
+/// (`new.part_of`), unless it's listed already: each `slate` that reaches a
+/// kept-warm process says what it runs, and the first lists it.
+pub fn list_part(new: New) {
+    let Some(registry) = registry() else { return };
+    let entry = new.entry();
+    let listed = registry.change(|entries| {
+        let known =
+            entries.iter().any(|known| known.pid == entry.pid && known.started.abs_diff(entry.started) <= SLACK);
+        if !known {
+            entries.push(entry);
+        }
+        known
+    });
+    match listed {
+        Ok(true) => {}
+        Ok(false) => {
+            catch_signals();
+            LISTED.store(true, Ordering::SeqCst);
+        }
+        Err(why) => eprintln!("slate: can't list a process it started ({why})"),
     }
 }
 
@@ -533,7 +570,16 @@ pub fn run(program: &str, args: &[String], env: &[(String, String)], device: Opt
             .map_err(|error| format!("running {program}: {error}"))?;
         let mut command = vec![program.to_owned()];
         command.extend(args.iter().cloned());
-        let id = list(New { pid: Some(child.id()), started: now(), command, device, warm: None, stop: None, by: None });
+        let id = list(New {
+            pid: Some(child.id()),
+            started: now(),
+            command,
+            device,
+            warm: None,
+            stop: None,
+            by: None,
+            part_of: None,
+        });
         (child, id)
     };
     let status = child.wait();
@@ -577,7 +623,7 @@ pub fn start(
         .map_err(|error| format!("launching {program}: {error}"))?;
     let mut command = vec![program.to_owned()];
     command.extend(args.iter().cloned());
-    list(New { pid: Some(child.id()), started: now(), command, device, warm, stop: None, by: None });
+    list(New { pid: Some(child.id()), started: now(), command, device, warm, stop: None, by: None, part_of: None });
     Ok(child.id())
 }
 
@@ -642,6 +688,9 @@ fn why_stop(
     if entry.pid.is_some() && entry.running(table).is_none() {
         return Some("it had ended".into());
     }
+    if entry.part_of.is_some() {
+        return None;
+    }
     match entry.warm {
         Some(idle) => {
             let unused = now.saturating_sub(entry.used);
@@ -670,10 +719,19 @@ pub fn reap(registry: &Registry, host: &mut dyn Host) -> Result<Vec<String>, Str
     let mut whys: HashMap<String, String> = HashMap::new();
     let doomed = registry.change(|entries| {
         let mut present = |device: &Device| *seen.entry(device.clone()).or_insert_with(|| host.present(device));
-        let (doomed, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(entries).into_iter().partition(|entry| {
+        let (mut doomed, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(entries).into_iter().partition(|entry| {
             let why = why_stop(entry, &table, now, &mut present);
             why.map(|why| whys.insert(entry.id.clone(), why)).is_some()
         });
+        // A part goes with what it's part of, stopped now or gone already.
+        let ids: HashSet<String> = kept.iter().map(|entry| entry.id.clone()).collect();
+        let (parts, kept): (Vec<Entry>, Vec<Entry>) = kept
+            .into_iter()
+            .partition(|entry| entry.part_of.as_ref().is_some_and(|id| !ids.contains(id) || whys.contains_key(id)));
+        for part in &parts {
+            whys.insert(part.id.clone(), "what it runs for has stopped".into());
+        }
+        doomed.extend(parts);
         *entries = kept;
         doomed
     })?;
@@ -708,7 +766,7 @@ pub fn finish() {
         return;
     }
     let Some(registry) = registry() else { return };
-    match registry.take(|entry| entry.mine() && entry.warm.is_none()) {
+    match registry.take(|entry| entry.mine() && entry.warm.is_none() && entry.part_of.is_none()) {
         Ok(mine) => drop(stop(&mine, &mut System)),
         Err(why) => eprintln!("slate: stopping the processes it started: {why}"),
     }
@@ -827,6 +885,7 @@ impl Tracked {
             warm: None,
             stop: Some(["idb", "disconnect", udid].map(str::to_owned).to_vec()),
             by: Some("idb".into()),
+            part_of: None,
         });
     }
 }
@@ -925,9 +984,13 @@ fn table_text(entries: &[Entry], table: &[Running], now: u64) -> String {
         };
         let owner = if entry.owner_running(table) { "running" } else { "gone" };
         let by = entry.by.as_ref().map_or(String::new(), |by| format!(" via {by}"));
-        let kept = match entry.warm {
-            Some(idle) => format!("idle {}/{}", age(now.saturating_sub(entry.used)), age(idle)),
-            None => "no".into(),
+        let kept = match (&entry.part_of, entry.warm) {
+            (Some(id), _) => match entries.iter().find(|other| &other.id == id).and_then(|other| other.pid) {
+                Some(pid) => format!("with {pid}"),
+                None => "with (gone)".into(),
+            },
+            (None, Some(idle)) => format!("idle {}/{}", age(now.saturating_sub(entry.used)), age(idle)),
+            (None, None) => "no".into(),
         };
         rows.push(vec![
             pid,
@@ -1018,6 +1081,7 @@ mod tests {
             used: NOW - 100,
             stop: None,
             by: None,
+            part_of: None,
         }
     }
 
@@ -1106,6 +1170,100 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
     }
 
+    /// The iPhone's worker, kept warm, and the xcodebuild it runs
+    /// WebDriverAgent with, part of it: both listed by slate 41.
+    fn worker_and_runner(used: u64) -> [Entry; 2] {
+        let device = Some(Device { kind: Kind::Iphone, id: "00008020-X".into() });
+        let worker = Entry {
+            warm: Some(600),
+            used,
+            device: device.clone(),
+            ..entry("worker", 20, NOW - 900, "/env/bin/python iphone_hid.py 00008020-X", 41)
+        };
+        let runner = Entry {
+            device,
+            by: Some("iphone_hid.py".into()),
+            part_of: Some("worker".into()),
+            ..entry("runner", 30, NOW - 880, "xcodebuild test-without-building -xctestrun x", 41)
+        };
+        [worker, runner]
+    }
+
+    #[test]
+    fn a_part_stays_while_what_it_runs_for_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = saved(dir.path(), &worker_and_runner(NOW - 10));
+        let mut host = Fake {
+            now: NOW,
+            table: vec![
+                process(20, 20, NOW - 900, "/env/bin/python iphone_hid.py 00008020-X"),
+                process(30, 30, NOW - 880, "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(reap(&registry, &mut host).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            ids(&registry),
+            ["worker", "runner"],
+            "slate 41 is gone, but the worker is kept warm, and the runner with it"
+        );
+        assert!(host.signals.is_empty(), "{:?}", host.signals);
+    }
+
+    #[test]
+    fn a_part_stops_when_what_it_runs_for_is_killed_outright() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = saved(dir.path(), &worker_and_runner(NOW - 10));
+        // The worker was killed with kill -9: xcodebuild, in a process
+        // group of its own, is still running.
+        let mut host = Fake {
+            now: NOW,
+            table: vec![process(
+                30,
+                30,
+                NOW - 880,
+                "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test",
+            )],
+            ..Default::default()
+        };
+        let lines = reap(&registry, &mut host).unwrap();
+        assert_eq!(host.signals, ["TERM -30"]);
+        assert_eq!(
+            lines,
+            ["stopped xcodebuild test-without-building -xctestrun x (pid 30): what it runs for has stopped"]
+        );
+        assert!(ids(&registry).is_empty());
+    }
+
+    #[test]
+    fn a_part_stops_with_what_it_runs_for() {
+        // The worker idle too long: stopped, and its runner with it.
+        let dir = tempfile::tempdir().unwrap();
+        let registry = saved(dir.path(), &worker_and_runner(NOW - 601));
+        let mut host = Fake {
+            now: NOW,
+            table: vec![
+                process(20, 20, NOW - 900, "/env/bin/python iphone_hid.py 00008020-X"),
+                process(30, 30, NOW - 880, "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test"),
+            ],
+            ..Default::default()
+        };
+        let lines = reap(&registry, &mut host).unwrap();
+        assert_eq!(host.signals, ["TERM -20", "TERM -30"]);
+        assert!(lines[0].ends_with("unused for 10m1s"), "{lines:?}");
+        assert!(lines[1].ends_with("what it runs for has stopped"), "{lines:?}");
+
+        // Taken off the list, to be stopped, the runner goes with it.
+        let dir = tempfile::tempdir().unwrap();
+        let mut other = entry("other", 40, NOW - 5, "adb shell input tap 1 2", 41);
+        other.part_of = Some("elsewhere".into());
+        let registry = saved(dir.path(), &[worker_and_runner(NOW).to_vec(), vec![other]].concat());
+        let taken: Vec<String> =
+            registry.take(|entry| entry.id == "worker").unwrap().into_iter().map(|entry| entry.id).collect();
+        assert_eq!(taken, ["worker", "runner"]);
+        assert_eq!(ids(&registry), ["other"]);
+    }
+
     #[test]
     fn kills_what_sigterm_doesnt_stop_and_signals_only_a_group_leader_as_a_group() {
         let mut host = Fake {
@@ -1169,7 +1327,8 @@ mod tests {
         let mut companion = entry("c", 300, NOW - 5, "idb_companion --udid X", 42);
         companion.by = Some("idb".into());
         let table = [process(9, 9, NOW - 125, "adb"), process(42, 42, NOW - 200, "slate")];
-        let text = table_text(&[warm, companion], &table, NOW);
+        let [worker, runner] = worker_and_runner(NOW - 30);
+        let text = table_text(&[warm, companion, worker, runner], &table, NOW);
         let lines: Vec<&str> = text.lines().collect();
         fn cells(line: &str) -> Vec<&str> {
             line.split("  ").map(str::trim).filter(|cell| !cell.is_empty()).collect()
@@ -1189,6 +1348,11 @@ mod tests {
         assert_eq!(lines[0].find("UP"), lines[1].find("2m5s"), "columns line up");
         assert!(lines[2].starts_with("300 (ended)  5s"), "{}", lines[2]);
         assert!(lines[2].contains("slate 42 (running) via idb"), "{}", lines[2]);
+        assert!(lines[3].contains("idle 30s/10m0s"), "{}", lines[3]);
+        assert_eq!(
+            cells(lines[4])[3..],
+            ["slate 41 (gone) via iphone_hid.py", "with 20", "xcodebuild test-without-building -xctestrun x"]
+        );
         assert_eq!(table_text(&[], &table, NOW), "slate has nothing running\n");
     }
 
@@ -1218,6 +1382,7 @@ mod tests {
             warm: None,
             stop: None,
             by: None,
+            part_of: None,
         }
         .entry();
         registry.add(entry.clone()).unwrap();

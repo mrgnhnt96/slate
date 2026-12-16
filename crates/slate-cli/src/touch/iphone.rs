@@ -18,7 +18,8 @@
 //! instead of opening the tunnel again. It stops after [`procs::IDLE`]
 //! with no slate connected, when the phone stops answering, on
 //! `slate procs --clean`, and when a request fails, so the next touch
-//! starts it afresh.
+//! starts it afresh. The `xcodebuild` it runs WebDriverAgent with is listed
+//! as part of it, and stops with it, a worker killed outright included.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -392,7 +393,7 @@ impl Warm {
                 procs::retire(&entry.id);
                 continue;
             }
-            match Self::reach(&socket, &entry.id, entry.pid, &log, REQUEST) {
+            match Self::reach(&socket, &entry.id, entry.pid, &device, &log, REQUEST) {
                 Ok(found) => {
                     procs::used(&entry.id);
                     return Ok(found);
@@ -428,17 +429,18 @@ impl Warm {
             pid: Some(pid),
             started: procs::now(),
             command,
-            device: Some(device),
+            device: Some(device.clone()),
             warm: Some(procs::IDLE),
             stop: None,
             by: None,
+            part_of: None,
         });
         let begun = Instant::now();
         loop {
             if UnixStream::connect(&socket).is_ok() {
                 let id = id.clone().unwrap_or_default();
                 let left = START.saturating_sub(begun.elapsed());
-                return Self::reach(&socket, &id, Some(pid), &log, left).inspect_err(|_| procs::retire(&id));
+                return Self::reach(&socket, &id, Some(pid), &device, &log, left).inspect_err(|_| procs::retire(&id));
             }
             if !matches!(child.try_wait(), Ok(None)) || begun.elapsed() > START {
                 id.iter().for_each(|id| procs::retire(id));
@@ -449,11 +451,13 @@ impl Warm {
     }
 
     /// Connects to the worker on `socket` and says hello: it's ready, or
-    /// says why not. The worker must be process `pid`, the one listed.
+    /// says why not. The worker must be process `pid`, the one listed, and
+    /// what it runs for the phone is listed as part of it.
     fn reach(
         socket: &Path,
         id: &str,
         pid: Option<u32>,
+        device: &procs::Device,
         log: &Path,
         wait: Duration,
     ) -> Result<(Box<dyn Worker>, Value), String> {
@@ -464,6 +468,9 @@ impl Warm {
         if hello["pid"].as_u64().map(|answered| answered as u32) != pid && hello["error"].is_null() {
             warm.id = None;
             return Err(format!("another process answers on {}", socket.display()));
+        }
+        if let Some(runner) = runner(&hello, id, device) {
+            procs::list_part(runner);
         }
         Ok((Box::new(warm), hello))
     }
@@ -504,6 +511,28 @@ impl Drop for Warm {
             procs::used(id);
         }
     }
+}
+
+/// The xcodebuild a worker's hello says it runs WebDriverAgent with, to
+/// list as part of the worker `id`.
+fn runner(hello: &Value, id: &str, device: &procs::Device) -> Option<procs::New> {
+    let runner = &hello["runner"];
+    let pid = u32::try_from(runner["pid"].as_u64()?).ok()?;
+    let command: Vec<String> =
+        runner["command"].as_array()?.iter().filter_map(|word| word.as_str().map(str::to_owned)).collect();
+    if command.is_empty() || id.is_empty() {
+        return None;
+    }
+    Some(procs::New {
+        pid: Some(pid),
+        started: runner["started"].as_u64()?,
+        command,
+        device: Some(device.clone()),
+        warm: None,
+        stop: None,
+        by: Some(SCRIPT.into()),
+        part_of: Some(id.to_owned()),
+    })
 }
 
 /// Which source a worker runs, as the last word of its command: a hash of
@@ -844,6 +873,23 @@ mod tests {
             ],
             "points of the screen as it's turned, not HID places"
         );
+    }
+
+    #[test]
+    fn lists_the_xcodebuild_running_webdriveragent_as_part_of_the_worker() {
+        let device = procs::Device { kind: procs::Kind::Iphone, id: "00008020-X".into() };
+        let mut hello = ready("18.7.12", 1);
+        hello["touch"] = json!("wda");
+        hello["runner"] =
+            json!({"pid": 456, "started": 1_765_900_000, "command": ["xcodebuild", "test-without-building"]});
+        let runner = super::runner(&hello, "worker", &device).unwrap();
+        assert_eq!((runner.pid, runner.started), (Some(456), 1_765_900_000));
+        assert_eq!(runner.command, ["xcodebuild", "test-without-building"]);
+        assert_eq!((runner.part_of.as_deref(), runner.by.as_deref()), (Some("worker"), Some(SCRIPT)));
+        assert_eq!(runner.device, Some(device.clone()));
+        assert!(runner.warm.is_none(), "it's kept as long as the worker, not on its own");
+        assert!(super::runner(&ready("27.3", 1), "worker", &device).is_none(), "nothing runs for the HID service");
+        assert!(super::runner(&hello, "", &device).is_none(), "a worker slate couldn't list");
     }
 
     #[test]
