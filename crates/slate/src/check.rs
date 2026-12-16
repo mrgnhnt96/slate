@@ -14,6 +14,7 @@
 //! { "expect": { "node": "status", "text": { "not_matches": "^Load" } } }
 //! { "expect": { "node": { "select": "row in #rows" }, "count": { "at_least": 3 } } }
 //! { "expect": { "node": "volume", "value": { "between": [20, 40] } } }
+//! { "expect": { "node": "unread-badge", "shows": "3" } }
 //! { "until": { "node": "send", "is": "enabled", "timeout": 3000 } }
 //! ```
 //!
@@ -31,6 +32,10 @@
 //!   `greater`, `less`, or `between` two numbers (both in). Only plain
 //!   decimal numbers read (`-3`, `4.5`, `1e3`), so `"40 %"`, `"1,000"` and
 //!   `""` fail rather than read as something else.
+//! - `shows`: the text drawn in the node's area, read from a shot of the
+//!   screen rather than the tree ([`Condition::Shows`]). Only the `slate`
+//!   command reads it, over an app's server: [`Check::evaluate`] alone has
+//!   no shot, and [`Check::evaluate_with`] takes the reading.
 //!
 //! With no condition, the check is that some node matches. A node's text is
 //! its value when it has one (what a text field holds), else its label.
@@ -74,6 +79,9 @@ pub enum Condition {
     Count(Count),
     /// `value`: the node's text as a number.
     Value(Number),
+    /// `shows`: the text drawn in the node's area contains this, read from
+    /// the screen, spaces evened out ([`drawn_holds`]). Case counts.
+    Shows(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,7 +361,7 @@ impl Miss {
 }
 
 /// The keys a condition is written with, beside the node.
-const KEYS: &[&str] = &["is", "text", "count", "value"];
+const KEYS: &[&str] = &["is", "text", "count", "value", "shows"];
 
 /// The most nodes a miss lists.
 const LIST: usize = 5;
@@ -364,9 +372,27 @@ impl Check {
         Self { node, condition: Condition::Exists }
     }
 
-    /// Whether it holds in `tree`, and if not, what it saw instead.
+    /// Whether it holds in `tree`, and if not, what it saw instead. A
+    /// `shows` has no shot to read here, so it never holds: see
+    /// [`Check::evaluate_with`].
     pub fn evaluate(&self, tree: &Tree) -> Result<(), Miss> {
         self.condition.evaluate(&self.node, tree)
+    }
+
+    /// As [`Check::evaluate`], with `read` giving the text drawn in a node's
+    /// area for a `shows`. A problem reading it (no shot, no text
+    /// recognition) is `read`'s error, apart from the check's miss.
+    pub fn evaluate_with<E>(
+        &self,
+        tree: &Tree,
+        read: impl FnOnce(&Node) -> Result<String, E>,
+    ) -> Result<Result<(), Miss>, E> {
+        self.condition.evaluate_with(&self.node, tree, read)
+    }
+
+    /// Whether checking it reads the screen: a `shows`.
+    pub fn reads_screen(&self) -> bool {
+        matches!(self.condition, Condition::Shows(_))
     }
 
     /// How it reads in messages: `"send" is enabled`, `count of row is 3`.
@@ -374,8 +400,10 @@ impl Check {
         self.condition.describe(&self.node)
     }
 
-    /// The target is something a node can match.
+    /// The target is something a node can match, and a `shows` has text
+    /// to look for.
     pub fn check(&self) -> Result<(), String> {
+        self.condition.check()?;
         self.node.check()
     }
 
@@ -448,7 +476,21 @@ impl Condition {
             "is" => Self::read_is(&value),
             "text" => Self::read_text(value),
             "count" => Count::read(value).map(Condition::Count),
+            "shows" => match value {
+                Value::String(text) => Ok(Condition::Shows(text)),
+                value => Err(format!("shows takes the text drawn in the node, like \"Saved\", not {value}")),
+            },
             _ => Number::read(value).map(Condition::Value),
+        }
+    }
+
+    /// A `shows` has some text to look for: every area contains no text.
+    pub fn check(&self) -> Result<(), String> {
+        match self {
+            Condition::Shows(text) if spaced(text).is_empty() => {
+                Err("shows takes the text drawn in the node, like \"Saved\", not empty text".to_owned())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -509,6 +551,9 @@ impl Condition {
             Condition::Value(number) => {
                 form.insert("value".into(), number.write());
             }
+            Condition::Shows(text) => {
+                form.insert("shows".into(), text.clone().into());
+            }
         }
     }
 
@@ -540,11 +585,56 @@ impl Condition {
             }
             Condition::Count(count) => format!("count of {node} {}", count.describe()),
             Condition::Value(number) => format!("{node} value {}", number.describe()),
+            Condition::Shows(text) => format!("{node} shows {text:?}"),
         }
     }
 
-    /// Whether it holds for `target` in `tree`, and if not, what it saw.
+    /// Whether it holds for `target` in `tree`, and if not, what it saw. A
+    /// `shows` never holds here: it needs the screen read
+    /// ([`Condition::evaluate_with`]).
     pub fn evaluate(&self, target: &Target, tree: &Tree) -> Result<(), Miss> {
+        self.evaluate_with(target, tree, |_| {
+            Err(Miss::new(format!(
+                "{} reads the screen, which needs the slate command and the app's server",
+                self.describe(target)
+            )))
+        })
+        .unwrap_or_else(Err)
+    }
+
+    /// As [`Condition::evaluate`], with `read` giving the text drawn in the
+    /// node's area for a `shows`. It reads only a node that's [`shows`]n:
+    /// one a person couldn't see can't show its text either.
+    pub fn evaluate_with<E>(
+        &self,
+        target: &Target,
+        tree: &Tree,
+        read: impl FnOnce(&Node) -> Result<String, E>,
+    ) -> Result<Result<(), Miss>, E> {
+        let Condition::Shows(wanted) = self else {
+            return Ok(self.evaluate_tree(target, tree));
+        };
+        let found = tree.matching(target);
+        let node = match found.as_slice() {
+            [node] => *node,
+            [] => return Ok(Err(missing(target, tree))),
+            _ => return Ok(Err(Miss::new(tree.find(target).err().unwrap_or_default()))),
+        };
+        let doesnt = format!("{} doesn't show {wanted:?}", target.describe());
+        if !shows(tree, node) {
+            return Ok(Err(Miss::new(format!("{doesnt}: {} is out of view", node.describe()))));
+        }
+        let drawn = read(node)?;
+        if drawn_holds(&drawn, wanted) {
+            return Ok(Ok(()));
+        }
+        let drawn = spaced(&drawn);
+        let reads = if drawn.is_empty() { "nothing".to_owned() } else { format!("{drawn:?}") };
+        Ok(Err(Miss::new(format!("{doesnt}: it reads {reads}"))))
+    }
+
+    /// Whether a condition other than `shows` holds in `tree`.
+    fn evaluate_tree(&self, target: &Target, tree: &Tree) -> Result<(), Miss> {
         let found = tree.matching(target);
         match self {
             Condition::Exists if found.is_empty() => Err(missing(target, tree)),
@@ -596,7 +686,7 @@ impl Condition {
                     return Err(Miss::new(reason));
                 }
             },
-            Condition::Exists | Condition::Count(_) => true,
+            Condition::Exists | Condition::Count(_) | Condition::Shows(_) => true,
         };
         if held { Ok(()) } else { Err(Miss::new(seen(tree, node, self))) }
     }
@@ -623,8 +713,21 @@ fn seen(tree: &Tree, node: &Node, condition: &Condition) -> String {
         Condition::Text { .. } if text(node).is_empty() => format!("{} has no text", node.describe()),
         Condition::Text { .. } => format!("{} has text {:?}", node.describe(), text(node)),
         Condition::Value(_) => format!("{} has value {}", node.describe(), text(node).trim()),
-        Condition::Exists | Condition::Count(_) => node.describe(),
+        Condition::Exists | Condition::Count(_) | Condition::Shows(_) => node.describe(),
     }
+}
+
+/// Text with each run of spaces, tabs and line breaks cut to one space, and
+/// none at either end: how `shows` reads what's drawn and what it wants.
+pub fn spaced(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether text read from the screen holds what a `shows` wants: it
+/// contains it, spaces evened out in both. Case counts.
+pub fn drawn_holds(drawn: &str, wanted: &str) -> bool {
+    let wanted = spaced(wanted);
+    !wanted.is_empty() && spaced(drawn).contains(&wanted)
 }
 
 /// A node's text: its value when it has one, else its label.
@@ -1211,5 +1314,55 @@ mod tests {
             };
             assert!(problem.contains(wanted), "{json}: {problem}");
         }
+    }
+    /// Checks a `shows` with `drawn` as the text read from every node's area.
+    fn shows_with(json: &str, drawn: &str) -> Result<(), String> {
+        let check = check(json);
+        let read = |_: &Node| Ok::<_, ()>(drawn.to_owned());
+        check.evaluate_with(&window(), read).unwrap().map_err(|miss| miss.to_string())
+    }
+
+    #[test]
+    fn shows_reads_the_drawn_text_and_says_what_it_read() {
+        assert_eq!(shows_with(r#"{"node": "unread", "shows": "3"}"#, "3"), Ok(()));
+        // Contained, spaces evened out on both sides; case counts.
+        assert_eq!(shows_with(r#"{"node": "send", "shows": "Saved  now"}"#, "All\nSaved now  ✓"), Ok(()));
+        let miss = shows_with(r#"{"node": "send", "shows": "saved"}"#, "Saved");
+        assert_eq!(miss.unwrap_err(), r#""send" doesn't show "saved": it reads "Saved""#);
+        let miss = shows_with(r#"{"node": "unread", "shows": "3"}"#, " \n ");
+        assert_eq!(miss.unwrap_err(), r#""unread" doesn't show "3": it reads nothing"#);
+    }
+
+    #[test]
+    fn shows_reads_only_one_node_a_person_could_see() {
+        let out = shows_with(r#"{"node": "row-4", "shows": "Row 4"}"#, "Row 4").unwrap_err();
+        assert_eq!(out, r#""row-4" doesn't show "Row 4": Row "Row 4" (id "row-4") at 10,20 is out of view"#);
+        assert!(shows_with(r#"{"node": "gone", "shows": "x"}"#, "x").unwrap_err().starts_with(r#"no node is "gone""#));
+        let many = shows_with(r#"{"select": "row in #rows", "shows": "Row"}"#, "Row").unwrap_err();
+        assert!(many.contains("row in #rows"), "{many}");
+        // The read isn't made for a node it can't judge.
+        let check = check(r#"{"node": "row-4", "shows": "x"}"#);
+        let read = |_: &Node| -> Result<String, ()> { panic!("read a node out of view") };
+        assert!(check.evaluate_with(&window(), read).unwrap().is_err());
+    }
+
+    #[test]
+    fn shows_needs_text_and_a_shot() {
+        let check: Check = serde_json::from_str(r#"{"node": "unread", "shows": " "}"#).unwrap();
+        assert!(check.check().unwrap_err().contains("not empty text"));
+        let error = serde_json::from_str::<Check>(r#"{"node": "unread", "shows": 3}"#).unwrap_err().to_string();
+        assert!(error.contains("shows takes the text drawn in the node"), "{error}");
+        // Without a shot to read, as in an app playing its own steps, it never holds.
+        let miss = misses(r#"{"node": "unread", "shows": "3"}"#);
+        assert!(miss.contains("reads the screen, which needs the slate command"), "{miss}");
+        // It writes back as it reads.
+        let json = r#"{"node":"unread","shows":"3"}"#;
+        assert_eq!(serde_json::to_string(&check_json(json)).unwrap(), json);
+        assert_eq!(check_json(json).describe(), r#""unread" shows "3""#);
+        assert!(check_json(json).reads_screen());
+    }
+
+    fn check_json(json: &str) -> Check {
+        serde_json::from_str(json).unwrap()
     }
 }

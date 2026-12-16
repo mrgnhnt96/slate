@@ -1245,7 +1245,7 @@ impl Step {
             }
             Step::Press(node) | Step::Focus(node) | Step::Unhover(node) | Step::Clear(node) => node.check(),
             Step::Expect(check) => check.check(),
-            Step::Until(until) => until.node.check(),
+            Step::Until(until) => until.check().check(),
             Step::Shot(name) | Step::Menus(name) | Step::Tree(name) => check_shot_name(name),
             Step::Compare(compare) => compare.check(),
             _ => Ok(()),

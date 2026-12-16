@@ -10,6 +10,8 @@
 //! text(#status) contains "Sent"         also starts with and matches /regex/i, each with not before it
 //! count(row in #list) == 3              also >=, <=, >, < and between 2 and 5
 //! number(#unread) == 4                  the node's text as a number: ==, >, < and between 1 and 9
+//! #unread-badge shows "3"               the text drawn in the node's area contains it, read
+//!                                       from the screen, not the tree
 //! ```
 
 use regex::Regex;
@@ -27,7 +29,13 @@ pub(super) fn check(cursor: &mut Cursor) -> Result<Check, Error> {
         Some("text") => text(cursor),
         _ => {
             let node = cursor.target()?;
-            let condition = if cursor.eat("is") { is(cursor)? } else { Condition::Exists };
+            let condition = if cursor.eat("is") {
+                is(cursor)?
+            } else if cursor.eat("shows") {
+                shows(cursor)?
+            } else {
+                Condition::Exists
+            };
             Ok(Check { node, condition })
         }
     }
@@ -69,6 +77,14 @@ fn is(cursor: &mut Cursor) -> Result<Condition, Error> {
             Err(cursor.error_at(at, format!("{word} isn't a state: is {} or empty", names.join(", "))))
         }
     }
+}
+
+/// After `shows`: the text drawn in the node, in quotes.
+fn shows(cursor: &mut Cursor) -> Result<Condition, Error> {
+    let at = cursor.here();
+    let condition = Condition::Shows(cursor.string("the text it shows in quotes, like shows \"Saved\"")?);
+    condition.check().map_err(|problem| cursor.error_at(at, problem))?;
+    Ok(condition)
 }
 
 /// The comparison next: `==`, `!=`, `>=`, `<=`, `>` or `<`, or `between`.
