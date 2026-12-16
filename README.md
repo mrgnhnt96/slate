@@ -91,7 +91,7 @@ An `expect` step checks a node once, and an `until` step waits for a check to ho
 | --- | --- |
 | `"is": "visible"` | One node matches and its middle shows: in the window, not scrolled out of its scroll area. |
 | `"is": "hidden"` | No node that matches shows, or none matches at all. |
-| `"is": "enabled"`, `"disabled"`, `"focused"`, `"checked"`, `"selected"` | The one node that matches is. |
+| `"is": "enabled"`, `"disabled"`, `"focused"`, `"checked"`, `"selected"` | The one node that matches is. After the step that changed the state, its area has to look different too ([a state change has to show](docs/visible-state.md#a-state-change-has-to-show)). |
 | `"is": "empty"` | The node has no text. |
 | `"text": "Hello"` | The node's text is exactly that. Or `{"equals": …}`, `{"contains": …}`, `{"starts_with": …}`, `{"matches": "^Hel+o"}` (a regex). Case counts. |
 | `"count": 3` | That many nodes match. Or `{"at_least": 3}`, `{"at_most": 3}`, `{"between": [1, 3]}`. |
@@ -102,7 +102,7 @@ Every `is` takes `not` (`"is": "not focused"`) and every text test a `not_` (`{"
 
 A check that fails says what it saw: `Button "Send" (id "send") at 24,245 is disabled`, or `24 nodes are row in #inbox: …`, or, when no node matched, the nodes most like what it named: `no node is "clickr" after 600 ms; nearest: Button "Clicked 0 times" (id "clicker") at 24,245.5`.
 
-A check judges only what the screen shows. [docs/visible-state.md](docs/visible-state.md) has the rules the checks are being built to, most of them not built yet: the states the tree reports, a state change that has to show in the node's pixels, `visible`, reading the drawn text with `shows` (built), and `assume` for script values.
+A check judges only what the screen shows. [docs/visible-state.md](docs/visible-state.md) has the rules the checks are built to: the states the tree reports, a state change that has to show in the node's pixels, `visible`, reading the drawn text with `shows`, and `assume` for script values. Its [Where it stands](docs/visible-state.md#where-it-stands) says how much of each is built.
 
 ### Drive it by its accessibility tree
 
@@ -278,7 +278,7 @@ A check is a node and what holds of it ([checks](#checks)):
 | Check | Holds when |
 | --- | --- |
 | `#send` | A node matches. |
-| `#send is enabled`, `is not focused`, `is visible`, `is hidden`, `is empty` | Its state: `visible`, `hidden`, `enabled`, `disabled`, `focused`, `selected`, `checked`, `expanded`, `busy`, `invalid`, `current`, `empty`, each also after `is not`. A state other than `enabled`, `disabled` and `focused` fails either way on a node the app gave no such state. |
+| `#send is enabled`, `is not focused`, `is visible`, `is hidden`, `is empty` | Its state: `visible`, `hidden`, `enabled`, `disabled`, `focused`, `selected`, `checked`, `expanded`, `busy`, `invalid`, `current`, `empty`, each also after `is not`. A state other than `enabled`, `disabled` and `focused` fails either way on a node the app gave no such state. After the step that changed a state, the node's area has to look different too, or it fails with crops from before and after ([a state change has to show](docs/visible-state.md#a-state-change-has-to-show)). |
 | `text(#message) == "Hi"`, `!= "Hi"` | Its text is, or isn't, exactly that. |
 | `text(#message) contains "by"`, `starts with "Hi"`, `matches /^Hi \w+$/i`, `is empty` | A text test, each also after `not`. A regex is between slashes, `\/` for a slash, with flags `i`, `m`, `s` and `x` after it. |
 | `count(row in #inbox) == 3`, `>= 3`, `<= 3`, `> 2`, `< 4`, `between 1 and 3` | How many nodes match. |

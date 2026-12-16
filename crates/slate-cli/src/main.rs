@@ -22,6 +22,7 @@ mod remote;
 mod report;
 mod run;
 mod shoot;
+mod tell;
 mod touch;
 mod values;
 mod visual;

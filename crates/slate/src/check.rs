@@ -407,6 +407,20 @@ impl Check {
         self.condition.evaluate_in(&self.node, tree, shot)
     }
 
+    /// The state the tree reports that an `is` checks, and whether the node
+    /// should be in it: `is not selected` is `(Selected, false)`, and `is
+    /// enabled` is `disabled` turned around. None for `visible`, `hidden`
+    /// and every condition but `is`. Such a check also looks at the node's
+    /// pixels when the slate command plays it
+    /// (`docs/visible-state.md#a-state-change-has-to-show`).
+    pub fn tree_state(&self) -> Option<(NodeState, bool)> {
+        match self.condition {
+            Condition::Is { state: State::Enabled, not } => Some((NodeState::Disabled, not)),
+            Condition::Is { state, not } => state.node_state().map(|state| (state, !not)),
+            _ => None,
+        }
+    }
+
     /// How it reads in messages: `"send" is enabled`, `count of row is 3`.
     pub fn describe(&self) -> String {
         self.condition.describe(&self.node)

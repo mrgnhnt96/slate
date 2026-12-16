@@ -1174,6 +1174,31 @@ impl Step {
         })
     }
 
+    /// Whether the step acts on the app: it sends input or changes the app,
+    /// through the app's server or the phone's OS. A state check compares a
+    /// node's area from before such a step with how it looks now
+    /// (`docs/visible-state.md#a-state-change-has-to-show`). `menus` only
+    /// reads the menu bar, so it doesn't act.
+    pub fn acts(&self) -> bool {
+        self.os() || (self.act_form().is_some() && !matches!(self, Step::Menus(_)))
+    }
+
+    /// Where the pointer goes before the button goes down, for a step the
+    /// app plays with the pointer: a click, long press, drag, file drop, or
+    /// a scroll at a place. The shot from before it is taken with the
+    /// pointer there, so the hover it leaves doesn't count as its change.
+    pub fn pointer_place(&self) -> Option<&Place> {
+        match self {
+            _ if self.os() => None,
+            Step::Click(Click { place, .. })
+            | Step::LongPress(LongPress { place, .. })
+            | Step::Drop(FileDrop { place, .. })
+            | Step::Scroll(Scroll { place: Some(place), .. }) => Some(place),
+            Step::Drag(drag) => Some(&drag.from),
+            _ => None,
+        }
+    }
+
     /// Time the step takes on its own, before the settle every step gets.
     /// For a step that waits for something, the longest it waits.
     pub fn duration(&self) -> Duration {
@@ -1640,6 +1665,24 @@ mod tests {
         let until = Step::Until(Until::exists(Target::Id("sent".into()), 1));
         assert_eq!(until.act_form(), None);
         assert_eq!(Step::Expect(Check::exists(Target::Id("sent".into()))).act_form(), None);
+    }
+
+    #[test]
+    fn steps_that_send_input_act_and_pointer_steps_name_where_the_pointer_goes() {
+        let steps = parse(
+            r#"[{"click": "send"}, {"click": {"node": "send", "os": true}}, {"key": "j"}, "back",
+                {"menu": "View > Hide Sidebar"}, {"drag": {"from": "a", "by": {"x": 4, "y": 0}}},
+                {"scroll": {"node": "list", "dy": 3}}, {"type": "hi"}, {"menus": "bar"},
+                {"wait": 5}, {"expect": "send"}, {"until": "send"}, {"shot": "s"}, {"tree": "t"},
+                {"compare": "c"}]"#,
+        )
+        .unwrap();
+        let acts: Vec<bool> = steps.iter().map(Step::acts).collect();
+        let mut wanted = [true; 8].to_vec();
+        wanted.extend([false; 7]);
+        assert_eq!(acts, wanted);
+        let pointer: Vec<bool> = steps.iter().map(|step| step.pointer_place().is_some()).collect();
+        assert_eq!(&pointer[..8], [true, false, false, false, false, true, true, false]);
     }
 
     #[test]
