@@ -47,6 +47,7 @@ const WORDS: &[&str] = &[
     "wait",
     "for",
     "within",
+    "shows",
     "expect",
     "is",
     "not",

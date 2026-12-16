@@ -9,6 +9,7 @@ mod config;
 mod connect;
 mod debug;
 mod doctor;
+mod drawn;
 mod drive;
 mod env;
 #[cfg(test)]

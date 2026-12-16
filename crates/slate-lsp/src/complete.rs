@@ -233,6 +233,18 @@ pub fn complete(source: &str, line: usize, byte: usize, tree: Option<&Tree>) -> 
                 VALUES.iter().map(|(label, body, about)| (*label, body.to_string(), *about)),
                 CompletionItemKind::FUNCTION,
             ));
+            // After a check's node, what's drawn in it.
+            let check = ["expect ", "wait for ", "if "].iter().any(|word| before.trim_start().starts_with(word));
+            if check {
+                found.extend(snippets(
+                    std::iter::once((
+                        "shows",
+                        "shows \"${1:text}\"".to_owned(),
+                        "the text drawn in the node, read from the screen",
+                    )),
+                    CompletionItemKind::KEYWORD,
+                ));
+            }
             found
         }
     }
@@ -496,6 +508,15 @@ mod tests {
         assert_eq!(labels(12, None), ["compose"]);
         assert!(labels(13, None).contains(&"label".to_owned()));
         assert!(labels(15, None).is_empty());
+    }
+
+    #[test]
+    fn a_check_offers_shows_after_its_node() {
+        let source = "test \"t\" {\n  expect #badge s\n  tap #badge s\n}\n";
+        let at = |line: usize| complete(source, line, source.lines().nth(line).unwrap().len(), None);
+        let shows = at(1).into_iter().find(|item| item.label == "shows").unwrap();
+        assert_eq!(shows.insert_text.as_deref(), Some("shows \"${1:text}\""));
+        assert!(!at(2).iter().any(|item| item.label == "shows"));
     }
 
     #[test]

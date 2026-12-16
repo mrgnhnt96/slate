@@ -81,6 +81,9 @@ fn value_word(text: &str, byte: usize) -> Option<(String, (usize, usize))> {
     if matches!(word, "log" | "save") && text[..start].trim().is_empty() {
         return Some(((if word == "log" { stages::LOG } else { stages::SAVE }).to_owned(), (start, end)));
     }
+    if word == "shows" && after.starts_with('"') {
+        return Some((stages::SHOWS.to_owned(), (start, end)));
+    }
     if word == "http" && ["get", "post", "put", "patch", "delete"].iter().any(|method| after.starts_with(method)) {
         return Some((stages::HTTP.to_owned(), (start, end)));
     }
@@ -265,6 +268,15 @@ mod tests {
         let (said, range) = hover(source, 1, 12, &mut app()).unwrap();
         assert!(said.starts_with("**http get|post"), "{said}");
         assert_eq!(&source.lines().nth(1).unwrap()[range.0..range.1], "http");
+    }
+
+    #[test]
+    fn shows_says_it_reads_the_screen() {
+        let source = "test \"t\" {\n  expect #badge shows \"3\"\n}\n";
+        let at = source.lines().nth(1).unwrap().find("shows").unwrap();
+        let (said, range) = hover(source, 1, at + 2, &mut app()).unwrap();
+        assert!(said.starts_with("**node shows \"text\"**") && said.contains("Vision"), "{said}");
+        assert_eq!(range, (at, at + "shows".len()));
     }
 
     #[test]

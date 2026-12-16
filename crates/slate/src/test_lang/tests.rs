@@ -330,6 +330,29 @@ fn every_condition() {
 }
 
 #[test]
+fn shows_reads_the_text_after_any_selector() {
+    let expect = |line: &str| match step(&format!("expect {line}")) {
+        Step::Expect(check) => check,
+        other => panic!("{other:?}"),
+    };
+    let shows = |text: &str| Condition::Shows(text.into());
+    assert_eq!(expect("#unread-badge shows \"3\""), Check { node: id("unread-badge"), condition: shows("3") });
+    let row = expect("row in #inbox first shows \"Re: lunch\"");
+    assert_eq!((row.node.describe().as_str(), row.condition), ("row in #inbox first", shows("Re: lunch")));
+    assert_eq!(
+        step("wait for #status shows \"Saved\" within 3s"),
+        Step::Until(steps::Until { node: id("status"), condition: shows("Saved"), timeout: 3000 })
+    );
+    let error = error("  expect #badge shows 3");
+    assert!(error.message.contains("the text it shows in quotes"), "{}", error.message);
+    let error = self::error("  expect #badge shows \"  \"");
+    assert_eq!(
+        (error.column, error.message.as_str()),
+        (23, "shows takes the text drawn in the node, like \"Saved\", not empty text")
+    );
+}
+
+#[test]
 fn condition_problems() {
     let error = error("  expect #send is shiny");
     assert_eq!((error.line, error.column), (2, 19));

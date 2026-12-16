@@ -1427,7 +1427,7 @@ impl<W: Write> Player<'_, '_, W> {
         let mut tree = || Ok(client.tree()?.tree());
         loop {
             let (holds, reads_tree) = match &guard.ask {
-                Ask::Node(check) => (check.evaluate(&tree()?).is_ok(), true),
+                Ask::Node(check) => (remote::look(client, check)?.is_ok(), true),
                 Ask::Value(cond) => (self.scope.test(cond, &mut tree)?, cond.reads_tree()),
             };
             let now = Instant::now();
