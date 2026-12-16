@@ -39,7 +39,7 @@ The app has to serve its tree (`GET /tree`). The contrast check also needs `GET 
 
 ## The checks
 
-The checks read the [accessibility tree](protocol.md#get-tree) and leave hidden nodes out. A *control* is a node a test would act on: a button, checkbox, combo box, link, menu item, popup button, radio button, slider, switch, tab or text field, or any node with a `press`, `long_press`, `set_text`, `set_value`, `increase`, `decrease`, `increment` or `decrement` action. It's the same rule `slate doctor ids` uses for a control with no id.
+The checks read the [accessibility tree](protocol.md#get-tree) and leave hidden nodes out. When the screen shows a dialog, they check only what's in the one in front, the last in the tree: the rest is dimmed behind it and out of the keyboard's reach until it closes, and is checked on the screens where it's in front. A *control* is a node a test would act on: a button, checkbox, combo box, link, menu item, popup button, radio button, slider, switch, tab or text field, or any node with a `press`, `long_press`, `set_text`, `set_value`, `increase`, `decrease`, `increment` or `decrement` action. It's the same rule `slate doctor ids` uses for a control with no id.
 
 | Check | Name | Flags | Basis |
 | --- | --- | --- | --- |
@@ -64,6 +64,8 @@ An enabled, unclipped control is flagged when Tab never focused it or anything i
 When Tab focuses nothing at all, that's one finding for the whole window: `tab can't reach: the window, Tab focuses nothing: none of its 4 controls reaches the keyboard`.
 
 Afterwards the doctor gives the focus back, with the `focus` act, to the node that had it before the first press. It can't when that node has no `focus` action, or when nothing had the focus: then the focus stays where Tab left it. With `--steps`, a screen with the same controls as one already walked isn't walked again.
+
+When a text field has the focus and the first Tab types into it, the doctor puts the field's text back and stops: Tab and order aren't checked on that screen, and its notes say `Tab types into` the field.
 
 GPUI moves the focus on Tab only when the app binds Tab to `focus_next`, so an app with no such binding gets the "Tab focuses nothing" finding. While nothing has the focus, GPUI sends keys only to the window, not to the app's views, so a binding on a view never hears the first Tab either. Give the root view a focus handle and focus it when the window opens, as `crates/slate/examples/hello.rs` does.
 

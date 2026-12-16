@@ -318,6 +318,9 @@ struct Item<'a> {
     parent: Option<usize>,
     /// The checks the skip file leaves it out of.
     skip: Vec<Kind>,
+    /// Whether it's behind the dialog in front, which dims it and keeps it
+    /// from the keyboard until the dialog closes.
+    behind: bool,
 }
 
 impl<'a> Items<'a> {
@@ -334,7 +337,15 @@ impl<'a> Items<'a> {
                 }
             }
         }
-        Self { items }
+        let mut items = Self { items };
+        // What's behind a dialog is checked on the screens it's in front on.
+        if let Some(dialog) = items.items.iter().rposition(|item| role(item.node) == "dialog") {
+            for index in 1..items.items.len() {
+                let behind = !items.within(index, dialog) && !items.within(dialog, index);
+                items.items[index].behind = behind;
+            }
+        }
+        items
     }
 
     /// The nodes the skip file left out of a check.
@@ -344,7 +355,7 @@ impl<'a> Items<'a> {
 
     /// The items a check looks at, by index.
     fn checked(&self, kind: Kind) -> impl Iterator<Item = (usize, &Item<'a>)> {
-        self.items.iter().enumerate().filter(move |(_, item)| !item.skip.contains(&kind))
+        self.items.iter().enumerate().filter(move |(_, item)| !item.behind && !item.skip.contains(&kind))
     }
 
     /// Whether `inner` is `outer` or inside it.
@@ -383,7 +394,7 @@ impl<'a> Items<'a> {
 
 fn flatten<'a>(nodes: &'a [Node], parent: Option<usize>, into: &mut Vec<Item<'a>>) {
     for node in nodes.iter().filter(|node| !node.hidden) {
-        into.push(Item { node, parent, skip: Vec::new() });
+        into.push(Item { node, parent, skip: Vec::new(), behind: false });
         let index = into.len() - 1;
         flatten(&node.children, Some(index), into);
     }
@@ -557,15 +568,25 @@ fn tab_walk(client: &Client, tree: &Tree) -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     }
     let started = focused(tree).map(key);
+    // A field that takes Tab as text: the first press shows it.
+    let field = focused(tree).filter(|node| node.actions.iter().any(|a| a == "set_text"));
     let presses = (controls * 2 + 4).min(MOST_TABS);
     let mut visited: Vec<String> = Vec::new();
     let mut nowhere = 0;
-    for _ in 0..presses {
+    for press in 0..presses {
         client.act(&json!({ "key": "tab" })).map_err(|failure| match failure.code() {
             Some("unsupported") => "this app doesn't take key presses".to_owned(),
             _ => format!("pressing Tab: {failure}"),
         })?;
         let now = client.tree().map_err(|failure| format!("reading the tree: {failure}"))?.tree();
+        if let Some(field) = field.filter(|_| press == 0) {
+            let typed = focused(&now).filter(|node| key(node) == key(field) && node.value != field.value);
+            if let Some(node_ref) = typed.and_then(|node| node.node_ref) {
+                let text = field.value.clone().unwrap_or_default();
+                let _ = client.act(&json!({ "set_text": { "node": { "ref": node_ref }, "text": text } }));
+                return Err(format!("Tab types into {}, which has the focus", what(field)));
+            }
+        }
         match focused(&now).map(key) {
             None => {
                 nowhere += 1;
@@ -881,6 +902,20 @@ mod tests {
     }
 
     #[test]
+    fn only_the_dialog_in_front_is_checked() {
+        let mut first = node("Dialog", Some("first"), Some("First"), (0., 0., 300., 300.), &[]);
+        first.children = vec![node("Button", Some("in-first"), None, (10., 10., 30., 30.), &["press"])];
+        let mut front = node("Dialog", Some("front"), Some("Front"), (100., 100., 300., 300.), &[]);
+        front.children = vec![node("Button", Some("in-front"), None, (110., 110., 30., 30.), &["press"])];
+        let tree = window(vec![node("Button", Some("behind"), None, (0., 0., 30., 30.), &["press"]), first, front]);
+        let items = Items::new(&tree, &[]);
+        assert_eq!(
+            found(&labels(&items)),
+            ["no label: Button #in-front, VoiceOver says only what it is, not what it does"]
+        );
+    }
+
+    #[test]
     fn a_small_target_is_found_only_when_another_is_too_close() {
         let tree = window(vec![
             node("Button", Some("a"), Some("A"), (0., 0., 16., 16.), &["press"]),
@@ -1027,6 +1062,43 @@ mod tests {
         let tree = window(vec![row]);
         let items = Items::new(&tree, &[]);
         assert_eq!(found(&contrasts(&items, &image, 2.)).len(), 1);
+    }
+
+    #[test]
+    fn a_field_tab_types_into_is_put_back_and_not_walked() {
+        let text = std::sync::Arc::new(Mutex::new(String::from("Hi")));
+        let held = text.clone();
+        let fake = Fake::start(move |request| {
+            let mut held = held.lock().unwrap();
+            if request.line() == "POST /act" {
+                let body = request.json();
+                if body["key"] == "tab" {
+                    held.push('\t');
+                } else if let Some(put) = body["set_text"]["text"].as_str() {
+                    *held = put.to_owned();
+                }
+                return Reply::json(200, json!({}));
+            }
+            Reply::json(
+                200,
+                json!({
+                    "rev": 1, "window": {"width": 400.0, "height": 300.0, "scale": 2.0},
+                    "nodes": [{"ref": 1, "role": "Window", "frame": {"x": 0.0, "y": 0.0, "width": 400.0, "height": 300.0},
+                               "enabled": true, "focused": false, "children": [
+                        {"ref": 2, "role": "TextInput", "id": "reply", "label": "Reply", "value": *held,
+                         "frame": {"x": 0.0, "y": 0.0, "width": 200.0, "height": 40.0},
+                         "enabled": true, "focused": true, "actions": ["focus", "set_text"]}
+                    ]}]
+                }),
+            )
+        });
+        let client = Client::new(fake.port, "t");
+        let tree = client.tree().unwrap().tree();
+        assert_eq!(
+            tab_walk(&client, &tree),
+            Err("Tab types into TextInput \"Reply\" #reply, which has the focus".into())
+        );
+        assert_eq!(*text.lock().unwrap(), "Hi");
     }
 
     #[test]
