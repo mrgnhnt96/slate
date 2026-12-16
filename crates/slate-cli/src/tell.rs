@@ -16,6 +16,10 @@
 //! began, came into the tree with it, the selector picked none or several
 //! before the step, or the app takes no shot), the check is on the tree
 //! alone, and says so ([`Judged::tree_only`]).
+//!
+//! The same shots and trees tell the run report what each acting step
+//! changed: the app before the next one, or at the test's end, is the app
+//! after it ([`Befores::finish`]).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -27,9 +31,10 @@ use slate::steps::{POLL, Step, Until};
 use slate::tree::{Frame, Node, NodeState, Target, Tree};
 use slate::wire::Info;
 
+use crate::changes::{self, Difference, Key};
 use crate::client::{Client, Png};
 use crate::remote;
-use crate::report::{Problem, SavedKind};
+use crate::report::{ChangeKind, NodeChange, Problem, Saved, SavedKind, StateChange, StepReport};
 
 /// How far a pixel's red, green, blue or alpha may move, of 255, before the
 /// area counts as changed: `compare`'s default tolerance.
@@ -41,6 +46,8 @@ const KEPT: usize = 64;
 
 /// The app just before a step that acted on it.
 struct Before {
+    /// The step's number in the report.
+    index: usize,
     /// The step, as the report names it: `click "row-3"`.
     step: String,
     /// Where it's written: `line 2`, or `line 2 of helpers.slate`.
@@ -56,6 +63,28 @@ struct Before {
 #[derive(Default)]
 pub struct Befores {
     list: VecDeque<Before>,
+    /// What each step did, for the report: its number, then the node's key
+    /// for one that changed state.
+    changes: Vec<(usize, Option<Key>, NodeChange)>,
+    /// The changes a state check failed on, and the check's step number.
+    failed: Vec<(Pair, usize)>,
+    /// Crops that couldn't be saved.
+    warnings: Vec<String>,
+}
+
+/// A state one step changed on one node.
+#[derive(Debug)]
+pub struct Pair {
+    step: usize,
+    node: Key,
+    state: NodeState,
+}
+
+/// Where a test's files go: its folder, and the run folder it's in.
+#[derive(Clone, Copy)]
+pub struct Folders<'a> {
+    pub dir: &'a Path,
+    pub out: &'a Path,
 }
 
 impl Befores {
@@ -63,8 +92,9 @@ impl Befores {
     /// the app plays with the pointer has the pointer moved to its place
     /// first, when the server hovers, so the hover it leaves doesn't count
     /// as its change. A shot or tree that can't be had leaves the step to be
-    /// judged on the tree alone.
-    pub fn take(&mut self, client: &Client, info: &Info, step: &Step, place: String) {
+    /// judged on the tree alone. `index` is the step's number in the report,
+    /// and what the step before this one changed is noted.
+    pub fn take(&mut self, client: &Client, info: &Info, step: &Step, place: String, index: usize, folders: Folders) {
         if let Some(at) = step.pointer_place()
             && info.does("hover")
             && let Ok(body) = serde_json::to_value(Step::Hover(at.clone()))
@@ -73,10 +103,96 @@ impl Befores {
         }
         let tree = client.tree().ok().map(|answer| answer.tree());
         let shot = tree.as_ref().and_then(|_| client.shot().ok());
+        self.note(tree.as_ref(), shot.as_ref(), folders);
         if self.list.len() == KEPT {
             self.list.pop_front();
         }
-        self.list.push_back(Before { step: step.describe(), place, tree, shot });
+        self.list.push_back(Before { index, step: step.describe(), place, tree, shot });
+    }
+
+    /// Notes what the last step changed, `tree` and `shot` being the app
+    /// after it.
+    fn note(&mut self, tree: Option<&Tree>, shot: Option<&Png>, folders: Folders) {
+        let Some(last) = self.list.back() else {
+            return;
+        };
+        let (Some(was), Some(tree)) = (&last.tree, tree) else {
+            return;
+        };
+        for (at, difference) in changes::between(was, tree).into_iter().enumerate() {
+            let (key, change) = match difference {
+                Difference::States { key, before, after, states } => {
+                    let mut save = |shot: Option<&Png>, node: &Node, part: &str| {
+                        let name = format!("step-{}-change-{}-{part}.png", last.index, at + 1);
+                        let path = folders.dir.join(name);
+                        // A node scrolled out of sight has something else in
+                        // its place.
+                        let image = crop(shot.filter(|_| !node.clipped)?, &node.frame);
+                        let saved = image.and_then(|image| match image.width() * image.height() {
+                            0 => Ok(false),
+                            _ => save_png(&image, &path).map(|()| true),
+                        });
+                        match saved {
+                            Ok(saved) => saved.then(|| Saved::new(SavedKind::Shot, folders.out, &path).path),
+                            Err(problem) => {
+                                self.warnings.push(problem.message);
+                                None
+                            }
+                        }
+                    };
+                    let change = NodeChange {
+                        node: changes::name(after),
+                        change: ChangeKind::State,
+                        states: states
+                            .into_iter()
+                            .map(|(state, from, to)| StateChange {
+                                state: state.name().into(),
+                                from,
+                                to,
+                                failed_step: None,
+                            })
+                            .collect(),
+                        before: save(last.shot.as_ref(), before, "before"),
+                        after: save(shot, after, "after"),
+                    };
+                    (Some(key), change)
+                }
+                Difference::Added(node) => (None, came_or_went(node, ChangeKind::Added)),
+                Difference::Removed(node) => (None, came_or_went(node, ChangeKind::Removed)),
+            };
+            self.changes.push((last.index, key, change));
+        }
+    }
+
+    /// Marks the change a state check at step `index` failed on.
+    pub fn failed(&mut self, pair: Pair, index: usize) {
+        self.failed.push((pair, index));
+    }
+
+    /// Notes what the last step changed, from the app as the test leaves it,
+    /// and puts every step's changes in its report.
+    pub fn finish(mut self, client: &Client, folders: Folders, steps: &mut [StepReport], warnings: &mut Vec<String>) {
+        if !self.list.is_empty() {
+            let tree = client.tree().ok().map(|answer| answer.tree());
+            let shot = tree.as_ref().and_then(|_| client.shot().ok());
+            self.note(tree.as_ref(), shot.as_ref(), folders);
+        }
+        for (pair, index) in &self.failed {
+            let states = self
+                .changes
+                .iter_mut()
+                .filter(|(step, key, _)| *step == pair.step && key.as_ref() == Some(&pair.node))
+                .flat_map(|(.., change)| &mut change.states);
+            for state in states.filter(|state| state.state == pair.state.name()) {
+                state.failed_step = Some(*index);
+            }
+        }
+        for (index, _, change) in self.changes {
+            if let Some(step) = steps.iter_mut().find(|step| step.index == index) {
+                step.changes.push(change);
+            }
+        }
+        warnings.append(&mut self.warnings);
     }
 
     /// The latest step whose tree from before it had `target`'s node with
@@ -108,7 +224,7 @@ enum Judgement {
     /// The tree holds it but a person couldn't see it: the node is out of
     /// view, or its area looks the same as before the step that changed it
     /// (the two crops, before and now).
-    Unseen { reason: String, crops: Option<(RgbaImage, RgbaImage)> },
+    Unseen { reason: String, crops: Option<(RgbaImage, RgbaImage)>, pair: Option<Pair> },
 }
 
 /// What a state `expect` or `wait for` did: the crops it saved when it
@@ -118,6 +234,8 @@ pub struct Judged {
     pub saved: Vec<(SavedKind, PathBuf)>,
     pub problem: Option<Problem>,
     pub tree_only: bool,
+    /// The change the check failed on, when the tree held the state.
+    pub pair: Option<Pair>,
 }
 
 /// Checks `check`, a state an `is` checks ([`Check::tree_state`]), once.
@@ -165,19 +283,19 @@ fn judged(judgement: Judgement, waited: Option<u64>, out: &Path, name: &str) -> 
             })),
             ..Judged::default()
         },
-        Judgement::Unseen { reason, crops } => {
+        Judgement::Unseen { reason, crops, pair } => {
             let mut saved = Vec::new();
             let mut problem = Problem::failure(after(reason));
             if let Some((before, now)) = crops {
                 for (image, part) in [(before, "before"), (now, "after")] {
                     let path = out.join(format!("{name}-{part}.png"));
-                    match image.save_with_format(&path, image::ImageFormat::Png) {
+                    match save_png(&image, &path) {
                         Ok(()) => saved.push((SavedKind::Shot, path)),
-                        Err(error) => problem = Problem::error(format!("writing {}: {error}", path.display())),
+                        Err(error) => problem = error,
                     }
                 }
             }
-            Judged { saved, problem: Some(problem), tree_only: false }
+            Judged { saved, problem: Some(problem), tree_only: false, pair }
         }
     }
 }
@@ -201,8 +319,10 @@ fn judge(client: &Client, befores: &Befores, check: &Check) -> Result<Judgement,
         return tree_only;
     };
     let said = format!("{} in the tree", check.describe());
+    let pair = || changes::key_of(&tree, node).map(|key| Pair { step: before.index, node: key, state });
     if !check::shows(&tree, node) {
-        return Ok(Judgement::Unseen { reason: format!("{said}, but it's out of view"), crops: None });
+        let reason = format!("{said}, but it's out of view");
+        return Ok(Judgement::Unseen { reason, crops: None, pair: pair() });
     }
     let now = match client.shot() {
         Ok(now) => now,
@@ -216,7 +336,18 @@ fn judge(client: &Client, befores: &Befores, check: &Check) -> Result<Judgement,
     Ok(Judgement::Unseen {
         reason: format!("{said}, but its area looks the same as before `{}` ({})", before.step, before.place),
         crops: Some((then, now)),
+        pair: pair(),
     })
+}
+
+fn came_or_went(node: &Node, change: ChangeKind) -> NodeChange {
+    NodeChange { node: changes::name(node), change, states: Vec::new(), before: None, after: None }
+}
+
+fn save_png(image: &RgbaImage, path: &Path) -> Result<(), Problem> {
+    image
+        .save_with_format(path, image::ImageFormat::Png)
+        .map_err(|error| Problem::error(format!("writing {}: {error}", path.display())))
 }
 
 /// The pixels of a shot that `frame` (points) covers, any part of one
@@ -267,7 +398,7 @@ mod tests {
     }
 
     fn before(tree: Option<Tree>) -> Before {
-        Before { step: "click \"row\"".into(), place: "line 1".into(), tree, shot: None }
+        Before { index: 1, step: "click \"row\"".into(), place: "line 1".into(), tree, shot: None }
     }
 
     #[test]
@@ -279,6 +410,7 @@ mod tests {
                 .enumerate()
                 .map(|(at, selected)| Before { place: format!("line {at}"), ..before(Some(tree(selected, 1))) })
                 .collect(),
+            ..Befores::default()
         };
         let (found, node) = befores.change(&target, NodeState::Selected, Some(true)).unwrap();
         assert_eq!((found.place.as_str(), node.selected), ("line 0", Some(false)));
@@ -288,14 +420,14 @@ mod tests {
     #[test]
     fn nothing_to_compare_when_the_state_was_there_from_the_start_or_the_node_was_not() {
         let target = Target::Id("row".into());
-        let had = Befores { list: [before(Some(tree(Some(true), 1)))].into() };
+        let had = Befores { list: [before(Some(tree(Some(true), 1)))].into(), ..Befores::default() };
         assert!(had.change(&target, NodeState::Selected, Some(true)).is_none());
         for list in [[before(Some(tree(Some(false), 0)))], [before(Some(tree(Some(false), 2)))], [before(None)]] {
-            let befores = Befores { list: list.into() };
+            let befores = Befores { list: list.into(), ..Befores::default() };
             assert!(befores.change(&target, NodeState::Selected, Some(true)).is_none());
         }
         // A node that came into the tree with the state: the app gave it none before.
-        let came = Befores { list: [before(Some(tree(None, 1)))].into() };
+        let came = Befores { list: [before(Some(tree(None, 1)))].into(), ..Befores::default() };
         assert!(came.change(&target, NodeState::Selected, Some(true)).is_some());
     }
 

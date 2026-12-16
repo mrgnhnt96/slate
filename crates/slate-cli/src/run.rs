@@ -34,7 +34,7 @@ use crate::remote;
 use crate::report::{
     Code, Exit, Format, Problem, Reporter, Run, Saved, SavedKind, Status, StepReport, TestReport, millis,
 };
-use crate::tell::{self, Befores, Judged};
+use crate::tell::{self, Befores, Folders, Judged};
 use crate::values::{self, Done, Scope, Value as Held};
 use crate::visual::{self, Baselines};
 
@@ -751,6 +751,14 @@ pub fn play<W: Write>(
             }
             let stopped = player.around(around, refused.is_none());
             paused = player.paused;
+            if let Some(befores) = player.befores.take() {
+                let folders = Folders { dir, out };
+                befores.finish(client, folders, &mut player.report.steps, &mut player.report.warnings);
+                // A node can be named by a value the test keeps secret.
+                for change in player.report.steps.iter_mut().flat_map(|step| &mut step.changes) {
+                    change.node = player.scope.masked(&change.node);
+                }
+            }
             if stopped {
                 report.status = Status::Skipped;
                 report.warnings.push("stopped by the debugger".into());
@@ -1514,7 +1522,7 @@ impl<W: Write> Player<'_, '_, W> {
             }
             (None, Item::Step(step)) => {
                 let step = capped(&sent(step, self.path()), left);
-                self.before(&step, line);
+                self.before(&step, line, index);
                 let name = format!("step-{index}");
                 let judged = match (&step, &self.befores) {
                     (Step::Expect(check), Some(befores)) if check.tree_state().is_some() => {
@@ -1526,7 +1534,10 @@ impl<W: Write> Player<'_, '_, W> {
                     _ => None,
                 };
                 match judged {
-                    Some(Judged { saved, problem, tree_only }) => {
+                    Some(Judged { saved, problem, tree_only, pair }) => {
+                        if let (Some(befores), Some(pair)) = (&mut self.befores, pair) {
+                            befores.failed(pair, index);
+                        }
                         if tree_only {
                             described = format!("{described} → tree only");
                         }
@@ -1567,7 +1578,7 @@ impl<W: Write> Player<'_, '_, W> {
                     }
                     Ok(Done::Play(step, shown)) => {
                         described = format!("{described} → {shown}");
-                        self.before(&step, line);
+                        self.before(&step, line, index);
                         remote::play_step(client, info, &step, dir)
                     }
                     Ok(Done::Save { name, contents, shown }) => {
@@ -1623,13 +1634,14 @@ impl<W: Write> Player<'_, '_, W> {
 impl<W: Write> Player<'_, '_, W> {
     /// Keeps the app as it is just before `step`, when it acts and the test
     /// checks a state ([`Befores::take`]).
-    fn before(&mut self, step: &Step, line: &Line) {
+    fn before(&mut self, step: &Step, line: &Line, index: usize) {
         if !step.acts() {
             return;
         }
         let place = self.place(line.line);
         if let Some(befores) = &mut self.befores {
-            befores.take(self.client, self.info, step, place);
+            let folders = Folders { dir: self.dir, out: self.out };
+            befores.take(self.client, self.info, step, place, index, folders);
         }
     }
 }
@@ -2286,8 +2298,8 @@ pub(crate) fn server_ready(test: &Test) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::fake::{self, Fake, Reply};
+    use crate::report::{ChangeKind, Saved, SavedKind, StateChange};
     use crate::report::{Format, Kind};
-    use crate::report::{Saved, SavedKind};
     use image::RgbaImage;
     use serde_json::json;
 
@@ -2627,6 +2639,13 @@ mod tests {
         let (report, _out, _) = played(&drawn, &test(steps), Shots::Never);
         assert_eq!(report.status, Status::Passed, "{:?}", report.problem);
         assert_eq!(report.steps[1].step, "expect \"row\" is selected");
+        let changed = &report.steps[0].changes[0];
+        assert_eq!(changed.states[0].failed_step, None);
+        for (path, part) in [(&changed.before, "before"), (&changed.after, "after")] {
+            let path = path.as_deref().unwrap();
+            assert!(path.ends_with(&format!("step-1-change-1-{part}.png")), "{path}");
+            assert!(_out.path().join(path).is_file(), "{path}");
+        }
         let lines = drawn.lines();
         let click = lines.iter().position(|line| line.contains("\"click\"")).unwrap();
         assert_eq!(
@@ -2644,6 +2663,13 @@ mod tests {
         );
         let saved: Vec<&str> = report.steps[1].saved.iter().map(|saved| saved.path.as_str()).collect();
         assert_eq!(saved, ["step-2-before.png", "step-2-after.png"]);
+        let changed = &report.steps[0].changes[0];
+        assert_eq!((changed.node.as_str(), changed.change), ("#row", ChangeKind::State));
+        assert_eq!(
+            changed.states,
+            [StateChange { state: "selected".into(), from: false, to: true, failed_step: Some(2) }]
+        );
+        assert!(report.steps[1].changes.is_empty());
     }
 
     #[test]

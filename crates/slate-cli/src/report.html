@@ -78,6 +78,13 @@ tr.skipped td.s { color: var(--muted); }
 a { color: var(--accent); }
 .warn { color: var(--error); font-size: 12px; margin-top: 8px; }
 .files { font-size: 12px; margin-top: 4px; }
+.changes { margin-top: 4px; font-size: 12px; color: var(--muted); }
+.change { width: fit-content; margin-top: 4px; padding: 2px 6px; border-left: 2px solid var(--line); }
+.change.failed { border-left-color: var(--fail); outline: 2px solid var(--fail); border-radius: 4px; }
+.change b { color: var(--text); font-weight: 600; }
+.pair { display: flex; gap: 8px; align-items: flex-end; margin-top: 4px; }
+.change figure { margin: 0; text-align: center; font-family: -apple-system, sans-serif; font-size: 11px; }
+.change img { display: block; max-width: 160px; max-height: 120px; min-width: 16px; border: 1px solid var(--line); border-radius: 4px; background: var(--code); }
 kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; color: var(--muted); }
 </style>
 </head>
@@ -162,6 +169,36 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line); 
     return at + "step " + step.index + " (" + step.step + ")";
   }
 
+  function stateText(state) {
+    return state.state + " " + state.from + " → " + state.to;
+  }
+
+  function crop(path, part) {
+    return path && el("figure", {}, el("a", { href: href(path), target: "_blank" },
+      el("img", { src: href(path), alt: part, loading: "lazy" })), el("figcaption", {}, part));
+  }
+
+  // The states a step changed, with the node before and after side by side,
+  // then the nodes that came and went.
+  function changes(step) {
+    const all = step.changes || [];
+    if (all.length === 0) return null;
+    const rows = all.filter(c => c.change === "state").map(c => {
+      const failed = c.states.filter(s => s.failed_step);
+      return el("div", { class: "change" + (failed.length ? " failed" : "") },
+        el("span", {}, el("b", {}, c.node), " ", c.states.map(stateText).join(", "),
+          failed.length > 0 && " · failed at step " + failed.map(s => s.failed_step).join(", ")),
+        (c.before || c.after) && el("div", { class: "pair" }, crop(c.before, "before"), crop(c.after, "after")));
+    });
+    const nodes = ["added", "removed"].map(kind => {
+      const names = all.filter(c => c.change === kind).map(c => c.node);
+      if (names.length === 0) return null;
+      const more = names.length > 8 ? " and " + (names.length - 8) + " more" : "";
+      return el("div", { class: "change" }, kind + ": " + names.slice(0, 8).join(", ") + more);
+    });
+    return el("div", { class: "changes" }, rows, nodes);
+  }
+
   function stepRow(test, step) {
     const source = step.line ? (test.file ? test.file + ":" : "line ") + step.line : "";
     const pictures = (step.saved || []).filter(s => s.kind === "shot");
@@ -170,7 +207,8 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line); 
       step.problem && step.index !== test.failed_step &&
         el("div", { class: "step-problem" }, step.problem.message),
       pictures.length > 0 && el("div", { class: "inline-media" }, pictures.map(s => media(s, true))),
-      files.length > 0 && el("div", { class: "files" }, files.map(s => [media(s, true), " "])));
+      files.length > 0 && el("div", { class: "files" }, files.map(s => [media(s, true), " "])),
+      changes(step));
     return el("tr", { class: step.status },
       el("td", { class: "i" }, step.index),
       el("td", {}, el("span", { class: "mark " + step.status, title: LABEL[step.status] }, MARK[step.status])),
@@ -201,7 +239,8 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line); 
       body);
     details.dataset.status = test.status;
     details.dataset.text = [test.name, test.file, test.app, test.problem && test.problem.message,
-      ...(test.steps || []).flatMap(s => [s.step, s.problem && s.problem.message])]
+      ...(test.steps || []).flatMap(s => [s.step, s.problem && s.problem.message,
+        ...(s.changes || []).flatMap(c => [c.node, ...(c.states || []).map(stateText)])])]
       .filter(Boolean).join("\n").toLowerCase();
     return details;
   }
