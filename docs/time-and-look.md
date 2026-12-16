@@ -63,7 +63,7 @@ slate drive --steps tests/ --out run-dark --appearance dark --time 2026-03-14T09
 slate connect --simulator com.example.app --as sim --locale de-DE --text-size 1.5
 ```
 
-- `slate connect` takes the flags, then the keys in `slate.toml`'s `[app]`. The app keeps the look it was launched with for as long as the connection lasts.
+- `slate connect` takes the flags, then the keys in the `[app]` of the nearest `slate.toml` in the current folder or above, or of the one `--config` names, a flag `slate connect` gains with these settings. It reads only these keys there. The app keeps the look it was launched with for as long as the connection lasts.
 - `slate drive --to` launches nothing, so the look is the connection's. Flags and keys there say what the run expects: when the app reports another value, the run stops before the first test, as [below](#when-the-app-cant-take-one) says.
 - Instances launched for one look are reused only by runs that ask for the same look. A run that asks for another launches its own.
 - `slate config` prints each setting and where it came from.
@@ -83,14 +83,14 @@ slate sends each setting the run sets as a launch value, by the same channel as 
 
 | Platform | Carried as |
 | --- | --- |
-| macOS (GPUI) | The process's environment, beside `SLATE=1`. `TZ` too. |
+| macOS (GPUI) | The process's environment, beside `SLATE_TOKEN`. `TZ` too. |
 | iOS simulator | `SIMCTL_CHILD_SLATE_…` on `xcrun simctl launch`. `SIMCTL_CHILD_TZ` too. |
 | iOS device | The `-e` object of `xcrun devicectl device process launch`. `TZ` too. |
-| Android | String extras on `am start`: `--es SLATE_TIME 2026-03-14T09:26:00`. No `TZ`: the app sets its zone itself. |
+| Android | String extras on `am start`: `--es SLATE_TIME 2026-03-14T09:26:00`. `adb shell` runs the command through the device's shell, where a word starting with `#` begins a comment, so slate quotes each extra's value for it: `--es SLATE_ACCENT '#1e88e5'`. No `TZ`: the app sets its zone itself. |
 
 A setting the run leaves alone isn't sent, and the app leaves it as the device has it.
 
-The app takes these values only when Slate is on for that launch: a GPUI app under `SLATE=1`, and a Flutter app whose [server turns on](protocol.md#when-the-server-turns-on), so always in a debug build, and in a profile or release build only when it was launched with a token. A Flutter release build launched any other way ignores them.
+The app takes these values only when Slate is on for that launch: a GPUI app launched under `SLATE=1` or with a launch token (so a window `--shown` takes them too), and a Flutter app whose [server turns on](protocol.md#when-the-server-turns-on), so always in a debug build, and in a profile or release build only when it was launched with a token. A Flutter release build launched any other way ignores them.
 
 On Android any app on the phone can launch another with extras. One that launches this app with a token and look values can make it show a wrong time or look for that launch, and nothing more: it gets no data, and the server still refuses every connection that doesn't come from `adb`.
 
@@ -104,13 +104,13 @@ The fixed time doesn't move. Every read of the clock gives the same time for the
 
 ## A GPUI app
 
-A GPUI app takes the settings through the `slate` crate, under `SLATE=1`. Slate applies three of them itself, and the app applies the three GPUI has no system setting for.
+A GPUI app takes the settings through the `slate` crate, when slate launched it: under `SLATE=1` or with a launch token. Slate applies three of them itself, and the app applies the three GPUI has no system setting for.
 
 | Setting | Who applies it, and how |
 | --- | --- |
 | `time` | The app reads the time with `slate::clock::now()`, a `SystemTime`: the fixed time under Slate, `SystemTime::now()` otherwise. |
 | `zone` | slate launches the app with `TZ`, so `chrono::Local` and anything else that asks the system for the local zone gets it. `slate::clock::zone()` gives its name, `Option<&'static str>`. |
-| `appearance` | Slate forces the app's appearance before the app's first window opens: `slate::application()` and `slate::hidden()` set it, as `App::set_window_appearance` does. `Window::appearance()` and `App::window_appearance()` report it, so an app that follows the system, such as one that calls gpui-kit's `Theme::sync_system_appearance`, follows it. |
+| `appearance` | Slate forces the app's appearance before the app's first window opens: `slate::application()` and `slate::hidden()` set it, as `App::set_window_appearance` does. An app that builds its `Application` without either doesn't take `appearance`. `Window::appearance()` and `App::window_appearance()` report it, so an app that follows the system, such as one that calls gpui-kit's `Theme::sync_system_appearance`, follows it. |
 | `accent` | The app, in a handler: `slate::look::on_accent(cx, \|accent, window, cx\| …)`, with the colour as `0xrrggbb`, a `u32` for `rgb()`. |
 | `text_size` | The app, in a handler: `slate::look::on_text_size(cx, \|scale, window, cx\| …)`, with the scale as an `f32`. |
 | `locale` | The app, in a handler: `slate::look::on_locale(cx, \|locale, window, cx\| …)`, with the tag as a `&str`. |
@@ -140,7 +140,7 @@ A view that shows the time reads it from the clock:
 let stamp = chrono::DateTime::<chrono::Local>::from(slate::clock::now()).format("%H:%M");
 ```
 
-`slate::look()` gives every setting this launch was given, each an `Option`, for an app that needs one elsewhere. Without `SLATE=1` every one is `None`, `slate::clock::now()` is the system time and no handler is called.
+`slate::look()` gives every setting this launch was given, each an `Option`, for an app that needs one elsewhere. When slate didn't launch the app every one is `None`, `slate::clock::now()` is the system time and no handler is called.
 
 ## A Flutter app
 
@@ -188,8 +188,8 @@ The app says what it took in a new `look` field of [`GET /info`](protocol.md#get
 
 | Field | What it is |
 | --- | --- |
-| `takes` | The settings this app can take: in a GPUI app `time`, `zone` and `appearance`, and each one it registered a handler for; in a Flutter app started with `SlateServer.runApp`, all but `accent`, `accent` when it said so, and `zone` only where the platform lets it set the zone. An app started with `SlateServer.start()` takes none. |
-| `set` | Each setting in effect now, as it was launched with it, in the form `slate.toml` takes. |
+| `takes` | The settings this app can take: in a GPUI app `time` and `zone`, `appearance` when the app was started through `slate::application()` or `slate::hidden()`, and each one it registered a handler for before `attach`; in a Flutter app started with `SlateServer.runApp`, all but `accent`, `accent` when it said so, and `zone` only where the platform lets it set the zone. An app started with `SlateServer.start()` takes none. |
+| `set` | Each setting the app applied, with the value it applied, in the form `slate.toml` takes. A value it was launched with but didn't apply isn't here. |
 
 An app built before this field reports no `look`, which counts as taking nothing. Adding it leaves the protocol at version `1`, as [Versions](protocol.md#versions) allows.
 
@@ -199,6 +199,7 @@ slate compares the settings the run sets with the app's `look` before the first 
 
 ```text
 slate: the app can't take accent: it registers no slate::look::on_accent handler
+slate: the app can't take appearance: it builds its Application without slate::application() or slate::hidden()
 slate: the app can't take zone: slate_flutter can't set the app's time zone on this Android device; leave zone out, and time still shows as set
 slate: the app can't take time, appearance: its server reports no look (slate_flutter 0.1.0); start it with SlateServer.runApp from a slate_flutter that has it
 slate: the app on "phone" runs with appearance light, and the run asks for dark: connect again with --appearance dark
