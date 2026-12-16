@@ -3,4 +3,5 @@
 library;
 
 export 'src/loading.dart' show SlateLoading;
+export 'src/look.dart' show SlateLook;
 export 'src/server.dart' show SlateServer;

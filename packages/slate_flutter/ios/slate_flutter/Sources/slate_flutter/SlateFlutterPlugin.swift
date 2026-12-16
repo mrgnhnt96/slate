@@ -2,7 +2,7 @@ import Flutter
 import UIKit
 
 /// Tells the Dart server which app it's in, for `GET /info`, and the token
-/// and port the computer launched it with.
+/// and port and look the computer launched it with.
 public class SlateFlutterPlugin: NSObject, FlutterPlugin, SlateHostApi {
   public static func register(with registrar: FlutterPluginRegistrar) {
     SlateHostApiSetup.setUp(binaryMessenger: registrar.messenger(), api: SlateFlutterPlugin())
@@ -30,6 +30,35 @@ public class SlateFlutterPlugin: NSObject, FlutterPlugin, SlateHostApi {
   /// Dart reads it from here because `Platform.environment` is empty on iOS.
   func launchPort() throws -> String? {
     ProcessInfo.processInfo.environment["SLATE_PORT"]
+  }
+
+  /// The launch environment's `SLATE_*` look values, set the same way as the
+  /// token. slate launches the app with `TZ` too, so its zone is already
+  /// `SLATE_ZONE`; it's set again here, for a launch that left `TZ` out.
+  func launchSettings(completion: @escaping (Result<LaunchSettings, Error>) -> Void) {
+    let environment = ProcessInfo.processInfo.environment
+    let zone = environment["SLATE_ZONE"]
+    completion(
+      .success(
+        LaunchSettings(
+          time: environment["SLATE_TIME"],
+          zone: zone,
+          appearance: environment["SLATE_APPEARANCE"],
+          accent: environment["SLATE_ACCENT"],
+          textSize: environment["SLATE_TEXT_SIZE"],
+          locale: environment["SLATE_LOCALE"],
+          zoneSet: zone.map(setZone) ?? false
+        )))
+  }
+
+  /// Makes [name] the process's time zone, for Dart's local time (`TZ`) and
+  /// Foundation's. False when iOS doesn't know it.
+  private func setZone(_ name: String) -> Bool {
+    guard let zone = TimeZone(identifier: name) else { return false }
+    setenv("TZ", name, 1)
+    tzset()
+    NSTimeZone.default = zone
+    return true
   }
 
   /// The Flutter view's top left in its window, which fills the screen, in

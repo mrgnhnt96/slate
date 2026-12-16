@@ -251,6 +251,85 @@ data class AppInfo (
 }
 
 /**
+ * The look the computer launched the app with: each `SLATE_*` launch value
+ * of docs/time-and-look.md, as the string slate sent, or null when it sent
+ * none.
+ *
+ * Generated class from Pigeon that represents data sent in messages.
+ */
+data class LaunchSettings (
+  /** `SLATE_TIME`, such as `2026-03-14T09:26:00`. */
+  val time: String? = null,
+  /** `SLATE_ZONE`, an IANA name such as `Europe/Berlin`. */
+  val zone: String? = null,
+  /** `SLATE_APPEARANCE`: `light` or `dark`. */
+  val appearance: String? = null,
+  /** `SLATE_ACCENT`, such as `#1e88e5`. */
+  val accent: String? = null,
+  /** `SLATE_TEXT_SIZE`, such as `1.5`. */
+  val textSize: String? = null,
+  /** `SLATE_LOCALE`, a BCP 47 tag such as `de-DE`. */
+  val locale: String? = null,
+  /**
+   * Whether the process's time zone is now [zone], so `DateTime`'s local
+   * time is in it: iOS, slate launched it with `TZ` and the plugin set it
+   * again; Android, the plugin set `TZ` and Java's default zone. False
+   * when there's no [zone] or the device doesn't know it.
+   */
+  val zoneSet: Boolean
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): LaunchSettings {
+      val time = pigeonVar_list[0] as String?
+      val zone = pigeonVar_list[1] as String?
+      val appearance = pigeonVar_list[2] as String?
+      val accent = pigeonVar_list[3] as String?
+      val textSize = pigeonVar_list[4] as String?
+      val locale = pigeonVar_list[5] as String?
+      val zoneSet = pigeonVar_list[6] as Boolean
+      return LaunchSettings(time, zone, appearance, accent, textSize, locale, zoneSet)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      time,
+      zone,
+      appearance,
+      accent,
+      textSize,
+      locale,
+      zoneSet,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as LaunchSettings
+    return MessagesPigeonUtils.deepEquals(this.time, other.time) && MessagesPigeonUtils.deepEquals(this.zone, other.zone) && MessagesPigeonUtils.deepEquals(this.appearance, other.appearance) && MessagesPigeonUtils.deepEquals(this.accent, other.accent) && MessagesPigeonUtils.deepEquals(this.textSize, other.textSize) && MessagesPigeonUtils.deepEquals(this.locale, other.locale) && MessagesPigeonUtils.deepEquals(this.zoneSet, other.zoneSet)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.time)
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.zone)
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.appearance)
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.accent)
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.textSize)
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.locale)
+    result = 31 * result + MessagesPigeonUtils.deepHash(this.zoneSet)
+    return result
+  }
+  override fun toString(): String {
+    return "LaunchSettings(time=$time, zone=$zone, appearance=$appearance, accent=$accent, textSize=$textSize, locale=$locale, zoneSet=$zoneSet)"
+  }
+}
+
+/**
  * Where the Flutter view's top left is on the screen, in physical pixels.
  *
  * Generated class from Pigeon that represents data sent in messages.
@@ -392,10 +471,15 @@ private open class MessagesPigeonCodec : StandardMessageCodec() {
       }
       130.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          ViewOrigin.fromList(it)
+          LaunchSettings.fromList(it)
         }
       }
       131.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          ViewOrigin.fromList(it)
+        }
+      }
+      132.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
           PermissionReading.fromList(it)
         }
@@ -409,12 +493,16 @@ private open class MessagesPigeonCodec : StandardMessageCodec() {
         stream.write(129)
         writeValue(stream, value.toList())
       }
-      is ViewOrigin -> {
+      is LaunchSettings -> {
         stream.write(130)
         writeValue(stream, value.toList())
       }
-      is PermissionReading -> {
+      is ViewOrigin -> {
         stream.write(131)
+        writeValue(stream, value.toList())
+      }
+      is PermissionReading -> {
+        stream.write(132)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -440,6 +528,16 @@ interface SlateHostApi {
    * it's empty on iOS. Android serves on a Unix socket and answers null.
    */
   fun launchPort(): String?
+  /**
+   * The look the computer launched the app with: iOS's launch environment
+   * `SLATE_TIME`, `SLATE_ZONE`, `SLATE_APPEARANCE`, `SLATE_ACCENT`,
+   * `SLATE_TEXT_SIZE` and `SLATE_LOCALE`, or Android's launch intent string
+   * extras of the same names, read with the token and taken out of the
+   * intent. Before answering it sets the process's time zone to
+   * `SLATE_ZONE`, so read the time after it. On Android it answers once an
+   * activity has attached, as [launchToken] does.
+   */
+  fun launchSettings(callback: (Result<LaunchSettings>) -> Unit)
   /**
    * Where the app's Flutter view is on the screen, so a tap the OS sends
    * lands where a node is. Android: the FlutterView's place on the screen.
@@ -514,6 +612,24 @@ interface SlateHostApi {
               MessagesPigeonUtils.wrapError(exception)
             }
             reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.slate_flutter.SlateHostApi.launchSettings$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            api.launchSettings{ result: Result<LaunchSettings> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(MessagesPigeonUtils.wrapError(error))
+              } else {
+                val data = result.getOrNull()
+                reply.reply(MessagesPigeonUtils.wrapResult(data))
+              }
+            }
           }
         } else {
           channel.setMessageHandler(null)

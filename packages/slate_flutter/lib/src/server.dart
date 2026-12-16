@@ -2,11 +2,15 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter/widgets.dart' as widgets show runApp;
 
+import 'dispatcher.dart';
 import 'driver.dart';
 import 'handler.dart';
+import 'look.dart';
 import 'messages.g.dart';
 import 'peer.dart';
 import 'permissions.dart';
@@ -26,6 +30,8 @@ abstract final class SlateServer {
   static ServerSocket? _socket;
   static SlateDriver? _driver;
   static Future<void>? _starting;
+  static SlateLook _look = SlateLook.none;
+  static LookReport _report = LookReport.nothing;
 
   /// Whether this is a debug build, which serves without a launch token.
   /// Profile and release builds serve only when launched with one.
@@ -40,6 +46,110 @@ abstract final class SlateServer {
   /// The server, while it serves.
   @visibleForTesting
   static HttpServer? get server => _server;
+
+  /// The time and look this launch was given, each null when it wasn't:
+  /// always [SlateLook.none] in an app that doesn't start with [runApp].
+  static SlateLook get look => _look;
+
+  /// What `GET /info` says the app takes.
+  @visibleForTesting
+  static LookReport get report => _report;
+
+  /// Runs [app] as Flutter's `runApp` does, in the time and look the
+  /// computer launched it with, and turns the server on as [start] does.
+  /// Call it in `main` in place of `runApp`, before anything else makes the
+  /// binding: it makes its own, whose platform dispatcher has the launch's
+  /// appearance, text size and locale in place of the device's, and runs
+  /// the app in a zone whose `clock` from `package:clock` stays on the
+  /// launch's time. Pass [accent] true when the app colours itself from
+  /// [look]'s accent, so slate knows it takes one.
+  ///
+  /// The look is taken only when the server turns on: always in a debug
+  /// build, and in a profile or release build only when launched with a
+  /// token. Otherwise, or when a binding was made before it, it runs the
+  /// app as `runApp` does and takes none. See docs/time-and-look.md in the
+  /// slate repository.
+  static Future<void> runApp(Widget app, {bool accent = false}) async {
+    if (_bindingMade()) {
+      _say('takes no look: the binding was made before SlateServer.runApp');
+      unawaited(start());
+      widgets.runApp(app);
+      return;
+    }
+    DateTime? fixed;
+    final outside = clock;
+    // The binding is made in the zone, so the callbacks it hands the engine
+    // (frames, gestures, platform messages) run in it and read its clock.
+    return withClock(Clock(() => fixed ?? outside.now()), () async {
+      SlateBinding.make();
+      // Android answers once an activity attaches; an engine that never
+      // gets one still runs the app, without the look.
+      final launched = await _launchedLook().timeout(
+        lookWait,
+        onTimeout: () {
+          _say('takes no look: the platform didn\'t give it within ${lookWait.inSeconds} s');
+          return null;
+        },
+      );
+      if (launched != null) {
+        final (look, report) = takeLook(launched, SlateBinding.dispatcher, accent: accent, platform: platform);
+        fixed = look.time;
+        _look = look;
+        _report = report;
+        _notify();
+      }
+      unawaited(start());
+      widgets.runApp(app);
+    });
+  }
+
+  /// Whether the app already has a binding: `WidgetsBinding.instance`
+  /// throws until one is made.
+  static bool _bindingMade() {
+    try {
+      WidgetsBinding.instance;
+      return true;
+    } on Object {
+      return false;
+    }
+  }
+
+  /// How long [runApp] waits for the launch's look before it runs the app
+  /// without it.
+  static const Duration lookWait = Duration(seconds: 5);
+
+  /// The platform the app runs on, whose plugin can set the time zone.
+  @visibleForTesting
+  static String platform = Platform.operatingSystem;
+
+  /// The launch's settings when the server turns on, or null when it
+  /// doesn't or the platform side can't say.
+  static Future<LaunchedLook?> _launchedLook() async {
+    try {
+      if (servePlan(debug: debugBuild, launched: await _launchToken()) == null) return null;
+    } on NotServing {
+      return null;
+    }
+    try {
+      final launched = LaunchedLook.read(await host.launchSettings());
+      for (final reason in launched.refused) {
+        _say('not taking $reason');
+      }
+      return launched;
+    } catch (error) {
+      _say('takes no look: $error');
+      return null;
+    }
+  }
+
+  /// Tells whatever listens that the look the binding sees changed.
+  static void _notify() {
+    final binding = WidgetsBinding.instance;
+    binding
+      ..handlePlatformBrightnessChanged()
+      ..handleTextScaleFactorChanged()
+      ..handleLocaleChanged();
+  }
 
   /// Turns the server on: always in a debug build, and in a profile or
   /// release build only when the computer launched the app with a token.
@@ -73,7 +183,13 @@ abstract final class SlateServer {
       final server = HttpServer.listenOn(Platform.isAndroid ? GuardedServerSocket(socket, fromAdb) : socket);
       final driver = SlateDriver(origin: _viewOrigin)..start();
       server.listen(
-        SlateHandler(driver: driver, app: app, permissions: SlatePermissions(host), token: plan.token).call,
+        SlateHandler(
+          driver: driver,
+          app: app,
+          permissions: SlatePermissions(host),
+          token: plan.token,
+          look: _report,
+        ).call,
       );
       _socket = socket;
       _server = server;
@@ -132,6 +248,32 @@ abstract final class SlateServer {
     }
     throw const NotServing('ports $firstPort-${firstPort + portCount - 1} are in use');
   }
+}
+
+/// Puts [launched] in place on [dispatcher], and says what the app takes
+/// and what it set: every setting but the accent, which only an app that
+/// said so with [accent] takes, and the zone only where the plugin sets it.
+(SlateLook, LookReport) takeLook(
+  LaunchedLook launched,
+  SlatePlatformDispatcher dispatcher, {
+  required bool accent,
+  required String platform,
+}) {
+  final zone = platform == 'ios' || platform == 'android';
+  final takes = [
+    for (final key in lookSettings)
+      if ((key != 'accent' || accent) && (key != 'zone' || zone)) key,
+  ];
+  final look = launched.look;
+  dispatcher
+    ..brightness = look.appearance
+    ..textScale = look.textSize
+    ..preferredLocale = look.locale;
+  final set = {
+    for (final MapEntry(:key, :value) in launched.values.entries)
+      if (takes.contains(key)) key: value,
+  };
+  return (look, LookReport(takes: takes, set: set));
 }
 
 /// The token to serve with, and whether the app made it, or null when this

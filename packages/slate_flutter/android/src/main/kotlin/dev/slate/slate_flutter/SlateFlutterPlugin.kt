@@ -4,19 +4,26 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.system.ErrnoException
+import android.system.Os
 import android.view.View
 import android.view.ViewGroup
 import io.flutter.embedding.android.FlutterView
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
+import java.util.TimeZone
 
 /** The launch intent's string extra that carries the token. */
 private const val TOKEN_EXTRA = "SLATE_TOKEN"
 
+/** The launch intent's string extras that carry the look, as docs/time-and-look.md names them. */
+private val LOOK_EXTRAS =
+    listOf("SLATE_TIME", "SLATE_ZONE", "SLATE_APPEARANCE", "SLATE_ACCENT", "SLATE_TEXT_SIZE", "SLATE_LOCALE")
+
 /**
  * Tells the Dart server which app it's in, for `GET /info` and the socket's name, and the token
- * the computer launched it with.
+ * and look the computer launched it with.
  */
 class SlateFlutterPlugin :
     FlutterPlugin,
@@ -36,8 +43,25 @@ class SlateFlutterPlugin :
     private var read = false
     private var token: String? = null
 
-    /** `launchToken` calls that came before any activity attached. */
-    private val waiting = mutableListOf<(Result<String?>) -> Unit>()
+    /** The look extras the launch intent had, by name. */
+    private var look: Map<String, String> = emptyMap()
+
+    /** The look as Dart gets it, made once: making it sets the process's time zone. */
+    private val settings: LaunchSettings by lazy {
+        val zone = look["SLATE_ZONE"]
+        LaunchSettings(
+            time = look["SLATE_TIME"],
+            zone = zone,
+            appearance = look["SLATE_APPEARANCE"],
+            accent = look["SLATE_ACCENT"],
+            textSize = look["SLATE_TEXT_SIZE"],
+            locale = look["SLATE_LOCALE"],
+            zoneSet = zone != null && setZone(zone),
+        )
+    }
+
+    /** `launchToken` and `launchSettings` calls that came before any activity attached. */
+    private val waiting = mutableListOf<() -> Unit>()
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
@@ -48,13 +72,13 @@ class SlateFlutterPlugin :
         SlateHostApi.setUp(binding.binaryMessenger, null)
         context = null
         access.cancel()
-        answer(null)
+        answer(null, emptyMap())
     }
 
     /**
-     * Reads the token from the intent that launched the first activity, and takes it out of
-     * the intent so the app's own code never sees it. Intents that come later, through
-     * `onNewIntent` or another activity, never change it.
+     * Reads the token and look from the intent that launched the first activity, and takes them
+     * out of the intent so the app's own code never sees them. Intents that come later, through
+     * `onNewIntent` or another activity, never change them.
      */
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
         attach(binding)
@@ -62,7 +86,12 @@ class SlateFlutterPlugin :
         val intent = binding.activity.intent
         val launched = intent?.getStringExtra(TOKEN_EXTRA)
         intent?.removeExtra(TOKEN_EXTRA)
-        answer(launched)
+        val extras = mutableMapOf<String, String>()
+        for (name in LOOK_EXTRAS) {
+            intent?.getStringExtra(name)?.let { extras[name] = it }
+            intent?.removeExtra(name)
+        }
+        answer(launched, extras)
     }
 
     /** A request asked before a config change is answered to the activity that comes after it. */
@@ -125,17 +154,43 @@ class SlateFlutterPlugin :
     }
 
     override fun launchToken(callback: (Result<String?>) -> Unit) {
-        if (read) callback(Result.success(token)) else waiting.add(callback)
+        whenRead { callback(Result.success(token)) }
     }
 
-    /** Settles the token, once, and answers everyone waiting for it. */
-    private fun answer(launched: String?) {
+    override fun launchSettings(callback: (Result<LaunchSettings>) -> Unit) {
+        whenRead { callback(runCatching { settings }) }
+    }
+
+    /** Runs [then] once the launch intent has been read: now, or when the first activity attaches. */
+    private fun whenRead(then: () -> Unit) {
+        if (read) then() else waiting.add(then)
+    }
+
+    /** Settles the token and look, once, and answers everyone waiting for them. */
+    private fun answer(launched: String?, extras: Map<String, String>) {
         if (!read) {
             read = true
             token = launched
+            look = extras
         }
-        waiting.forEach { it(Result.success(token)) }
+        waiting.forEach { it() }
         waiting.clear()
+    }
+
+    /**
+     * Makes [name] the process's time zone: `TZ`, which bionic's `localtime_r`, and so Dart's
+     * local time, reads afresh on each call, and Java's default zone. False when the device's
+     * time zone database doesn't know it or `TZ` can't be set.
+     */
+    private fun setZone(name: String): Boolean {
+        if (name !in TimeZone.getAvailableIDs()) return false
+        try {
+            Os.setenv("TZ", name, true)
+        } catch (error: ErrnoException) {
+            return false
+        }
+        TimeZone.setDefault(TimeZone.getTimeZone(name))
+        return true
     }
 
     /** Android serves on a Unix socket named for the package, so no port is ever asked for. */

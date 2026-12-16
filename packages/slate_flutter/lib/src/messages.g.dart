@@ -146,6 +146,93 @@ class AppInfo {
   }
 }
 
+/// The look the computer launched the app with: each `SLATE_*` launch value
+/// of docs/time-and-look.md, as the string slate sent, or null when it sent
+/// none.
+class LaunchSettings {
+  LaunchSettings({
+    this.time,
+    this.zone,
+    this.appearance,
+    this.accent,
+    this.textSize,
+    this.locale,
+    required this.zoneSet,
+  });
+
+  /// `SLATE_TIME`, such as `2026-03-14T09:26:00`.
+  String? time;
+
+  /// `SLATE_ZONE`, an IANA name such as `Europe/Berlin`.
+  String? zone;
+
+  /// `SLATE_APPEARANCE`: `light` or `dark`.
+  String? appearance;
+
+  /// `SLATE_ACCENT`, such as `#1e88e5`.
+  String? accent;
+
+  /// `SLATE_TEXT_SIZE`, such as `1.5`.
+  String? textSize;
+
+  /// `SLATE_LOCALE`, a BCP 47 tag such as `de-DE`.
+  String? locale;
+
+  /// Whether the process's time zone is now [zone], so `DateTime`'s local
+  /// time is in it: iOS, slate launched it with `TZ` and the plugin set it
+  /// again; Android, the plugin set `TZ` and Java's default zone. False
+  /// when there's no [zone] or the device doesn't know it.
+  bool zoneSet;
+
+  List<Object?> _toList() {
+    return <Object?>[time, zone, appearance, accent, textSize, locale, zoneSet];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static LaunchSettings decode(Object result) {
+    result as List<Object?>;
+    return LaunchSettings(
+      time: result[0] as String?,
+      zone: result[1] as String?,
+      appearance: result[2] as String?,
+      accent: result[3] as String?,
+      textSize: result[4] as String?,
+      locale: result[5] as String?,
+      zoneSet: result[6]! as bool,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! LaunchSettings || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(time, other.time) &&
+        _deepEquals(zone, other.zone) &&
+        _deepEquals(appearance, other.appearance) &&
+        _deepEquals(accent, other.accent) &&
+        _deepEquals(textSize, other.textSize) &&
+        _deepEquals(locale, other.locale) &&
+        _deepEquals(zoneSet, other.zoneSet);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'LaunchSettings(time: $time, zone: $zone, appearance: $appearance, accent: $accent, textSize: $textSize, locale: $locale, zoneSet: $zoneSet)';
+  }
+}
+
 /// Where the Flutter view's top left is on the screen, in physical pixels.
 class ViewOrigin {
   ViewOrigin({required this.x, required this.y});
@@ -286,11 +373,14 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is AppInfo) {
       buffer.putUint8(129);
       writeValue(buffer, value.encode());
-    } else if (value is ViewOrigin) {
+    } else if (value is LaunchSettings) {
       buffer.putUint8(130);
       writeValue(buffer, value.encode());
-    } else if (value is PermissionReading) {
+    } else if (value is ViewOrigin) {
       buffer.putUint8(131);
+      writeValue(buffer, value.encode());
+    } else if (value is PermissionReading) {
+      buffer.putUint8(132);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -303,8 +393,10 @@ class _PigeonCodec extends StandardMessageCodec {
       case 129:
         return AppInfo.decode(readValue(buffer)!);
       case 130:
-        return ViewOrigin.decode(readValue(buffer)!);
+        return LaunchSettings.decode(readValue(buffer)!);
       case 131:
+        return ViewOrigin.decode(readValue(buffer)!);
+      case 132:
         return PermissionReading.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
@@ -385,6 +477,31 @@ class SlateHostApi {
       isNullValid: true,
     );
     return pigeonVar_replyValue as String?;
+  }
+
+  /// The look the computer launched the app with: iOS's launch environment
+  /// `SLATE_TIME`, `SLATE_ZONE`, `SLATE_APPEARANCE`, `SLATE_ACCENT`,
+  /// `SLATE_TEXT_SIZE` and `SLATE_LOCALE`, or Android's launch intent string
+  /// extras of the same names, read with the token and taken out of the
+  /// intent. Before answering it sets the process's time zone to
+  /// `SLATE_ZONE`, so read the time after it. On Android it answers once an
+  /// activity has attached, as [launchToken] does.
+  Future<LaunchSettings> launchSettings() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.slate_flutter.SlateHostApi.launchSettings$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as LaunchSettings;
   }
 
   /// Where the app's Flutter view is on the screen, so a tap the OS sends
