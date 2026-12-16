@@ -1,4 +1,4 @@
-import 'dart:ui' show SemanticsRole;
+import 'dart:ui' show SemanticsRole, SemanticsValidationResult;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -130,6 +130,40 @@ void main() {
     expect((await json('volume'))['actions'], containsAll(['increase', 'decrease']));
     expect((await json('items'))['role'], 'List');
     expect(await json('note'), allOf(containsPair('role', 'Label'), containsPair('label', 'Just text')));
+    driver.dispose();
+  });
+
+  testWidgets('a node gives the states its semantics set, and leaves out the rest', (tester) async {
+    final driver = await drive(
+      tester,
+      Column(
+        children: [
+          Semantics(identifier: 'inbox', selected: true, child: const Text('Inbox')),
+          Semantics(identifier: 'sent', selected: false, child: const Text('Sent')),
+          Semantics(identifier: 'more', expanded: false, child: const Text('More')),
+          Semantics(
+            identifier: 'email',
+            validationResult: SemanticsValidationResult.invalid,
+            child: const Text('Email'),
+          ),
+          Semantics(identifier: 'name', validationResult: SemanticsValidationResult.valid, child: const Text('Name')),
+          Semantics(identifier: 'note', child: const Text('Just text')),
+        ],
+      ),
+    );
+
+    Future<Map<String, Object?>> json(String id) async => (await node(driver, id)).toJson();
+
+    expect(await json('inbox'), containsPair('selected', true));
+    expect(await json('sent'), containsPair('selected', false));
+    expect(await json('more'), containsPair('expanded', false));
+    expect(await json('email'), containsPair('invalid', true));
+    expect(await json('name'), containsPair('invalid', false));
+    final note = await json('note');
+    for (final state in ['selected', 'checked', 'expanded', 'busy', 'invalid', 'current']) {
+      expect(note, isNot(contains(state)), reason: state);
+    }
+    expect(note, allOf(containsPair('enabled', true), containsPair('focused', false)));
     driver.dispose();
   });
 

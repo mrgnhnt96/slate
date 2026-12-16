@@ -166,6 +166,7 @@ impl Hello {
                     .role(Role::ListItem)
                     .aria_label(format!("Row {}", row + 1))
                     .accessibility_id(format!("row-{}", row + 1))
+                    .aria_selected(selected)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected = row;
                         cx.notify();

@@ -2217,4 +2217,22 @@ let g = user.age ?? 1 + 1"#,
         assert!(said[0].as_deref().unwrap().contains("x *** y"), "{said:?}");
         assert!(!said[0].as_deref().unwrap().contains("hunter2"));
     }
+
+    #[test]
+    fn a_node_gives_each_state_as_on_or_off() {
+        let row = Node {
+            role: "Row".into(),
+            enabled: false,
+            selected: Some(true),
+            busy: Some(false),
+            current: Some(true),
+            ..Node::default()
+        };
+        let on = |name: &str| match node_field(&row, name) {
+            Ok(Value::Bool(on)) => on,
+            other => panic!("{name}: {other:?}"),
+        };
+        assert!(on("selected") && on("disabled") && on("current"));
+        assert!(!on("busy") && !on("invalid") && !on("expanded") && !on("checked") && !on("focused") && !on("enabled"));
+    }
 }

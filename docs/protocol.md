@@ -171,7 +171,7 @@ The protocol has no TLS. The bytes stay on the device's loopback, the Mac's loop
 
 ## Nodes
 
-A node is one element of the app's accessibility tree, in the shape `crates/slate/src/tree.rs` already writes for a `tree` step, so a test reads a Flutter tree and a GPUI tree the same way. Fields that are absent mean "no" or "none": a node with no `selected` isn't selected.
+A node is one element of the app's accessibility tree, in the shape `crates/slate/src/tree.rs` already writes for a `tree` step, so a test reads a Flutter tree and a GPUI tree the same way. Fields that are absent mean "no" or "none", except a state: a node with no `selected` is something the app gave no selected state, so neither `is selected` nor `is not selected` holds for it.
 
 ```json
 {
@@ -196,9 +196,12 @@ A node is one element of the app's accessibility tree, in the shape `crates/slat
 | `label` | string, optional | Its text. | `.aria_label(...)` | `label` |
 | `value` | string, optional | What it holds: a text field's text, a slider's value. | AX value | `value`; absent for an obscured text field |
 | `hint` | string, optional | What happens when it's used. | Never | `hint` |
-| `checked` | boolean, optional | Whether a checkbox, switch, radio button or tab is on. | AX value | `isChecked`, or `isToggled` for a switch |
-| `selected` | boolean, optional | Whether it's the selected item in a list, tab bar or table. | Not read yet | `isSelected` |
-| `expanded` | boolean, optional | Whether a disclosure, menu or tree row is open. | Not read yet | `isExpanded` |
+| `selected` | boolean, optional | Whether it's the selected item in a list, tab bar or table. | `.aria_selected(...)`, from GPUI's record; AX selected for a row or tab it doesn't pair | `isSelected` |
+| `checked` | boolean, optional | Whether a checkbox, switch or radio button is on. Absent for a mixed one. | `.aria_toggled(...)`, from GPUI's record; AX value where it doesn't pair | `isChecked`, or `isToggled` for a switch |
+| `expanded` | boolean, optional | Whether a disclosure, menu or tree row is open. | `.aria_expanded(...)`, from GPUI's record | `isExpanded` |
+| `busy` | boolean, optional | Whether it's loading or working. | Never: GPUI has no way to set it | Never: Flutter has no busy flag |
+| `invalid` | boolean, optional | Whether a field's value fails its validation. | Never: GPUI has no way to set it | `validationResult` |
+| `current` | boolean, optional | Whether it's the one you're on: the page, step or place in a set. | Never: GPUI has no way to set it | Never: Flutter has no current flag |
 | `hidden` | boolean, optional | In the tree but not drawn: offstage, or left out of what a screen reader reads. Written only when true. | Not read yet | `isHidden` |
 | `clipped` | boolean, optional | Its middle is out of view: outside the window, or scrolled out of a scroll area it's in. Written only when true. | Computed | Computed, the same way |
 | `frame` | object | Where it is: `x`, `y`, `width`, `height` in points from the window's top left. | Window points | Logical pixels in the `FlutterView` |
@@ -222,7 +225,11 @@ The node actions, and the Flutter `SemanticsAction` each comes from:
 | `show` | `showOnScreen` | Scrolls its ancestors until it's in view. |
 | `increase`, `decrease` | `increase`, `decrease` | Moves a slider or stepper one step. |
 
-`tree.rs` has every field here except `hint`, and the actions other than `press` and `focus`; those, and `mac_role` becoming optional, come with the servers. The Mac reader doesn't fill `selected`, `expanded` or `hidden` yet. The `rev` and `window` of a tree response wrap the existing `nodes`.
+`tree.rs` has every field here except `hint`, and the actions other than `press` and `focus`; those, and `mac_role` becoming optional, come with the servers. The Mac reader doesn't fill `hidden` yet.
+
+The states are `selected`, `checked`, `expanded`, `disabled` (the opposite of `enabled`), `focused`, `busy`, `invalid` and `current`. `is <state>`, selectors such as `row[selected]` and a node value's `.selected` take each of them. `enabled`, `disabled` and `focused` hold for every node. The others are written only for a node the app gave that state, true or false; `is <state>` and `is not <state>` both fail on a node without it, saying it isn't something that has it, and a selector's `[!busy]` matches it. A web view's nodes take `busy`, `invalid` and `current` from `aria-busy`, `aria-invalid` and `aria-current`; any value but `false` is on.
+
+On the Mac, GPUI's record (`Window::debug_a11y_tree_json`) says what the app set, so where a node pairs with it, `selected`, `checked` and `expanded` come from there and nothing else: macOS's accessibility API gives `selected` only for a row or tab and never `expanded`, and gives a tab's selected state as its value. A mixed toggle leaves `checked` out on both kinds of app. The `rev` and `window` of a tree response wrap the existing `nodes`.
 
 ### Flutter roles
 
