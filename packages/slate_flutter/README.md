@@ -104,6 +104,8 @@ final loading = SlateLoading('the inbox');
 loading.done();
 ```
 
+While the server serves, text cursors don't blink (`EditableText.debugDeterministicCursor`): on iOS a blinking cursor is an animation that never ends, and a steady one makes shots the same each time.
+
 A wait that runs out names it: `still busy after 5000 ms: the app is loading the inbox`. A mark is a list entry, so it's fine in builds that don't serve.
 
 ## Develop

@@ -127,6 +127,19 @@ void main() {
     driver.dispose();
   });
 
+  testWidgets('a focused field is idle, though an iOS cursor fades with a ticker', (tester) async {
+    final driver = await drive(
+      tester,
+      Semantics(identifier: 'name', child: const TextField(cursorOpacityAnimates: true)),
+    );
+    await driver.act({'focus': 'name'});
+    // Past the gap between two fades, where a blinking cursor's ticker rests.
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(driver.idle(), {'idle': true, 'busy': <Object?>[]});
+    driver.dispose();
+    expect(EditableText.debugDeterministicCursor, isFalse, reason: 'the driver puts it back');
+  });
+
   testWidgets('an act still answers when the app never settles', (tester) async {
     var count = 0;
     final driver = await drive(

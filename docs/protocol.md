@@ -483,7 +483,7 @@ A look takes about 40 ms. It doesn't change the app: it draws only what the app 
 A Flutter app answers it from its scheduler, and a look draws nothing and takes no time:
 
 - **Frames.** `frame` when the scheduler has a frame scheduled or is drawing one (`SchedulerBinding.hasScheduledFrame`, `schedulerPhase`): a widget changed and the next frame hasn't drawn it yet. The device draws it at its next vsync, so the next look usually finds it gone. An app in the background draws no frames and schedules none.
-- **Animations.** `animation` when a ticker is running (`SchedulerBinding.transientCallbackCount`): an `AnimationController`, a scroll that's still moving, a progress indicator that spins until it's taken away. A ticker that `TickerMode` mutes, as on a route that's covered, doesn't count. An `animation` look doesn't say `frame` as well.
+- **Animations.** `animation` when a ticker is running (`SchedulerBinding.transientCallbackCount`): an `AnimationController`, a scroll that's still moving, a progress indicator that spins until it's taken away. A ticker that `TickerMode` mutes, as on a route that's covered, doesn't count. An `animation` look doesn't say `frame` as well. On iOS a text cursor fades in and out with a ticker that never stops, so while the server serves it sets `EditableText.debugDeterministicCursor`, a plain static in every build: a focused field's cursor stays shown instead of blinking, and shots of it are the same each time.
 - **Nodes.** None: Flutter has no busy flag, so no Flutter node is [`busy`](#nodes).
 - **Loading.** What the app marked with `SlateLoading` from `package:slate_flutter`, while the work runs:
 

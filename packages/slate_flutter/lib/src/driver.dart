@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/widgets.dart' show EditableText;
 
 import 'errors.dart';
 import 'loading.dart';
@@ -82,18 +83,27 @@ class SlateDriver {
 
   static Future<ui.Offset?> _unplaced() async => null;
   SemanticsHandle? _semantics;
+  bool? _cursorWas;
   int _rev = 0;
   String? _lastTree;
 
   /// Turns on the semantics tree, which Flutter builds only while someone
-  /// asks for it, as a screen reader does.
+  /// asks for it, as a screen reader does, and stops text cursors blinking.
+  /// On iOS a cursor fades in and out with a ticker that never stops, so a
+  /// focused field would keep the app from ever being idle; a steady cursor
+  /// also makes shots the same each time. A cursor already blinking keeps on
+  /// until its field is focused again.
   void start() {
     _semantics ??= SemanticsBinding.instance.ensureSemantics();
+    _cursorWas ??= EditableText.debugDeterministicCursor;
+    EditableText.debugDeterministicCursor = true;
   }
 
   void dispose() {
     _semantics?.dispose();
     _semantics = null;
+    if (_cursorWas case final was?) EditableText.debugDeterministicCursor = was;
+    _cursorWas = null;
   }
 
   RenderView get _renderView => RendererBinding.instance.renderViews.firstWhere((v) => v.flutterView == view);
