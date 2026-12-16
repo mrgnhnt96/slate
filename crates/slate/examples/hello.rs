@@ -25,6 +25,12 @@
 //! chip to drag into one of two bins, a zone that lists files dropped on
 //! it, and a "Remember me" checkbox that a click ticks and unticks.
 //!
+//! A "Pop out" button by the clock, and `cmd-n`, open a second window titled
+//! "hello popout" the way an app opens a popout or a panel: with GPUI's
+//! default options, which show it and give it the focus, and no Slate call.
+//! Under Slate it opens hidden below the desktop all the same, and the app
+//! never comes to the front (`scripts/prove.sh` watches for both).
+//!
 //! The cards, the text field, the button, the list and its rows, and those
 //! controls are in the accessibility tree (each has an id, a role, a label and
 //! an accessibility id), so a drive can wait for, press, focus and type into
@@ -52,7 +58,7 @@ use gpui_kit::base::input::{Input, InputBase, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-actions!(hello, [TogglePalette, Next, Previous, FocusNext, FocusPrevious]);
+actions!(hello, [TogglePalette, Next, Previous, FocusNext, FocusPrevious, OpenPopout]);
 
 const ROWS: usize = 24;
 /// Set at build time: row 3 then draws no highlight when it's selected.
@@ -616,6 +622,7 @@ impl Render for Hello {
             }))
             .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
+            .on_action(|_: &OpenPopout, _, cx| open_popout(cx))
             .size_full()
             .flex()
             .flex_col()
@@ -636,15 +643,39 @@ impl Render for Hello {
                             .child(title),
                     )
                     .child(
-                        // The time the app shows, from Slate's clock, so a
-                        // shot of it holds when the test fixes the time.
                         div()
-                            .id("clock")
-                            .role(Role::Label)
-                            .aria_label(stamp.clone())
-                            .accessibility_id("clock")
-                            .text_size(rems(0.875))
-                            .child(stamp),
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .id("popout")
+                                    .role(Role::Button)
+                                    .aria_label("Pop out")
+                                    .accessibility_id("popout")
+                                    .tab_index(0)
+                                    .on_click(|_, _, cx| open_popout(cx))
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .bg(rgb(0x37474f))
+                                    .text_color(rgb(0xffffff))
+                                    .text_size(rems(0.875))
+                                    .child("Pop out"),
+                            )
+                            .child(
+                                // The time the app shows, from Slate's clock, so a
+                                // shot of it holds when the test fixes the time.
+                                div()
+                                    .id("clock")
+                                    .role(Role::Label)
+                                    .aria_label(stamp.clone())
+                                    .accessibility_id("clock")
+                                    .text_size(rems(0.875))
+                                    .child(stamp),
+                            ),
                     ),
             )
             .child(div().text_size(rems(0.875)).child(format!(
@@ -729,6 +760,29 @@ impl Render for Hello {
     }
 }
 
+/// Opens a "hello popout" window as an app opens a second window: GPUI's
+/// default options, which show it and give it the focus, without
+/// `slate::window_options` or `slate::attach`.
+fn open_popout(cx: &mut App) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(360.), px(200.)), cx))),
+        titlebar: Some(TitlebarOptions { title: Some("hello popout".into()), ..Default::default() }),
+        ..Default::default()
+    };
+    if let Err(error) = cx.open_window(options, |_, cx| cx.new(|_| Popout)) {
+        eprintln!("hello: couldn't open the popout: {error}");
+    }
+}
+
+/// The popout's view: one card.
+struct Popout;
+
+impl Render for Popout {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().p(px(24.)).bg(rgb(0xf5f1e8)).child(card("popped-out", 0x37474f, "Popped out"))
+    }
+}
+
 /// What the launch's handlers set: the accent and the language.
 #[derive(Clone, Default)]
 struct Look {
@@ -806,6 +860,7 @@ fn main() {
             KeyBinding::new("shift-tab", FocusPrevious, None),
             KeyBinding::new("j", Next, Some("List")),
             KeyBinding::new("k", Previous, Some("List")),
+            KeyBinding::new("cmd-n", OpenPopout, None),
         ]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

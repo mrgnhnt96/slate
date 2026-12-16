@@ -20,7 +20,9 @@
 //! Under Slate the app is an accessory app (no Dock icon, never frontmost),
 //! the window opens without focus at the size the command asked for, and it
 //! sits one level below the desktop picture with clicks passing through it.
-//! There it keeps drawing and can be captured, but is never seen.
+//! There it keeps drawing and can be captured, but is never seen. Every other
+//! window the app opens (popouts, panels, second windows) is hidden the same
+//! way without a call, and none ever becomes key to macOS.
 //!
 //! The capture: with the `render` feature the app renders its own window
 //! with Metal (`Window::render_to_image`), which needs no Screen Recording
@@ -108,6 +110,9 @@ mod server;
 
 #[cfg(all(feature = "render", target_os = "macos"))]
 mod snapshot;
+
+#[cfg(all(feature = "gpui", target_os = "macos"))]
+mod windows;
 
 #[cfg(feature = "gpui")]
 pub use app::{activate, application, attach, config, enabled, hidden, window_options};
