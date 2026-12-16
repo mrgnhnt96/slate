@@ -30,6 +30,45 @@ class AppInfo {
   String build;
 }
 
+/// The look the computer launched the app with: each `SLATE_*` launch value
+/// of docs/time-and-look.md, as the string slate sent, or null when it sent
+/// none.
+class LaunchSettings {
+  LaunchSettings({
+    this.time,
+    this.zone,
+    this.appearance,
+    this.accent,
+    this.textSize,
+    this.locale,
+    required this.zoneSet,
+  });
+
+  /// `SLATE_TIME`, such as `2026-03-14T09:26:00`.
+  String? time;
+
+  /// `SLATE_ZONE`, an IANA name such as `Europe/Berlin`.
+  String? zone;
+
+  /// `SLATE_APPEARANCE`: `light` or `dark`.
+  String? appearance;
+
+  /// `SLATE_ACCENT`, such as `#1e88e5`.
+  String? accent;
+
+  /// `SLATE_TEXT_SIZE`, such as `1.5`.
+  String? textSize;
+
+  /// `SLATE_LOCALE`, a BCP 47 tag such as `de-DE`.
+  String? locale;
+
+  /// Whether the process's time zone is now [zone], so `DateTime`'s local
+  /// time is in it: iOS, slate launched it with `TZ` and the plugin set it
+  /// again; Android, the plugin set `TZ` and Java's default zone. False
+  /// when there's no [zone] or the device doesn't know it.
+  bool zoneSet;
+}
+
 /// Where the Flutter view's top left is on the screen, in physical pixels.
 class ViewOrigin {
   ViewOrigin({required this.x, required this.y});
@@ -95,6 +134,16 @@ abstract class SlateHostApi {
   /// `SLATE_PORT`, which Dart's `Platform.environment` can't see because
   /// it's empty on iOS. Android serves on a Unix socket and answers null.
   String? launchPort();
+
+  /// The look the computer launched the app with: iOS's launch environment
+  /// `SLATE_TIME`, `SLATE_ZONE`, `SLATE_APPEARANCE`, `SLATE_ACCENT`,
+  /// `SLATE_TEXT_SIZE` and `SLATE_LOCALE`, or Android's launch intent string
+  /// extras of the same names, read with the token and taken out of the
+  /// intent. Before answering it sets the process's time zone to
+  /// `SLATE_ZONE`, so read the time after it. On Android it answers once an
+  /// activity has attached, as [launchToken] does.
+  @asyncCallback
+  LaunchSettings launchSettings();
 
   /// Where the app's Flutter view is on the screen, so a tap the OS sends
   /// lands where a node is. Android: the FlutterView's place on the screen.
