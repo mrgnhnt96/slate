@@ -34,6 +34,17 @@
 //! the tree but never drawn highlighted: a state a person can't see, for the
 //! visible-state proof (`scripts/prove-visible.sh`) to show that a state
 //! expect fails on it.
+//!
+//! Tab and shift-Tab move the focus through the controls in the order they
+//! read, so `slate doctor accessibility` finds nothing on it. Launched with
+//! `--break <check>`, it gets one of those checks wrong, so a proof can see
+//! the check catch it (`hello.a11y.slate`):
+//!
+//! - `label`: the "Clicked" button has no label.
+//! - `tab`: Tab never stops on the "Clicked" button.
+//! - `order`: Tab reaches the "Clicked" button last, after the list.
+//! - `contrast`: the "Blue" card's text is faint against it.
+//! - `size`: the volume slider is 8 points tall, close under the pad.
 
 use std::time::{Duration, Instant};
 
@@ -41,7 +52,7 @@ use gpui_kit::base::input::{Input, InputBase, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-actions!(hello, [TogglePalette, Next, Previous]);
+actions!(hello, [TogglePalette, Next, Previous, FocusNext, FocusPrevious]);
 
 const ROWS: usize = 24;
 /// Set at build time: row 3 then draws no highlight when it's selected.
@@ -50,6 +61,33 @@ const TICKS: u32 = 5;
 const FRUITS: [&str; 3] = ["Apple", "Pear", "Plum"];
 /// How long a press on the pad lasts before it counts as held.
 const HOLD: Duration = Duration::from_millis(500);
+
+/// The accessibility check `--break` gets wrong, if any.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Break {
+    Label,
+    Tab,
+    Order,
+    Contrast,
+    Size,
+}
+
+impl Break {
+    /// The check after `--break` on the command line.
+    fn from_args() -> Option<Self> {
+        let args: Vec<String> = std::env::args().collect();
+        let at = args.iter().position(|arg| arg == "--break")?;
+        let name = args.get(at + 1).map(String::as_str);
+        Some(match name {
+            Some("label") => Break::Label,
+            Some("tab") => Break::Tab,
+            Some("order") => Break::Order,
+            Some("contrast") => Break::Contrast,
+            Some("size") => Break::Size,
+            _ => panic!("--break takes label, tab, order, contrast or size, not {name:?}"),
+        })
+    }
+}
 
 /// What a drag of the chip carries.
 #[derive(Clone, Copy)]
@@ -87,6 +125,10 @@ struct Hello {
     /// Built on the first render after loading, like a screen that makes its
     /// view lazily.
     lazy: Option<Entity<Lazy>>,
+    broken: Option<Break>,
+    /// The window's own focus, which it starts with, so keys like Tab reach
+    /// the view before any control has the focus.
+    focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -114,7 +156,9 @@ impl Hello {
             }
         })
         .detach();
-        let list_focus = cx.focus_handle();
+        let list_focus = cx.focus_handle().tab_stop(true);
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Type here"));
         // Focus listeners only hear about focus in a window GPUI sees as active.
         let heard = cx.on_focus(&list_focus, window, |this: &mut Self, _, cx| {
@@ -139,6 +183,8 @@ impl Hello {
             dropped: Vec::new(),
             remember: false,
             lazy: None,
+            broken: Break::from_args(),
+            focus,
             _subscriptions: vec![heard],
         }
     }
@@ -208,6 +254,7 @@ impl Hello {
                             .role(Role::Button)
                             .aria_label(pad.clone())
                             .accessibility_id("pad")
+                            .tab_index(0)
                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                 this.pad = if *hovered { "hovered" } else { "left" };
                                 cx.notify();
@@ -253,6 +300,7 @@ impl Hello {
                                     .aria_label(fruit.clone())
                                     .aria_expanded(self.fruits_open)
                                     .accessibility_id("fruit")
+                                    .tab_index(0)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.fruits_open = !this.fruits_open;
                                         cx.notify();
@@ -282,6 +330,7 @@ impl Hello {
                             .role(Role::Button)
                             .aria_label("Chip")
                             .accessibility_id("chip")
+                            .tab_index(0)
                             .on_drag(Chip, |_, _, _, cx| cx.new(|_| ChipGhost))
                             .px(px(10.))
                             .flex()
@@ -337,6 +386,7 @@ impl Hello {
             .aria_label("Remember me")
             .aria_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False })
             .accessibility_id("remember")
+            .tab_index(0)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.remember = !this.remember;
                 cx.notify();
@@ -406,6 +456,7 @@ impl Hello {
             .role(Role::Slider)
             .aria_label("Volume")
             .accessibility_id("volume")
+            .tab_index(0)
             .aria_numeric_value(volume)
             .aria_min_numeric_value(0.)
             .aria_max_numeric_value(100.)
@@ -426,7 +477,7 @@ impl Hello {
                     }
                 },
             )
-            .h(px(20.))
+            .h(px(if self.broken == Some(Break::Size) { 8. } else { 20. }))
             .flex()
             .rounded(px(6.))
             .overflow_hidden()
@@ -539,10 +590,13 @@ impl Render for Hello {
         let title = if self.palette { "Palette open (cmd-k)" } else { "Slate hello" };
         div()
             .key_context("Hello")
+            .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &TogglePalette, _, cx| {
                 this.palette = !this.palette;
                 cx.notify();
             }))
+            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
             .size_full()
             .flex()
             .flex_col()
@@ -560,7 +614,10 @@ impl Render for Hello {
                 div()
                     .flex()
                     .gap(px(12.))
-                    .child(card("blue", 0x1565c0, "Blue"))
+                    .child(
+                        card("blue", 0x1565c0, "Blue")
+                            .when(self.broken == Some(Break::Contrast), |card| card.text_color(rgb(0x5c8ee0))),
+                    )
                     .child(card("red", 0xc62828, "Red"))
                     .child(status)
                     .child(lazy),
@@ -599,8 +656,15 @@ impl Render for Hello {
                                 div()
                                     .id("button")
                                     .role(Role::Button)
-                                    .aria_label(format!("Clicked {} times", self.clicks))
+                                    .when(self.broken != Some(Break::Label), |button| {
+                                        button.aria_label(format!("Clicked {} times", self.clicks))
+                                    })
                                     .accessibility_id("clicker")
+                                    .map(|button| match self.broken {
+                                        Some(Break::Tab) => button,
+                                        Some(Break::Order) => button.tab_index(1),
+                                        _ => button.tab_index(0),
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.clicks += 1;
                                         cx.notify();
@@ -625,6 +689,8 @@ fn main() {
         gpui_kit::base::init(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-k", TogglePalette, None),
+            KeyBinding::new("tab", FocusNext, None),
+            KeyBinding::new("shift-tab", FocusPrevious, None),
             KeyBinding::new("j", Next, Some("List")),
             KeyBinding::new("k", Previous, Some("List")),
         ]);

@@ -15,6 +15,10 @@
 # crates/slate/examples/hello.checks.json (expect and until on states, text,
 # counts and numbers), then crates/slate/examples/hello.checks-miss.json, an
 # until that must time out naming the nodes nearest what it waited for.
+# Last, the accessibility checks: crates/slate/examples/hello.a11y.slate
+# passes on hello as it is, and with each `--break <check>` slate doctor
+# accessibility finds that check and nothing else, and the test's
+# `check accessibility` step fails.
 # While each run goes, it asks System Events for the frontmost app every
 # 100 ms and fails if the example ever becomes frontmost (it reports any other
 # change, which comes from some other app), and it checks with CGWindowList
@@ -184,4 +188,40 @@ if ! grep -q 'no node is "clickr" after 600 ms; nearest: Button "Clicked 0 times
   cat "$out/drive-checks-miss.log" >&2
   exit 1
 fi
+echo "the accessibility checks pass on hello as it is:"
+target/release/slate drive --steps crates/slate/examples/hello.a11y.slate --out "$out/a11y" \
+  --size 800x500 --wait 0 -- "$out/render/hello" > "$out/a11y.log" 2>&1 || {
+  cat "$out/a11y.log" >&2
+  echo "FAIL: check accessibility failed on hello as it is" >&2
+  exit 1
+}
+target/release/slate doctor accessibility --json --steps crates/slate/examples/hello.a11y.slate \
+  -- "$out/render/hello" > "$out/a11y.json" 2> "$out/a11y.doctor.log" || {
+  cat "$out/a11y.json" >&2
+  echo "FAIL: slate doctor accessibility found something on hello as it is" >&2
+  exit 1
+}
+
+echo "and catch hello broken for each one:"
+for check in label tab order contrast size; do
+  if target/release/slate doctor accessibility --json --steps crates/slate/examples/hello.a11y.slate \
+    -- "$out/render/hello" --break "$check" > "$out/a11y-$check.json" 2> "$out/a11y-$check.doctor.log"; then
+    echo "FAIL: slate doctor accessibility found nothing on hello broken for $check" >&2
+    exit 1
+  fi
+  # Each break gets one check wrong once, so that's all it finds.
+  if ! python3 -c 'import json, sys; found = json.load(open(sys.argv[1]))["findings"]; sys.exit(not found or any(f["check"] != sys.argv[2] for f in found))' \
+    "$out/a11y-$check.json" "$check"; then
+    cat "$out/a11y-$check.json" >&2
+    echo "FAIL: hello broken for $check wasn't found by that check alone" >&2
+    exit 1
+  fi
+  # The test plays the step, which fails it on what the doctor found.
+  if ! grep -q 'accessibility finding' "$out/a11y-$check.doctor.log"; then
+    cat "$out/a11y-$check.doctor.log" >&2
+    echo "FAIL: check accessibility didn't fail the test on hello broken for $check" >&2
+    exit 1
+  fi
+  echo "  $check: $(python3 -c 'import json, sys; f = json.load(open(sys.argv[1]))["findings"][0]; print(f["node"] + ", " + f["detail"])' "$out/a11y-$check.json")"
+done
 echo "ok: $out/render.png, $out/screencapture.png and the shots in $out/drive, $out/drive-screencapture, $out/drive-nodes, $out/drive-actions and $out/drive-checks"

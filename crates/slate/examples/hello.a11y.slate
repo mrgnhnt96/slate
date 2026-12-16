@@ -1,0 +1,9 @@
+// The accessibility checks on hello once it has loaded. scripts/prove.sh
+// plays it on hello as it is, where it passes, and with each --break, where
+// the step fails the test and slate doctor accessibility finds that check.
+
+test "accessibility" @a11y {
+  wait for text(#status) == "Loaded after open" within 3s
+  wait for text(#lazy) == "Built in render" within 3s
+  check accessibility
+}
