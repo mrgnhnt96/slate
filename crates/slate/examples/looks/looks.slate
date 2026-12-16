@@ -1,0 +1,20 @@
+// One suite for every look: scripts/prove-looks.sh launches each app with
+// the time fixed (slate.toml) and one look at a time, light, dark, de-DE or
+// a text size of 1.5, and names it with --var look=…. Each test reads the
+// clock the app shows, then compares the whole window with that look's
+// baseline: exactly, and with nothing masked, the clock included.
+
+test "hello in the ${look} look" @hello {
+  wait for idle within 5s
+  let clocks = file json "data/clocks.json"
+  expect text(#clock) == clocks.hello["${look}"]
+  compare "${look}" tolerance 0
+}
+
+test "the Flutter example in the ${look} look" @flutter {
+  wait for #today within 10s
+  wait for idle within 5s
+  let clocks = file json "data/clocks.json"
+  expect text(#today) == clocks.flutter["${look}"]
+  compare "${look}" tolerance 0
+}
