@@ -2,7 +2,7 @@
 
 The rules for what a Slate test may judge: only what the screen shows, so a test passes only when a person looking at the app could see the result.
 
-This page is the spec the checks are built to. Parts of it aren't built yet: [Where it stands](#where-it-stands) says which are. The tree's states, `shows` and the script-value rule with `assume` are built; the stricter `visible` and the report's state changes follow it. Where this page and the code disagree, one of them is a bug.
+This page is the spec the checks are built to. Parts of it aren't built yet: [Where it stands](#where-it-stands) says which are. The tree's states, a state change that has to show, `shows` and the script-value rule with `assume` are built; the stricter `visible` and the report's state changes follow it. Where this page and the code disagree, one of them is a bug.
 
 **Contents:** [The rule](#the-rule) · [Screen values and script values](#screen-values-and-script-values) · [Checking a script value with assume](#checking-a-script-value-with-assume) · [The states the tree reports](#the-states-the-tree-reports) · [A state change has to show](#a-state-change-has-to-show) · [Visible](#visible) · [Reading the drawn text with shows](#reading-the-drawn-text-with-shows) · [What Slate ignores](#what-slate-ignores) · [The run report](#the-run-report) · [Where it stands](#where-it-stands)
 
@@ -107,8 +107,6 @@ GPUI's `div` (gpui-fast 0.1.11) has builders only for `selected`, `expanded` and
 
 ## A state change has to show
 
-Not built yet: see [Where it stands](#where-it-stands).
-
 An `expect <node> is <state>`, or `is not <state>`, after the step that changed that state fails when the node's area looks the same as it did before that step. The tree saying it changed isn't enough: a person has to be able to see it.
 
 ```text
@@ -122,13 +120,15 @@ If `tap #row-3` makes the tree say `row-3` is selected but draws no highlight, t
 
 ```text
 ✗ selecting a row
-    inbox.slate:3: expect #row-3 is selected
-      row-3 is selected in the tree, but its area looks the same as before `tap #row-3` (line 2)
+    inbox.slate:3: expect "row-3" is selected
+      "row-3" is selected in the tree, but its area looks the same as before `click "row-3"` (line 2)
 ```
+
+The crops are saved beside the test's other files as `step-<n>-before.png` and `step-<n>-after.png`, `<n>` the expect's step number, and the report shows them with the step.
 
 How the check works:
 
-1. Slate takes a shot of the window just before each step that acts on the app, and keeps the tree from that moment. A step acts when it sends input or changes the app: any `click`, `hover`, `unhover`, `move to`, `long press`, `tap`, `press`, `type`, `set`, `clear`, `focus`, `choose`, `scroll`, `drag`, `drop`, `menu`, `resize`, `back`, `home` or `tap os`. `wait`, `wait for`, `expect`, `assume`, `shot`, `tree`, `menus`, `compare`, `record`, `stop record`, `let`, `log` and `save` don't act. For a step that moves the pointer, the shot is taken once the pointer is over its place and before the button goes down, so the hover the step leaves doesn't count as the change.
+1. In a test that checks a state, Slate takes a shot of the window just before each step that acts on the app, and keeps the tree from that moment. A step acts when it sends input or changes the app: any `click`, `hover`, `unhover`, `move to`, `long press`, `tap`, `press`, `type`, `set`, `clear`, `focus`, `choose`, `scroll`, `drag`, `drop`, `menu`, `resize`, `back`, `home` or `tap os`. `wait`, `wait for`, `expect`, `assume`, `shot`, `tree`, `menus`, `compare`, `record`, `stop record`, `let`, `log` and `save` don't act. For a step the app plays with the pointer (a `click`, `long press`, `drag`, `drop`, or a `scroll` over a node or point), Slate first hovers its place, when the app's server hovers, and takes the shot then, before the button goes down, so the hover the step leaves doesn't count as the change. A step that goes to the phone's OS gets no hover. A test that checks no state takes none of these shots. The last 64 acting steps are kept; a state changed further back is checked on the tree alone.
 2. When the expect runs, Slate finds the step that last changed the state it names on that node: the latest acting step whose tree before had the node with another value of that state. It finds the node in that tree with the expect's own selector.
 3. It crops the node's frame from that step's shot and from a fresh one, each at the node's frame at the time, so a node that moved is still compared with itself.
 4. The area changed when the two crops differ in size, or any pixel differs by more than 8 of 255 in red, green, blue or alpha, the same step `compare`'s default `tolerance` allows. Unlike `compare`, it counts pixels that are fully transparent in either crop, so a mark drawn where nothing was counts as a change. Changed, the expect passes; the same, it fails.
@@ -137,16 +137,18 @@ The check is loose on purpose. It asks whether the area changed, not whether it 
 
 The tell has to be inside the node's frame. An error message drawn under a field, outside its frame, doesn't make the field's `invalid` show. Give the field a red border or an icon, or make the message part of the field's node.
 
-When there's nothing to compare, the expect checks the tree only, and the report marks it **tree only**:
+When there's nothing to compare, the expect checks the tree only, and the report marks it **tree only** (`expect "row-3" is selected → tree only`):
 
 - The node had the state when the test began, or came into the tree with it.
 - The selector picks no node, or more than one, in the tree from before the step.
+- The app takes no shot: a GPUI app without slate's `render` feature, or a server with no `GET /shot`.
+- The steps play inside the app, in a release build that plays its own steps: it has no shots to compare.
 
-`wait for <node> is <state>` waits until the tree holds the state and the node's area has changed, so a highlight that fades in after the tree flips passes once it shows. When it runs out of time, it fails the same way, with the last crops it took. An `expect` looks once, so use `wait for` when the drawing trails the tree.
+`wait for <node> is <state>` waits until the tree holds the state and the node's area has changed, looking every 250 ms, so a highlight that fades in after the tree flips passes once it shows. When it runs out of time, it fails the same way, with the last crops it took: `… looks the same as before `click "row-3"` (line 2) after 3000 ms`. An `expect` looks once, so use `wait for` when the drawing trails the tree.
 
-A state expect on a node that isn't [visible](#visible) after the step fails, saying so: a person couldn't see its state either. Scroll it into view first.
+A state expect on a node that isn't [visible](#visible) after the step fails, saying so (`"row-30" is selected in the tree, but it's out of view`): a person couldn't see its state either. Scroll it into view first. A state with nothing to compare is checked on the tree alone, out of view or not.
 
-Only `is <state>` and `is not <state>` take this check. A selector that filters on a state (`expect row[selected] in #inbox`) and `count(…)` don't.
+Only `is <state>` and `is not <state>` take this check, `is enabled` among them as `disabled` turned around. A selector that filters on a state (`expect row[selected] in #inbox`), `count(…)`, a value line that reads a state (`expect node(#row-3).selected == true`) and an `if` don't.
 
 ## Visible
 
@@ -201,7 +203,7 @@ A node that came into the tree, or left it, during the step is listed as added o
 | Part | Today |
 | --- | --- |
 | Tree states | All eight are in the tree, selectors and node fields. A Mac app reports `selected`, `checked` and `expanded` from what the app set (a row's `selected` included), with `disabled` and `focused`; a web view in it adds `busy`, `invalid` and `current`. A Flutter app reports `selected`, `checked`, `expanded`, `disabled`, `focused` and `invalid`. |
-| `is <state>` | All eight check the tree only, and there's no pixel check. |
+| `is <state>` | Built: after the step that changed it, the node's area has to look different, through the `slate` command. A release build that plays its own steps checks the tree only. |
 | `is visible` | Its middle is in the window, not scrolled out of a scroll area or web view, and not `covered` by a node drawn over it. The slate command also takes a shot when the tree says a node is visible (or isn't hidden) and fails one whose area is one flat colour, the same as at least half of the 2-point ring around it, to 8 of 255. An app that can't take its own shot, and a steps file the app plays itself, judge the tree alone. Clips other than scroll areas and web views aren't in the tree, so they don't count. A fully transparent Flutter widget leaves the semantics tree; a transparent GPUI one is caught only where it would sit on a flat colour. |
 | `shows` | Built: on the Mac and on a phone connection's shot, read with Vision on the Mac. |
 | Script values | Built as written above: `slate check` and slate-lsp flag them, and `assume` checks them. |
