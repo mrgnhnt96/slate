@@ -34,6 +34,7 @@ use crate::remote;
 use crate::report::{
     Code, Exit, Format, Problem, Reporter, Run, Saved, SavedKind, Status, StepReport, TestReport, millis,
 };
+use crate::tell::{self, Befores, Judged};
 use crate::values::{self, Done, Scope, Value as Held};
 use crate::visual::{self, Baselines};
 
@@ -218,6 +219,19 @@ impl Test {
     /// Whether a step compares a picture, which `--to` alone can do.
     pub fn compares(&self) -> bool {
         self.leaves(&self.lines).iter().any(|item| matches!(item.inner(), Item::Step(Step::Compare(_))))
+    }
+
+    /// Whether a step checks a state the tree reports, `expect #row is
+    /// selected` or `wait for #row is selected`, in the test or its hooks:
+    /// then the steps that act are shot before they play, for the check to
+    /// look at the node's pixels ([`tell`]).
+    pub fn checks_states(&self) -> bool {
+        let hooks = self.hooks.iter().flat_map(|hook| self.leaves(&hook.lines));
+        self.leaves(&self.lines).into_iter().chain(hooks).any(|item| match item.inner() {
+            Item::Step(Step::Expect(check)) => check.tree_state().is_some(),
+            Item::Step(Step::Until(until)) => until.check().tree_state().is_some(),
+            _ => false,
+        })
     }
 
     /// Whether a line is the runner's own: a recording, a value line, a
@@ -727,6 +741,7 @@ pub fn play<W: Write>(
                 names: Vec::new(),
                 from: None,
                 paused: Duration::ZERO,
+                befores: test.checks_states().then(Befores::default),
             };
             if let Some((var, value)) = &test.row {
                 player.scope.set(var, value.clone());
@@ -856,6 +871,10 @@ struct Player<'p, 'r, W: Write> {
     from: Option<Arc<Imported>>,
     /// How long the debugger has held the test.
     paused: Duration,
+    /// The app before each step that acted on it, for a state check to
+    /// compare the node's area with: kept only in a test that checks a
+    /// state.
+    befores: Option<Befores>,
 }
 
 impl<W: Write> Player<'_, '_, W> {
@@ -1495,7 +1514,32 @@ impl<W: Write> Player<'_, '_, W> {
             }
             (None, Item::Step(step)) => {
                 let step = capped(&sent(step, self.path()), left);
-                remote::play_step(client, info, &step, dir).map_err(|problem| problem.of_step(&step))
+                self.before(&step, line);
+                let name = format!("step-{index}");
+                let judged = match (&step, &self.befores) {
+                    (Step::Expect(check), Some(befores)) if check.tree_state().is_some() => {
+                        Some(tell::expect(client, befores, check, dir, &name))
+                    }
+                    (Step::Until(until), Some(befores)) if until.check().tree_state().is_some() => {
+                        Some(tell::wait(client, befores, until, dir, &name))
+                    }
+                    _ => None,
+                };
+                match judged {
+                    Some(Judged { saved, problem, tree_only }) => {
+                        if tree_only {
+                            described = format!("{described} → tree only");
+                        }
+                        match problem {
+                            None => Ok(saved),
+                            Some(problem) => {
+                                kept = saved;
+                                Err(problem)
+                            }
+                        }
+                    }
+                    None => remote::play_step(client, info, &step, dir).map_err(|problem| problem.of_step(&step)),
+                }
             }
             (None, Item::Record { name, encoding }) => {
                 let encoding = encoding.unwrap_or(options.encoding);
@@ -1523,6 +1567,7 @@ impl<W: Write> Player<'_, '_, W> {
                     }
                     Ok(Done::Play(step, shown)) => {
                         described = format!("{described} → {shown}");
+                        self.before(&step, line);
                         remote::play_step(client, info, &step, dir)
                     }
                     Ok(Done::Save { name, contents, shown }) => {
@@ -1571,6 +1616,20 @@ impl<W: Write> Player<'_, '_, W> {
         match failed {
             None => Ok(()),
             Some(problem) => Err(Fail::new(problem, Some(index))),
+        }
+    }
+}
+
+impl<W: Write> Player<'_, '_, W> {
+    /// Keeps the app as it is just before `step`, when it acts and the test
+    /// checks a state ([`Befores::take`]).
+    fn before(&mut self, step: &Step, line: &Line) {
+        if !step.acts() {
+            return;
+        }
+        let place = self.place(line.line);
+        if let Some(befores) = &mut self.befores {
+            befores.take(self.client, self.info, step, place);
         }
     }
 }
@@ -2519,6 +2578,100 @@ mod tests {
         assert!(told.contains("***"), "{told}");
         report.redact(&redact);
         assert!(!serde_json::to_string(&report).unwrap().contains("hunter2"));
+    }
+
+    /// An app with one row that a click selects in the tree, drawing its
+    /// highlight when `drawn`.
+    fn selects(drawn: bool) -> Fake {
+        let clicked = Arc::new(AtomicUsize::new(0));
+        Fake::start(move |request| {
+            let selected = clicked.load(Ordering::SeqCst) > 0;
+            match request.line().as_str() {
+                "GET /info" => Reply::json(200, fake::info(&["click", "hover"])),
+                "GET /tree" => Reply::json(
+                    200,
+                    json!({"rev": 1, "window": {"width": 8.0, "height": 8.0, "scale": 1.0}, "nodes": [{
+                        "ref": 1, "role": "GenericContainer", "enabled": true, "focused": false,
+                        "frame": {"x": 0.0, "y": 0.0, "width": 8.0, "height": 8.0},
+                        "children": [{
+                            "ref": 2, "role": "ListItem", "id": "row", "selected": selected,
+                            "enabled": true, "focused": false, "children": [],
+                            "frame": {"x": 2.0, "y": 2.0, "width": 4.0, "height": 4.0}
+                        }]
+                    }]}),
+                ),
+                "GET /shot" => {
+                    let mut image = RgbaImage::from_pixel(8, 8, image::Rgba([255, 255, 255, 255]));
+                    if selected && drawn {
+                        image.put_pixel(3, 3, image::Rgba([0, 90, 255, 255]));
+                    }
+                    let mut bytes = Vec::new();
+                    image.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+                    Reply { body: bytes, ..Reply::default() }
+                }
+                "POST /act" => {
+                    if request.json().get("click").is_some() {
+                        clicked.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Reply::json(200, json!({}))
+                }
+                _ => Reply::error(404, "no_endpoint", "no"),
+            }
+        })
+    }
+
+    #[test]
+    fn a_state_expect_passes_when_the_nodes_area_changed_and_fails_when_it_looks_the_same() {
+        let steps = r#"[{"click": "row"}, {"expect": {"node": "row", "is": "selected"}}]"#;
+        let drawn = selects(true);
+        let (report, _out, _) = played(&drawn, &test(steps), Shots::Never);
+        assert_eq!(report.status, Status::Passed, "{:?}", report.problem);
+        assert_eq!(report.steps[1].step, "expect \"row\" is selected");
+        let lines = drawn.lines();
+        let click = lines.iter().position(|line| line.contains("\"click\"")).unwrap();
+        assert_eq!(
+            lines[click - 3..click],
+            [r#"POST /act {"hover":{"node":"row"}}"#.to_owned(), "GET /tree".into(), "GET /shot".into()],
+            "the shot before the click has the pointer over the row: {lines:?}"
+        );
+
+        let (report, _out, _) = played(&selects(false), &test(steps), Shots::Never);
+        assert_eq!(report.status, Status::Failed);
+        let problem = report.steps[1].problem.as_ref().unwrap();
+        assert_eq!(
+            problem.message,
+            "\"row\" is selected in the tree, but its area looks the same as before `click \"row\"` (line 1)"
+        );
+        let saved: Vec<&str> = report.steps[1].saved.iter().map(|saved| saved.path.as_str()).collect();
+        assert_eq!(saved, ["step-2-before.png", "step-2-after.png"]);
+    }
+
+    #[test]
+    fn a_state_that_never_changed_or_a_test_that_checks_none_is_judged_on_the_tree_alone() {
+        let fake = selects(false);
+        let (report, _out, _) =
+            played(&fake, &test(r#"[{"expect": {"node": "row", "is": "not selected"}}]"#), Shots::Never);
+        assert_eq!(report.status, Status::Passed, "{:?}", report.problem);
+        assert_eq!(report.steps[0].step, "expect \"row\" is not selected → tree only");
+        let fake = selects(false);
+        let (report, _out, _) =
+            played(&fake, &test(r#"[{"click": "row"}, {"expect": {"node": "row", "text": ""}}]"#), Shots::Never);
+        assert_ne!(report.status, Status::Skipped);
+        assert!(!fake.lines().iter().any(|line| line == "GET /shot" || line.contains("hover")), "{:?}", fake.lines());
+    }
+
+    #[test]
+    fn a_state_wait_waits_for_the_area_to_change_and_fails_like_an_expect() {
+        let steps = r#"[{"click": "row"}, {"until": {"node": "row", "is": "selected", "timeout": 300}}]"#;
+        let (report, _out, _) = played(&selects(true), &test(steps), Shots::Never);
+        assert_eq!(report.status, Status::Passed, "{:?}", report.problem);
+        let (report, _out, _) = played(&selects(false), &test(steps), Shots::Never);
+        let problem = report.steps[1].problem.as_ref().unwrap();
+        assert!(
+            problem.message.ends_with("looks the same as before `click \"row\"` (line 1) after 300 ms"),
+            "{problem:?}"
+        );
+        assert_eq!(report.steps[1].saved.len(), 2);
     }
 
     #[test]
