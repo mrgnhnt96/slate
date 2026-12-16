@@ -1,0 +1,14 @@
+{
+  "hello": {
+    "light": "Sat 14 Mar 2026, 09:26",
+    "dark": "Sat 14 Mar 2026, 09:26",
+    "de-DE": "Sa., 14. März 2026, 09:26",
+    "text-1.5": "Sat 14 Mar 2026, 09:26"
+  },
+  "flutter": {
+    "light": "Saturday, March 14, 2026, 9:26 AM",
+    "dark": "Saturday, March 14, 2026, 9:26 AM",
+    "de-DE": "Samstag, 14. März 2026, 09:26",
+    "text-1.5": "Saturday, March 14, 2026, 9:26 AM"
+  }
+}

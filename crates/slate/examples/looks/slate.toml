@@ -1,0 +1,12 @@
+# The looks suite's project file. scripts/prove-looks.sh plays looks.slate
+# once for each look, launching the app with that look's flags, and names
+# the look with --var look=… so each one compares against its own baseline.
+
+# Every launch shows the same time, so a shot with the clock in it holds.
+# slate connect reads these too, for the Flutter example.
+[app]
+time = "2026-03-14T09:26"
+zone = "UTC"
+
+[vars.look]
+description = "The look the app was launched with: light, dark, de-DE or text-1.5"
