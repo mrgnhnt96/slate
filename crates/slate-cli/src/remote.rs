@@ -208,6 +208,12 @@ pub fn until(client: &Client, until: &Until) -> Result<(), Problem> {
     }
 }
 
+/// Waits until the app is idle, `POST /wait` with `idle`: a failure naming
+/// what's still busy when it runs out.
+pub fn wait_for_idle(client: &Client, timeout: u64) -> Result<(), Problem> {
+    client.wait(&json!({ "idle": true, "timeout": timeout })).map(drop).map_err(Problem::from)
+}
+
 /// Waits for a `shows`: reads the tree and a fresh shot every [`POLL`],
 /// since what's drawn can change with the tree the same.
 fn until_drawn(client: &Client, until: &Until) -> Result<(), Problem> {
@@ -308,6 +314,15 @@ pub fn check_form(info: &Info, step: &Step, touch: bool) -> Result<(), Problem> 
             step.describe()
         )));
     }
+    if let Step::Idle(_) = step
+        && !info.idle
+    {
+        return Err(Problem::error(format!(
+            "{} doesn't say when the app is idle, so it can't wait for idle; build the app with a newer {}",
+            info.server,
+            info.server.split_whitespace().next().unwrap_or("server")
+        )));
+    }
     let Some(form) = step.act_form() else {
         return Ok(());
     };
@@ -352,6 +367,7 @@ pub fn play_step(client: &Client, info: &Info, step: &Step, out: &Path) -> Resul
         Step::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
         Step::Accessibility(check) => crate::doctor::a11y::step(client, check)?,
         Step::Until(wanted) => until(client, wanted)?,
+        Step::Idle(idle) => wait_for_idle(client, idle.timeout)?,
         Step::Expect(check) => expect(client, check)?,
         Step::Shot(name) => {
             let image = shot(client)?;
@@ -822,6 +838,25 @@ mod tests {
         assert!(act(&client, &json!({"shot": "a"})).unwrap_err().message.contains("slate shot"));
         assert!(act(&client, &json!({"press": "a", "focus": "b"})).unwrap_err().message.contains("one key"));
         assert_eq!(fake.requests().len(), 1, "nothing sent for a step that isn't an act");
+    }
+
+    #[test]
+    fn wait_for_idle_waits_on_the_server_and_names_what_is_still_busy() {
+        let fake = server(&[]);
+        let client = Client::new(fake.port, "t");
+        let idle = step(json!({"idle": {"timeout": 3000}}));
+        play_step(&client, &Info { idle: true, ..Info::default() }, &idle, Path::new("unused")).unwrap();
+        assert_eq!(fake.lines(), [r#"POST /wait {"idle":true,"timeout":3000}"#]);
+
+        let fake = Fake::start(|_| Reply::error(408, "timeout", "still busy after 3000 ms: an animation is running"));
+        let client = Client::new(fake.port, "t");
+        let problem = wait_for_idle(&client, 3000).unwrap_err();
+        assert_eq!(problem, Problem::failure("still busy after 3000 ms: an animation is running (timeout)"));
+
+        let older = Info { server: "slate_flutter 0.1.0".into(), ..Info::default() };
+        let problem = check_form(&older, &idle, false).unwrap_err();
+        assert!(problem.message.contains("doesn't say when the app is idle"), "{problem}");
+        check_form(&Info { idle: true, ..older }, &idle, false).unwrap();
     }
 
     #[test]
