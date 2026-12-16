@@ -228,6 +228,7 @@ fn accessibility(window: &Window, pages: &[crate::page::Page]) -> Result<crate::
     }
     accessibility.add_pages(crate::mac::View::of(window)?, pages);
     accessibility.tree.mark_clipped();
+    accessibility.tree.mark_covered();
     accessibility.tree.add_read_refs();
     Ok(accessibility)
 }

@@ -799,6 +799,7 @@ fn read_node(element: Id, content: NSRect, depth: usize, elements: &mut Vec<Id>)
         focused,
         hidden: false,
         clipped: false,
+        covered: false,
         actions,
         view: None,
         source: None,

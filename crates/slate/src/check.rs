@@ -40,10 +40,13 @@
 //! With no condition, the check is that some node matches. A node's text is
 //! its value when it has one (what a text field holds), else its label.
 //!
-//! `visible` is one node whose middle shows in the window, not scrolled out
-//! of its scroll area. `hidden` is the opposite and needs no node at all:
-//! it holds when nothing matches, or nothing that matches shows. Every
-//! other condition but `count` needs the target to pick exactly one node.
+//! `visible` is one node a person could see: its middle is in the window,
+//! not scrolled out of its scroll area and not covered by a node drawn over
+//! it, and, given a shot of the window, something is painted in its area
+//! ([`Pixels::painted`]). `hidden` is the opposite and needs no node at
+//! all: it holds when nothing matches, or nothing that matches is visible.
+//! Every other condition but `count` needs the target to pick exactly one
+//! node.
 //!
 //! When a check fails it says what it saw instead ([`Miss`]): the node and
 //! its state, text or value, or, when nothing matched, the nodes in the
@@ -56,6 +59,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use crate::pixels::Pixels;
 use crate::tree::{Node, NodeState, Target, Tree};
 
 /// A node and what should hold for it.
@@ -374,7 +378,8 @@ impl Check {
 
     /// Whether it holds in `tree`, and if not, what it saw instead. A
     /// `shows` has no shot to read here, so it never holds: see
-    /// [`Check::evaluate_with`].
+    /// [`Check::evaluate_with`]. `visible` and `hidden` judge the tree
+    /// alone: see [`Check::evaluate_in`].
     pub fn evaluate(&self, tree: &Tree) -> Result<(), Miss> {
         self.condition.evaluate(&self.node, tree)
     }
@@ -393,6 +398,13 @@ impl Check {
     /// Whether checking it reads the screen: a `shows`.
     pub fn reads_screen(&self) -> bool {
         matches!(self.condition, Condition::Shows(_))
+    }
+
+    /// Whether it holds in `tree`, with `visible` and `hidden` also asking
+    /// that a node be painted in `shot`, a shot of the window taken with
+    /// the tree.
+    pub fn evaluate_in(&self, tree: &Tree, shot: Option<&Pixels>) -> Result<(), Miss> {
+        self.condition.evaluate_in(&self.node, tree, shot)
     }
 
     /// How it reads in messages: `"send" is enabled`, `count of row is 3`.
@@ -593,13 +605,15 @@ impl Condition {
     /// `shows` never holds here: it needs the screen read
     /// ([`Condition::evaluate_with`]).
     pub fn evaluate(&self, target: &Target, tree: &Tree) -> Result<(), Miss> {
-        self.evaluate_with(target, tree, |_| {
-            Err(Miss::new(format!(
-                "{} reads the screen, which needs the slate command and the app's server",
-                self.describe(target)
-            )))
-        })
-        .unwrap_or_else(Err)
+        self.evaluate_with(target, tree, |_| Err(self.unread(target))).unwrap_or_else(Err)
+    }
+
+    /// The miss for a `shows` with no way to read the screen.
+    fn unread(&self, target: &Target) -> Miss {
+        Miss::new(format!(
+            "{} reads the screen, which needs the slate command and the app's server",
+            self.describe(target)
+        ))
     }
 
     /// As [`Condition::evaluate`], with `read` giving the text drawn in the
@@ -612,7 +626,7 @@ impl Condition {
         read: impl FnOnce(&Node) -> Result<String, E>,
     ) -> Result<Result<(), Miss>, E> {
         let Condition::Shows(wanted) = self else {
-            return Ok(self.evaluate_tree(target, tree));
+            return Ok(self.evaluate_in(target, tree, None));
         };
         let found = tree.matching(target);
         let node = match found.as_slice() {
@@ -621,8 +635,9 @@ impl Condition {
             _ => return Ok(Err(Miss::new(tree.find(target).err().unwrap_or_default()))),
         };
         let doesnt = format!("{} doesn't show {wanted:?}", target.describe());
-        if !shows(tree, node) {
-            return Ok(Err(Miss::new(format!("{doesnt}: {} is out of view", node.describe()))));
+        let sight = sight(tree, node, None);
+        if sight != Sight::Visible {
+            return Ok(Err(Miss::new(format!("{doesnt}: {}", sight.says(node)))));
         }
         let drawn = read(node)?;
         if drawn_holds(&drawn, wanted) {
@@ -633,8 +648,26 @@ impl Condition {
         Ok(Err(Miss::new(format!("{doesnt}: it reads {reads}"))))
     }
 
-    /// Whether a condition other than `shows` holds in `tree`.
-    fn evaluate_tree(&self, target: &Target, tree: &Tree) -> Result<(), Miss> {
+    /// Whether a shot of the window could change what the tree alone says,
+    /// `held`: only `visible` and `hidden` look at one, and a shot can only
+    /// make fewer nodes visible. So `visible` needs one when the tree says
+    /// it holds, and `hidden` when the tree says it doesn't.
+    pub fn needs_shot(&self, held: bool) -> bool {
+        match self {
+            Condition::Is { state: state @ (State::Visible | State::Hidden), not } => {
+                held == ((*state == State::Visible) != *not)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether it holds for `target` in `tree`, with `visible` and `hidden`
+    /// also asking that a node be painted in `shot` when there is one. A
+    /// `shows` never holds here: see [`Condition::evaluate_with`].
+    pub fn evaluate_in(&self, target: &Target, tree: &Tree, shot: Option<&Pixels>) -> Result<(), Miss> {
+        if let Condition::Shows(_) = self {
+            return Err(self.unread(target));
+        }
         let found = tree.matching(target);
         match self {
             Condition::Exists if found.is_empty() => Err(missing(target, tree)),
@@ -649,7 +682,8 @@ impl Condition {
                 list(found.iter().copied())
             ))),
             Condition::Is { state: State::Hidden, not: false } | Condition::Is { state: State::Visible, not: true } => {
-                let shown: Vec<&Node> = found.into_iter().filter(|node| shows(tree, node)).collect();
+                let shown: Vec<&Node> =
+                    found.into_iter().filter(|node| sight(tree, node, shot) == Sight::Visible).collect();
                 match shown.as_slice() {
                     [] => Ok(()),
                     [node] => Err(Miss::new(format!("{} shows", node.describe()))),
@@ -662,19 +696,19 @@ impl Condition {
                     [] => return Err(missing(target, tree)),
                     _ => return Err(Miss::new(tree.find(target).err().unwrap_or_default())),
                 };
-                condition.on(tree, node)
+                condition.on(tree, node, shot)
             }
         }
     }
 
     /// Whether a condition on one node holds for it.
-    fn on(&self, tree: &Tree, node: &Node) -> Result<(), Miss> {
+    fn on(&self, tree: &Tree, node: &Node, shot: Option<&Pixels>) -> Result<(), Miss> {
         let held = match self {
             Condition::Is { state, not } => {
                 let on = match state.node_state() {
                     Some(state) => node.state(state),
                     None if *state == State::Enabled => Some(node.enabled),
-                    None => Some(shows(tree, node) == (*state == State::Visible)),
+                    None => Some((sight(tree, node, shot) == Sight::Visible) == (*state == State::Visible)),
                 };
                 on.is_some_and(|on| on != *not)
             }
@@ -688,17 +722,15 @@ impl Condition {
             },
             Condition::Exists | Condition::Count(_) | Condition::Shows(_) => true,
         };
-        if held { Ok(()) } else { Err(Miss::new(seen(tree, node, self))) }
+        if held { Ok(()) } else { Err(Miss::new(seen(tree, node, self, shot))) }
     }
 }
 
 /// What a node shows for a condition that didn't hold on it.
-fn seen(tree: &Tree, node: &Node, condition: &Condition) -> String {
+fn seen(tree: &Tree, node: &Node, condition: &Condition, shot: Option<&Pixels>) -> String {
     let node_is = |word: &str| format!("{} is {word}", node.describe());
     match condition {
-        Condition::Is { state: State::Visible | State::Hidden, .. } => {
-            node_is(if shows(tree, node) { "visible" } else { "out of view" })
-        }
+        Condition::Is { state: State::Visible | State::Hidden, .. } => sight(tree, node, shot).says(node),
         Condition::Is { state: State::Enabled | State::Disabled, .. } => {
             node_is(if node.enabled { "enabled" } else { "disabled" })
         }
@@ -735,11 +767,48 @@ pub fn text(node: &Node) -> &str {
     node.value.as_deref().or(node.label.as_deref()).unwrap_or_default()
 }
 
-/// Whether a node's middle shows: in the window, and not scrolled out of a
-/// scroll area it's in.
+/// Whether a node's middle shows: in the window, not scrolled out of a
+/// scroll area it's in, and not covered by a node drawn over it.
 pub fn shows(tree: &Tree, node: &Node) -> bool {
+    sight(tree, node, None) == Sight::Visible
+}
+
+/// Whether a person could see a node, and if not, why not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sight {
+    Visible,
+    /// Its middle is outside the window, or scrolled out of its scroll area.
+    OutOfView,
+    /// A node drawn over it takes its middle.
+    Covered,
+    /// Nothing is painted in its area in the shot.
+    Unpainted,
+}
+
+impl Sight {
+    /// How a miss says it: `Button "Send" (id "send") at 10,20 is out of view`.
+    fn says(self, node: &Node) -> String {
+        let why = match self {
+            Sight::Visible => "visible",
+            Sight::OutOfView => "out of view",
+            Sight::Covered => "covered by something drawn over it",
+            Sight::Unpainted => "not painted: its area is one flat colour, the same as around it",
+        };
+        format!("{} is {why}", node.describe())
+    }
+}
+
+fn sight(tree: &Tree, node: &Node, shot: Option<&Pixels>) -> Sight {
     let inside = tree.nodes.first().is_none_or(|window| window.frame.contains(node.frame.center()));
-    !node.clipped && inside
+    if node.clipped || !inside {
+        Sight::OutOfView
+    } else if node.covered {
+        Sight::Covered
+    } else if shot.is_some_and(|shot| !shot.painted(&node.frame)) {
+        Sight::Unpainted
+    } else {
+        Sight::Visible
+    }
 }
 
 fn list<'a>(nodes: impl ExactSizeIterator<Item = &'a Node>) -> String {
@@ -1026,6 +1095,59 @@ mod tests {
         tree.nodes[0].children[1].frame.y = 900.;
         let outside = check(r#"{"node": "send", "is": "visible"}"#).evaluate(&tree).unwrap_err();
         assert!(outside.reason.ends_with("is out of view"), "{outside}");
+    }
+
+    #[test]
+    fn a_covered_node_isnt_visible() {
+        let mut tree = window();
+        tree.nodes[0].children[1].covered = true;
+        let covered = check(r#"{"node": "send", "is": "visible"}"#).evaluate(&tree).unwrap_err();
+        assert_eq!(covered.reason, r#"Button "Send" (id "send") at 10,20 is covered by something drawn over it"#);
+        assert!(check(r#"{"node": "send", "is": "hidden"}"#).evaluate(&tree).is_ok());
+        assert!(!shows(&tree, tree.find(&Target::Id("send".into())).unwrap()));
+    }
+
+    /// An 800 × 600 shot of a flat panel with the badge (`unread`, at
+    /// 10,20, 100 × 20) drawn in blue when `badge` says so.
+    fn panel(badge: bool) -> Pixels {
+        let mut rgba = Vec::new();
+        for y in 0..600 {
+            for x in 0..800 {
+                let drawn = badge && (10..110).contains(&x) && (20..40).contains(&y);
+                rgba.extend(if drawn { [20, 90, 200, 255] } else { [240, 240, 240, 255] });
+            }
+        }
+        Pixels::new(800, 600, rgba).unwrap()
+    }
+
+    #[test]
+    fn a_node_with_nothing_painted_isnt_visible() {
+        let tree = window();
+        let visible = check(r#"{"node": "unread", "is": "visible"}"#);
+        let hidden = check(r#"{"node": "unread", "is": "hidden"}"#);
+        assert!(visible.evaluate_in(&tree, Some(&panel(true))).is_ok());
+        let flat = visible.evaluate_in(&tree, Some(&panel(false))).unwrap_err();
+        assert_eq!(
+            flat.reason,
+            r#"Label "3" (id "unread") at 10,20 is not painted: its area is one flat colour, the same as around it"#
+        );
+        assert!(hidden.evaluate_in(&tree, Some(&panel(false))).is_ok());
+        assert!(hidden.evaluate_in(&tree, Some(&panel(true))).is_err());
+        // Without a shot, the tree alone says.
+        assert!(visible.evaluate_in(&tree, None).is_ok());
+    }
+
+    #[test]
+    fn only_visible_and_hidden_need_a_shot_and_only_when_it_could_change_the_answer() {
+        let needs = |json: &str, held: bool| check(json).condition.needs_shot(held);
+        assert!(needs(r#"{"node": "send", "is": "visible"}"#, true));
+        assert!(!needs(r#"{"node": "send", "is": "visible"}"#, false));
+        assert!(needs(r#"{"node": "send", "is": "not hidden"}"#, true));
+        assert!(needs(r#"{"node": "send", "is": "hidden"}"#, false));
+        assert!(!needs(r#"{"node": "send", "is": "hidden"}"#, true));
+        assert!(needs(r#"{"node": "send", "is": "not visible"}"#, false));
+        assert!(!needs(r#"{"node": "send", "is": "enabled"}"#, true));
+        assert!(!needs(r#""send""#, true));
     }
 
     #[test]

@@ -204,6 +204,7 @@ A node is one element of the app's accessibility tree, in the shape `crates/slat
 | `current` | boolean, optional | Whether it's the one you're on: the page, step or place in a set. | Never: GPUI has no way to set it | Never: Flutter has no current flag |
 | `hidden` | boolean, optional | In the tree but not drawn: offstage, or left out of what a screen reader reads. Written only when true. | Not read yet | `isHidden` |
 | `clipped` | boolean, optional | Its middle is out of view: outside the window, or scrolled out of a scroll area it's in. Written only when true. | Computed | Computed, the same way |
+| `covered` | boolean, optional | Something drawn over it takes its middle: a tap there would land on another node, not on it or one inside it. A plain container (a `GenericContainer` with no text or action) covers nothing itself, only what's in it does. Written only when true. | Computed from the tree, which is in drawing order | Computed from the semantics children's hit-test order, which is their painting order |
 | `frame` | object | Where it is: `x`, `y`, `width`, `height` in points from the window's top left. | Window points | Logical pixels in the `FlutterView` |
 | `enabled` | boolean | Whether it takes input. | AX enabled | `isEnabled`, or `true` when it has no enabled state |
 | `focused` | boolean | Whether it has the keyboard focus. | AX focused | `isFocused` |

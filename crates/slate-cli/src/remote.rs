@@ -8,6 +8,8 @@
 //! `until` with a condition reads it each time it changes, checking it on
 //! the Mac ([`slate::check`]). A `shows` also reads a fresh `GET /shot`
 //! with Vision on the Mac ([`crate::drawn`]), each time it looks.
+//! `visible` and `hidden` also look at a shot of the window, to tell
+//! whether anything is painted in the node's area ([`judge`]).
 //!
 //! A server that scrolls only a node a page at a time (`scroll_node` and
 //! `show` in `GET /info`, as slate_flutter does) gets a scroll step as pages,
@@ -19,6 +21,7 @@ use std::time::{Duration, Instant};
 use image::RgbaImage;
 use serde_json::{Value, json};
 use slate::check::{self, Check, Condition, Miss};
+use slate::pixels::Pixels;
 use slate::select::Selector;
 use slate::steps::{Edge, POLL, Place, Scroll, Step, Until};
 use slate::tree::{Node, Target, Tree};
@@ -189,7 +192,7 @@ pub fn until(client: &Client, until: &Until) -> Result<(), Problem> {
     let deadline = Instant::now() + Duration::from_millis(until.timeout);
     loop {
         let answer = client.tree()?;
-        let Err(miss) = until.evaluate(&answer.tree()) else {
+        let Err(miss) = judge(client, &until.check(), &answer.tree())? else {
             return Ok(());
         };
         let left = deadline.saturating_duration_since(Instant::now());
@@ -231,8 +234,36 @@ pub fn expect(client: &Client, check: &Check) -> Result<(), Problem> {
 /// `shows`, the text Vision reads in the node's area of a fresh shot. A
 /// shot that can't be taken or read is an error, not a miss.
 pub fn look(client: &Client, check: &Check) -> Result<Result<(), Miss>, Problem> {
-    let tree = client.tree()?.tree();
-    check.evaluate_with(&tree, |node| crate::drawn::read(&png(client)?, &node.frame))
+    judge(client, check, &client.tree()?.tree())
+}
+
+/// Whether `check` holds in `tree`, read from the server just now. When a
+/// shot could change the answer (`visible` that the tree says holds,
+/// `hidden` that it says doesn't), takes one and judges again with it, so
+/// a node with nothing painted in its area isn't visible. An app that
+/// can't take its shot is judged on the tree alone.
+pub fn judge(client: &Client, check: &Check, tree: &Tree) -> Result<Result<(), Miss>, Problem> {
+    let said = check.evaluate_with(tree, |node| crate::drawn::read(&png(client)?, &node.frame))?;
+    if !check.condition.needs_shot(said.is_ok()) {
+        return Ok(said);
+    }
+    let Some(shot) = pixels(client)? else {
+        return Ok(said);
+    };
+    Ok(check.evaluate_in(tree, Some(&shot)))
+}
+
+/// The window as [`Pixels`] in points, or `None` when the app can't take
+/// its own shot (or its server has no `GET /shot`).
+fn pixels(client: &Client) -> Result<Option<Pixels>, Problem> {
+    let png = match client.shot() {
+        Ok(png) => png,
+        Err(failure) if matches!(failure.code(), Some("unsupported" | "no_endpoint")) => return Ok(None),
+        Err(failure) => return Err(failure.into()),
+    };
+    let image = points(png)?;
+    let (width, height) = image.dimensions();
+    Ok(Pixels::new(width, height, image.into_raw()))
 }
 
 /// `GET /shot`, as the server sends it.
@@ -247,7 +278,11 @@ fn png(client: &Client) -> Result<Png, Problem> {
 
 /// `GET /shot`, scaled from device pixels to points.
 pub fn shot(client: &Client) -> Result<RgbaImage, Problem> {
-    let png = png(client)?;
+    points(png(client)?)
+}
+
+/// A shot's PNG, scaled from device pixels to points.
+fn points(png: Png) -> Result<RgbaImage, Problem> {
     let image = image::load_from_memory(&png.bytes)
         .map_err(|error| Problem::error(format!("the shot isn't a PNG: {error}")))?;
     let image = image.into_rgba8();
@@ -888,6 +923,62 @@ mod tests {
         assert_eq!(problem.kind, crate::report::Kind::Failure);
         assert_eq!(fake.lines(), ["GET /tree", "GET /tree", "GET /tree"]);
         assert!(check_act(&json!({"expect": "send"})).unwrap_err().contains("expect step"));
+    }
+
+    /// A server with the fake tree whose shot, at 3×, is a flat panel with
+    /// the Send button (10,20, 100 × 40) drawn on it when `drawn` says so.
+    fn shooting(drawn: bool) -> Fake {
+        Fake::start(move |request| match request.line().as_str() {
+            "GET /tree" => Reply::json(200, fake::tree()),
+            "GET /shot" => {
+                let image = RgbaImage::from_fn(393 * 3, 852 * 3, |x, y| {
+                    let send = (30..330).contains(&x) && (60..180).contains(&y);
+                    image::Rgba(if drawn && send { [20, 90, 200, 255] } else { [240, 240, 240, 255] })
+                });
+                let mut png = Vec::new();
+                image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+                Reply { body: png, headers: vec![("Slate-Scale".into(), "3".into())], ..Reply::default() }
+            }
+            _ => Reply::error(404, "no_endpoint", "no"),
+        })
+    }
+
+    #[test]
+    fn visible_and_hidden_look_at_the_shot_when_the_tree_says_visible() {
+        let check =
+            |fake: &Fake, json: Value| expect(&Client::new(fake.port, "t"), &serde_json::from_value(json).unwrap());
+        let drawn = shooting(true);
+        check(&drawn, json!({"node": "send", "is": "visible"})).unwrap();
+        assert!(check(&drawn, json!({"node": "send", "is": "hidden"})).is_err());
+        assert_eq!(drawn.lines(), ["GET /tree", "GET /shot", "GET /tree", "GET /shot"]);
+
+        let blank = shooting(false);
+        let problem = check(&blank, json!({"node": "send", "is": "visible"})).unwrap_err();
+        assert_eq!(
+            problem.message,
+            r#"Button "Send" (id "send") at 10,20 is not painted: its area is one flat colour, the same as around it"#
+        );
+        check(&blank, json!({"node": "send", "is": "hidden"})).unwrap();
+
+        // A check the tree settles takes no shot.
+        let settled = shooting(true);
+        check(&settled, json!({"node": "gone", "is": "hidden"})).unwrap();
+        check(&settled, json!({"node": "send", "is": "enabled"})).unwrap();
+        assert_eq!(settled.lines(), ["GET /tree", "GET /tree"]);
+    }
+
+    #[test]
+    fn an_app_that_cant_take_its_shot_is_judged_on_the_tree() {
+        let fake = server(&[]);
+        let client = Client::new(fake.port, "t");
+        expect(&client, &serde_json::from_value(json!({"node": "send", "is": "visible"})).unwrap()).unwrap();
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /tree" => Reply::json(200, fake::tree()),
+            _ => Reply::error(501, "unsupported", "no render"),
+        });
+        let client = Client::new(fake.port, "t");
+        expect(&client, &serde_json::from_value(json!({"node": "send", "is": "visible"})).unwrap()).unwrap();
+        assert_eq!(fake.lines(), ["GET /tree", "GET /shot"]);
     }
 
     #[test]

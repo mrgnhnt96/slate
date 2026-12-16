@@ -67,6 +67,7 @@ pub(super) fn server(act: impl Fn(&serde_json::Value) -> Reply + Send + Sync + '
         "GET /info" => Reply::json(200, fake::info(&["press", "focus", "type", "until"])),
         "GET /tree" => Reply::json(200, fake::tree()),
         "POST /act" => act(&request.json()),
+        "GET /shot" => Reply::error(501, "unsupported", "no render"),
         _ => Reply::json(200, json!({})),
     })
 }

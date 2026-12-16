@@ -51,6 +51,7 @@
 pub mod check;
 pub mod keys;
 pub mod menus;
+pub mod pixels;
 pub mod protocol;
 pub mod select;
 pub mod steps;

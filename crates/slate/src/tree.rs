@@ -79,6 +79,10 @@ pub struct Node {
     /// scroll area it's in. See [`Tree::mark_clipped`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub clipped: bool,
+    /// Something drawn after it, and so over it, takes its middle: a click
+    /// there would land on that instead. See [`Tree::mark_covered`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub covered: bool,
     /// What a step can do to it: `press`, `focus`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
@@ -450,16 +454,55 @@ impl Tree {
         fn walk(nodes: &mut [Node], view: Option<Frame>) {
             for node in nodes {
                 node.clipped = view.is_some_and(|view| !view.contains(node.frame.center()));
-                let clips = scrolls(node) || same_role("WebArea", &node.role);
-                let inner = match view {
-                    None if !node.frame.is_empty() => Some(node.frame),
-                    Some(view) if clips && !node.frame.is_empty() => Some(view.intersect(&node.frame)),
-                    view => view,
-                };
+                let inner = inner_view(node, view);
                 walk(&mut node.children, inner);
             }
         }
         walk(&mut self.nodes, None);
+    }
+
+    /// Marks each node whose middle something drawn over it takes: a node
+    /// later in the tree, and not inside it, whose frame holds that point
+    /// and which isn't hidden or scrolled out of view there. The tree is in
+    /// the order the app draws it, each child over the ones before it, so
+    /// this is the hit test a screen reader does (AccessKit's): the top
+    /// node at a point is the last one in the tree that holds it. Like
+    /// that hit test, a plain container (a `GenericContainer` with no text
+    /// or action) takes no point itself, only what's in it does: a layout
+    /// layer that fills the window, such as one that holds toasts, covers
+    /// only where it draws something.
+    pub fn mark_covered(&mut self) {
+        /// A node in drawing order: its frame, the area it shows in, whether
+        /// it's drawn, and where in the list its own nodes end.
+        struct Drawn {
+            frame: Frame,
+            view: Option<Frame>,
+            drawn: bool,
+            end: usize,
+        }
+        fn list(nodes: &[Node], view: Option<Frame>, hidden: bool, into: &mut Vec<Drawn>) {
+            for node in nodes {
+                let at = into.len();
+                let hidden = hidden || node.hidden;
+                into.push(Drawn { frame: node.frame, view, drawn: !hidden && takes_hits(node), end: 0 });
+                list(&node.children, inner_view(node, view), hidden, into);
+                into[at].end = into.len();
+            }
+        }
+        fn mark(nodes: &mut [Node], drawn: &[Drawn], at: &mut usize) {
+            for node in nodes {
+                let this = &drawn[*at];
+                let middle = this.frame.center();
+                node.covered = drawn[this.end..].iter().any(|over| {
+                    over.drawn && over.frame.contains(middle) && over.view.is_none_or(|view| view.contains(middle))
+                });
+                *at += 1;
+                mark(&mut node.children, drawn, at);
+            }
+        }
+        let mut drawn = Vec::new();
+        list(&self.nodes, None, false, &mut drawn);
+        mark(&mut self.nodes, &drawn, &mut 0);
     }
 
     /// The nodes `node` is in, the window first and its parent last.
@@ -497,6 +540,24 @@ impl Tree {
     pub fn write(&self, path: &Path) -> std::io::Result<()> {
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(path, text + "\n")
+    }
+}
+
+/// Whether a hit test can land on the node itself, not only on what's in
+/// it: anything but a container with no text or action.
+fn takes_hits(node: &Node) -> bool {
+    !same_role("GenericContainer", &node.role) || node.label.is_some() || !node.actions.is_empty()
+}
+
+/// The area what's inside `node` shows in, given the area `node` shows in:
+/// the top node (the window) starts it, and a scroll area or web view cuts
+/// it to its own frame.
+fn inner_view(node: &Node, view: Option<Frame>) -> Option<Frame> {
+    let clips = scrolls(node) || same_role("WebArea", &node.role);
+    match view {
+        None if !node.frame.is_empty() => Some(node.frame),
+        Some(view) if clips && !node.frame.is_empty() => Some(view.intersect(&node.frame)),
+        view => view,
     }
 }
 
@@ -683,6 +744,59 @@ mod tests {
         let row = tree.find(&target(r#"{"role": "row"}"#)).unwrap();
         assert_eq!(tree.scroll_area_of(row).unwrap().role, "ScrollArea");
         assert_eq!(tree.scroll_areas().len(), 1);
+    }
+
+    #[test]
+    fn a_node_drawn_later_over_a_middle_covers_it() {
+        let at = |x: f32, y: f32, width: f32, height: f32| Frame { x, y, width, height };
+        let mut list = node("List", Some("inbox"), None, vec![]);
+        list.frame = at(0., 0., 400., 300.);
+        list.actions = vec!["scroll_down".into()];
+        let mut row = node("Row", Some("row-1"), Some("Row 1"), vec![]);
+        row.frame = at(0., 0., 400., 40.);
+        let mut far = node("Row", Some("row-9"), Some("Row 9"), vec![]);
+        far.frame = at(0., 320., 400., 40.);
+        list.children = vec![row, far];
+        // A button inside a card: the card's own content doesn't cover it.
+        let mut button = node("Button", Some("send"), Some("Send"), vec![]);
+        button.frame = at(300., 400., 80., 30.);
+        let mut card = node("Group", Some("card"), None, vec![button]);
+        card.frame = at(250., 380., 200., 80.);
+        // A sheet drawn after the list, over its first row.
+        let mut sheet = node("Group", Some("sheet"), None, vec![]);
+        sheet.frame = at(0., 0., 400., 30.);
+        // A hidden popover over the card covers nothing.
+        let mut popover = node("Group", Some("popover"), None, vec![]);
+        popover.frame = at(250., 380., 200., 80.);
+        popover.hidden = true;
+        // A banner drawn first, under the list, where row-9 is scrolled to:
+        // row-9 doesn't cover it, being scrolled out of view there.
+        let mut banner = node("Group", Some("banner"), None, vec![]);
+        banner.frame = at(0., 320., 400., 40.);
+        // A layer that fills the window, drawn last, with a toast in its
+        // corner: only the toast covers anything.
+        let mut toast = node("Label", Some("toast"), Some("Saved"), vec![]);
+        toast.frame = at(600., 500., 200., 100.);
+        let mut layer = node("GenericContainer", None, None, vec![toast]);
+        layer.frame = at(0., 0., 800., 600.);
+        let mut under = node("Button", Some("under"), Some("Under"), vec![]);
+        under.frame = at(650., 520., 100., 40.);
+        let mut window = node("Window", None, None, vec![list, card, sheet, popover, under, layer]);
+        window.frame = at(0., 0., 800., 600.);
+        let mut tree = Tree { nodes: vec![window] };
+        tree.nodes[0].children.insert(0, banner);
+        tree.mark_clipped();
+        tree.mark_covered();
+        let covered = |id: &str| tree.find(&Target::Id(id.into())).unwrap().covered;
+        assert!(covered("row-1"));
+        assert!(!covered("sheet"));
+        assert!(!covered("send") && !covered("card"));
+        assert!(!covered("inbox"), "the list's middle is past the sheet");
+        assert!(!covered("banner"), "row-9 is scrolled out of view where it would cover the banner");
+        assert!(covered("under"), "the toast is over it");
+        assert!(!covered("sheet") && !covered("row-9"), "the layer itself covers nothing");
+        let json = serde_json::to_value(tree.find(&Target::Id("row-1".into())).unwrap()).unwrap();
+        assert_eq!(json["covered"], true);
     }
 
     #[test]
