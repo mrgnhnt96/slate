@@ -971,7 +971,7 @@ slate::look::on_text_size(cx, |scale, window, _| window.set_rem_size(window.rem_
 slate::look::on_locale(cx, |locale, _, _| component::set_locale(locale));
 ```
 
-The app reports what it took in `/info`'s and `shot.json`'s `look`. A Flutter app doesn't take them yet. That work, and the run checking that the app took them, is planned in [docs/time-and-look.md](docs/time-and-look.md), which has the details.
+A Flutter app takes them when it starts through `SlateServer.runApp` in place of `runApp`, and reads the time from `package:clock`'s `clock`. Either app reports what it took in `/info`'s `look`. A run that checks the app took them, and baselines in a folder per look, are planned. [docs/time-and-look.md](docs/time-and-look.md) has the details.
 
 Named test environments, which put the app's permissions, build and device in a known state before the first test, are planned in [docs/environments.md](docs/environments.md); none of it is built yet.
 
