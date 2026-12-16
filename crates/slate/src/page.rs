@@ -302,6 +302,7 @@ impl Accessibility {
             focused: node.focused,
             hidden: node.hidden,
             clipped: false,
+            covered: false,
             actions: node.actions.clone(),
             view: None,
             source: None,
