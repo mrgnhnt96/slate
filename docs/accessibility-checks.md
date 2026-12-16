@@ -2,7 +2,7 @@
 
 `slate doctor accessibility` and the `check accessibility` step report what a person using VoiceOver or a keyboard runs into on a screen: controls with no label, controls Tab can't reach, a Tab order that jumps against the reading order, text too faint to read and targets too small to hit.
 
-**Contents:** [Run the checks](#run-the-checks) · [The checks](#the-checks) · [Skip a node](#skip-a-node) · [The JSON](#the-json) · [Fail a test on findings](#fail-a-test-on-findings) · [Limits](#limits)
+**Contents:** [Run the checks](#run-the-checks) · [The checks](#the-checks) · [Skip a node](#skip-a-node) · [The JSON](#the-json) · [Fail a test on findings](#fail-a-test-on-findings) · [See each check catch something](#see-each-check-catch-something) · [Limits](#limits)
 
 ## Run the checks
 
@@ -65,7 +65,7 @@ When Tab focuses nothing at all, that's one finding for the whole window: `tab c
 
 Afterwards the doctor gives the focus back, with the `focus` act, to the node that had it before the first press. It can't when that node has no `focus` action, or when nothing had the focus: then the focus stays where Tab left it. With `--steps`, a screen with the same controls as one already walked isn't walked again.
 
-GPUI moves the focus on Tab only when the app binds Tab to `focus_next`, so an app with no such binding gets the "Tab focuses nothing" finding.
+GPUI moves the focus on Tab only when the app binds Tab to `focus_next`, so an app with no such binding gets the "Tab focuses nothing" finding. While nothing has the focus, GPUI sends keys only to the window, not to the app's views, so a binding on a view never hears the first Tab either. Give the root view a focus handle and focus it when the window opens, as `crates/slate/examples/hello.rs` does.
 
 ### Tab order
 
@@ -83,7 +83,9 @@ The doctor takes a shot of the window and looks at the pixels in each node's fra
 | A text field with a value | The frame, 3 points in from its edge | 4.5:1, or 3:1 for large text |
 | A control with a label and no shown node inside it, such as a button drawn as one node | The frame, 2 points in from its edge | 3:1 |
 
-The colour behind is the colour most of the frame's pixels are. Ink is every pixel at least 1.1:1 from it, and the text colour is the ink pixel at the 90th percentile of contrast, which is past the blended edges of the glyphs and short of a stray pixel. A frame with fewer than three ink pixels isn't checked. Text is large when its tallest line of ink, in points, divided by 0.85, is 24 points or more: WCAG's 18pt.
+It looks only at the part of the frame inside the lists and scroll areas the node is in, so a row half out of its list is measured where it shows, not over the list's border.
+
+The colour behind is the colour most of the frame's pixels are. Ink is every pixel at least 1.1:1 from it, but not the frame's outline: ink joined to a corner of the frame through pixels of about the corner's colour, such as what's behind a rounded card's corners or a border around it, and a point round that, where it blends. Text that touches a corner of its frame is left out with it. and the text colour is the ink pixel at the 90th percentile of contrast, which is past the blended edges of the glyphs and short of a stray pixel. A frame with fewer than three ink pixels isn't checked. Text is large when its tallest line of ink, in points, divided by 0.85, is 24 points or more: WCAG's 18pt.
 
 Disabled and clipped nodes aren't checked. The ratio is WCAG's (lighter luminance + 0.05) / (darker + 0.05), rounded down to two places, so 4.49 fails 4.5.
 
@@ -182,6 +184,25 @@ A skip file that's missing or doesn't read is an error, not a failure.
 In a steps file the step is `{"accessibility": {}}`, or `{"accessibility": {"skip": "a11y.skip"}}`. It plays only over the app's server: `slate drive --to`, slate.toml's app run as instances, or an app launched after `--` that serves. An app that plays its steps itself stops with an error at this step. It isn't an act form: [`POST /act`](protocol.md#post-act) answers `400 bad_request` to one.
 
 The step presses Tab through the window like the command does, every time it plays. When nothing had the focus before, the focus stays where Tab left it, so put the step where a test doesn't type next, or focus a node after it.
+
+## See each check catch something
+
+The hello example passes every check. Launched with `--break` and a check's name, it gets that check wrong once:
+
+```sh
+cargo build -p slate --example hello --features render
+slate doctor a11y --steps crates/slate/examples/hello.a11y.slate -- target/debug/examples/hello --break contrast
+```
+
+| `--break` | What it gets wrong |
+| --- | --- |
+| `label` | The "Clicked" button has no label |
+| `tab` | Tab never stops on the "Clicked" button |
+| `order` | Tab reaches the "Clicked" button last, after the list |
+| `contrast` | The "Blue" card's text is faint against it |
+| `size` | The volume slider is 8 points tall, close under the pad |
+
+`scripts/prove.sh` runs hello as it is and with each `--break`, and fails unless the clean run finds nothing and each broken one finds its own check and no other.
 
 ## Limits
 
