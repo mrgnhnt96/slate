@@ -204,7 +204,7 @@ A node that came into the tree, or left it, during the step is listed as added o
 | --- | --- |
 | Tree states | All eight are in the tree, selectors and node fields. A Mac app reports `selected`, `checked` and `expanded` from what the app set (a row's `selected` included), with `disabled` and `focused`; a web view in it adds `busy`, `invalid` and `current`. A Flutter app reports `selected`, `checked`, `expanded`, `disabled`, `focused` and `invalid`. |
 | `is <state>` | All eight check the tree only, and there's no pixel check. |
-| `is visible` | Its middle is in the window and not scrolled out of its scroll area. Covered, transparent and unpainted nodes count as visible. |
+| `is visible` | Its middle is in the window, not scrolled out of a scroll area or web view, and not `covered` by a node drawn over it. The slate command also takes a shot when the tree says a node is visible (or isn't hidden) and fails one whose area is one flat colour, the same as at least half of the 2-point ring around it, to 8 of 255. An app that can't take its own shot, and a steps file the app plays itself, judge the tree alone. Clips other than scroll areas and web views aren't in the tree, so they don't count. A fully transparent Flutter widget leaves the semantics tree; a transparent GPUI one is caught only where it would sit on a flat colour. |
 | `shows` | Built: on the Mac and on a phone connection's shot, read with Vision on the Mac. |
 | Script values | An `expect` takes a script value as its subject, and there's no `assume`. |
 | The report | Shows each step's time, expected and actual, and the shots it saved, but no state changes. |

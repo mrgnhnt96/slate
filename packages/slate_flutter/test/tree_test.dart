@@ -1,5 +1,6 @@
 import 'dart:ui' show SemanticsRole, SemanticsValidationResult;
 
+import 'package:flutter/semantics.dart' show OrdinalSortKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:slate_flutter/src/driver.dart';
@@ -203,6 +204,67 @@ void main() {
     expect(below, isNotEmpty);
     expect(below.every((row) => row.clipped), isTrue);
     expect(tree.outOfView(below.first), isTrue);
+    driver.dispose();
+  });
+
+  testWidgets('a node painted over another\'s middle covers it, whatever order they read in', (tester) async {
+    Widget box(String id, double left, double top, double width, double height, {double? sort}) => Positioned(
+      left: left,
+      top: top,
+      width: width,
+      height: height,
+      child: Semantics(
+        sortKey: sort == null ? null : OrdinalSortKey(sort),
+        identifier: id,
+        container: true,
+        button: true,
+        label: id,
+        onTap: () {},
+        child: const SizedBox.expand(),
+      ),
+    );
+    final driver = await drive(
+      tester,
+      Stack(
+        children: [
+          box('under', 10, 10, 100, 40, sort: 2),
+          // Painted after `under` and over its middle, but read before it.
+          box('sheet', 0, 0, 200, 40, sort: 1),
+          box('free', 300, 10, 100, 40, sort: 3),
+          box('corner', 650, 520, 100, 40, sort: 4),
+          // A layer that fills the view, painted last: only its toast
+          // covers anything.
+          Positioned.fill(
+            child: Semantics(
+              container: true,
+              sortKey: const OrdinalSortKey(5),
+              child: Align(
+                alignment: Alignment.bottomRight,
+                child: Semantics(
+                  identifier: 'toast',
+                  container: true,
+                  label: 'Saved',
+                  child: const SizedBox(width: 200, height: 100),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    final tree = await driver.read();
+    final nodes = {
+      for (final (node, _) in tree.all)
+        if (node.id != null) node.id!: node,
+    };
+    final read = [for (final (node, _) in tree.all) node.id].whereType<String>().toList();
+    expect(read.indexOf('sheet'), lessThan(read.indexOf('under')), reason: 'the sheet reads first');
+    expect(nodes['under']!.covered, isTrue);
+    expect(nodes['under']!.toJson(), containsPair('covered', true));
+    expect(nodes['sheet']!.covered, isFalse);
+    expect(nodes['sheet']!.toJson().containsKey('covered'), isFalse);
+    expect(nodes['free']!.covered, isFalse, reason: 'the layer itself covers nothing');
+    expect(nodes['corner']!.covered, isTrue, reason: 'the toast is over it');
     driver.dispose();
   });
 

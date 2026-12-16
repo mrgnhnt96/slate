@@ -86,12 +86,22 @@ class SlateNode {
     final flags = data.flagsCollection;
     // A node that merges what's under it speaks for all of it, as a screen
     // reader reads it, so its children aren't nodes of their own.
-    final children = node.mergeAllDescendantsIntoThisNode
-        ? const <SlateNode>[]
-        : [
-            for (final child in node.debugListChildrenInOrder(DebugSemanticsDumpOrder.traversalOrder))
-              SlateNode.read(child, transform, pixelRatio),
-          ];
+    // Children go in the order a screen reader reads them; each keeps its
+    // place in the order they're painted (Flutter's inverse hit-test
+    // order), which [SlateTree.markCovered] needs.
+    final List<SlateNode> children;
+    if (node.mergeAllDescendantsIntoThisNode) {
+      children = const [];
+    } else {
+      final painted = {
+        for (final (index, child) in node.debugListChildrenInOrder(DebugSemanticsDumpOrder.inverseHitTest).indexed)
+          child.id: index,
+      };
+      children = [
+        for (final child in node.debugListChildrenInOrder(DebugSemanticsDumpOrder.traversalOrder))
+          SlateNode.read(child, transform, pixelRatio)..paintOrder = painted[child.id] ?? 0,
+      ];
+    }
     final label = data.label.isNotEmpty ? data.label : data.tooltip;
     final read = SlateNode(
       ref: node.id,
@@ -161,6 +171,10 @@ class SlateNode {
 
   bool get _empty => _bare && id == null && children.isEmpty;
 
+  /// Whether a tap can land on the node itself, not only on what's in it:
+  /// anything but a container with no text or action.
+  bool get _takesHits => role != 'GenericContainer' || label != null || actions.isNotEmpty;
+
   /// The one node in [nodes] that isn't empty. Empty leaves, such as a
   /// slider's overlay, don't count.
   static SlateNode? _only(List<SlateNode> nodes) {
@@ -208,6 +222,15 @@ class SlateNode {
 
   /// Its middle is out of view. Set by [SlateTree.markClipped].
   bool clipped = false;
+
+  /// Something painted over it takes its middle. Set by
+  /// [SlateTree.markCovered].
+  bool covered = false;
+
+  /// Its place among its siblings in the order they're painted, the first
+  /// at the bottom. Siblings with the same place are painted in the order
+  /// [children] has them.
+  int paintOrder = 0;
   final SlateFrame frame;
   final bool enabled;
   final bool focused;
@@ -244,6 +267,7 @@ class SlateNode {
     'invalid': ?invalid,
     if (hidden) 'hidden': true,
     if (clipped) 'clipped': true,
+    if (covered) 'covered': true,
     'frame': frame.toJson(),
     'enabled': enabled,
     'focused': focused,
@@ -256,6 +280,7 @@ class SlateNode {
 class SlateTree {
   SlateTree(this.nodes) {
     markClipped();
+    markCovered();
   }
 
   /// Reads the tree under [root], the view's root semantics node, whose
@@ -301,19 +326,47 @@ class SlateTree {
     void walk(List<SlateNode> nodes, SlateFrame? view) {
       for (final node in nodes) {
         node.clipped = view != null && !view.contains(node.frame.center);
-        final SlateFrame? inner;
-        if (view == null && !node.frame.isEmpty) {
-          inner = node.frame;
-        } else if (view != null && _scrolls(node) && !node.frame.isEmpty) {
-          inner = view.intersect(node.frame);
-        } else {
-          inner = view;
-        }
-        walk(node.children, inner);
+        walk(node.children, _innerView(node, view));
       }
     }
 
     walk(nodes, null);
+  }
+
+  /// Marks each node whose middle something painted over it takes: a node
+  /// painted later, and not inside it, whose frame holds that point and
+  /// which isn't hidden or scrolled out of view there. That's the node a
+  /// tap there would hit. A plain container (no role, text or action)
+  /// takes no point itself, only what's in it does, so a layer that fills
+  /// the view covers only where it has something. The same rule as
+  /// `tree.rs`, which gets the tree already in painting order.
+  void markCovered() {
+    final painted = <_Painted>[];
+    void list(List<SlateNode> nodes, SlateFrame? view, bool hidden) {
+      final order = nodes.indexed.toList()
+        ..sort((a, b) {
+          final byPaint = a.$2.paintOrder.compareTo(b.$2.paintOrder);
+          return byPaint != 0 ? byPaint : a.$1.compareTo(b.$1);
+        });
+      for (final (_, node) in order) {
+        final inside = hidden || node.hidden;
+        final at = painted.length;
+        painted.add(_Painted(node, view, drawn: !inside && node._takesHits));
+        list(node.children, _innerView(node, view), inside);
+        painted[at].end = painted.length;
+      }
+    }
+
+    list(nodes, null, false);
+    for (final below in painted) {
+      final middle = below.node.frame.center;
+      below.node.covered = painted
+          .skip(below.end)
+          .any(
+            (over) =>
+                over.drawn && over.node.frame.contains(middle) && (over.view == null || over.view!.contains(middle)),
+          );
+    }
   }
 
   /// Whether a press there would land outside the view, or in a part of a
@@ -324,6 +377,26 @@ class SlateTree {
   Map<String, Object?> toJson() => {
     'nodes': [for (final node in nodes) node.toJson()],
   };
+}
+
+/// A node in painting order: the area it shows in, whether a tap can land
+/// on it, and where in the list the nodes inside it end.
+class _Painted {
+  _Painted(this.node, this.view, {required this.drawn});
+
+  final SlateNode node;
+  final SlateFrame? view;
+  final bool drawn;
+  int end = 0;
+}
+
+/// The area what's inside [node] shows in, given the area [node] shows in:
+/// the top node (the view) starts it, and a scroll area cuts it to its own
+/// frame.
+SlateFrame? _innerView(SlateNode node, SlateFrame? view) {
+  if (view == null && !node.frame.isEmpty) return node.frame;
+  if (view != null && _scrolls(node) && !node.frame.isEmpty) return view.intersect(node.frame);
+  return view;
 }
 
 bool _scrolls(SlateNode node) => node.role == 'ScrollView' || node.actions.any((action) => action.startsWith('scroll'));
