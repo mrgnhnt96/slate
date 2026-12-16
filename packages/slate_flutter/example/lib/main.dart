@@ -1,3 +1,4 @@
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:slate_flutter/slate_flutter.dart';
@@ -11,7 +12,11 @@ void main() {
 /// disabled one, a long press, a text field, a switch, a slider and a long
 /// list, each with a `Semantics` identifier, a details page to go back
 /// from, and a button that asks the OS for a permission, so its prompt is
-/// there to tap by label.
+/// there to tap by label. Each state the tree reports changes on screen
+/// with a tell a person can see: a row taps selected and fills, "More"
+/// expands and flips its arrow, "Reset" is disabled and dimmed until there's
+/// a count, and the code field is invalid, with a red border, while it has
+/// anything but digits.
 class ExampleApp extends StatelessWidget {
   const ExampleApp({super.key});
 
@@ -34,14 +39,18 @@ class _ExampleScreenState extends State<ExampleScreen> {
   bool _on = false;
   double _volume = 0.5;
   String _permission = 'not asked';
+  int? _picked;
+  bool _more = false;
+  String _code = '';
+
+  bool get _codeOk => RegExp(r'^\d*$').hasMatch(_code);
 
   /// Asks the OS for a runtime permission (notifications, or the camera on
   /// Android before 13): it shows its own prompt, which the app's tree
   /// never has.
   Future<void> _ask() async {
-    final answer = await const MethodChannel(
-      'slate_example/permission',
-    ).invokeMethod<String>('ask');
+    final answer = await const MethodChannel('slate_example/permission')
+        .invokeMethod<String>('ask');
     setState(() => _permission = answer ?? 'unknown');
   }
 
@@ -110,20 +119,83 @@ class _ExampleScreenState extends State<ExampleScreen> {
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Semantics(
-              identifier: 'name',
-              child: const TextField(
-                decoration: InputDecoration(labelText: 'Name'),
-              ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Semantics(
+                    identifier: 'name',
+                    child: const TextField(
+                      decoration: InputDecoration(labelText: 'Name'),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Semantics(
+                    identifier: 'code',
+                    validationResult: _codeOk
+                        ? SemanticsValidationResult.valid
+                        : SemanticsValidationResult.invalid,
+                    child: TextField(
+                      onChanged: (code) => setState(() => _code = code),
+                      decoration: InputDecoration(
+                        labelText: 'Code',
+                        enabledBorder: _codeOk
+                            ? null
+                            : const UnderlineInputBorder(
+                                borderSide: BorderSide(
+                                  color: Colors.red,
+                                  width: 2,
+                                ),
+                              ),
+                        focusedBorder: _codeOk
+                            ? null
+                            : const UnderlineInputBorder(
+                                borderSide: BorderSide(
+                                  color: Colors.red,
+                                  width: 2,
+                                ),
+                              ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
-          Semantics(
-            identifier: 'dark',
-            child: SwitchListTile(
-              title: const Text('Dark'),
-              value: _on,
-              onChanged: (on) => setState(() => _on = on),
-            ),
+          Row(
+            children: [
+              Expanded(
+                child: Semantics(
+                  identifier: 'dark',
+                  child: SwitchListTile(
+                    title: const Text('Dark'),
+                    value: _on,
+                    onChanged: (on) => setState(() => _on = on),
+                  ),
+                ),
+              ),
+              Semantics(
+                identifier: 'more',
+                expanded: _more,
+                child: TextButton.icon(
+                  onPressed: () => setState(() => _more = !_more),
+                  icon: Icon(_more ? Icons.expand_less : Icons.expand_more),
+                  label: const Text('More'),
+                ),
+              ),
+              Semantics(
+                identifier: 'reset',
+                child: TextButton(
+                  onPressed: _count == 0
+                      ? null
+                      : () => setState(() => _count = 0),
+                  child: const Text('Reset'),
+                ),
+              ),
+              const SizedBox(width: 8),
+            ],
           ),
           Semantics(
             identifier: 'volume',
@@ -140,7 +212,12 @@ class _ExampleScreenState extends State<ExampleScreen> {
                 itemCount: 50,
                 itemBuilder: (context, index) => Semantics(
                   identifier: 'row-$index',
-                  child: ListTile(title: Text('Row $index')),
+                  child: ListTile(
+                    title: Text('Row $index'),
+                    selected: _picked == index,
+                    selectedTileColor: Colors.blue.shade100,
+                    onTap: () => setState(() => _picked = index),
+                  ),
                 ),
               ),
             ),
