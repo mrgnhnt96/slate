@@ -29,6 +29,11 @@
 //! controls are in the accessibility tree (each has an id, a role, a label and
 //! an accessibility id), so a drive can wait for, press, focus and type into
 //! them by name. Clicking a row selects it.
+//!
+//! Built with `HELLO_UNDRAWN_ROW=1` in the environment, row 3 is selected in
+//! the tree but never drawn highlighted: a state a person can't see, for the
+//! visible-state proof (`scripts/prove-visible.sh`) to show that a state
+//! expect fails on it.
 
 use std::time::{Duration, Instant};
 
@@ -39,6 +44,8 @@ use gpui_kit::*;
 actions!(hello, [TogglePalette, Next, Previous]);
 
 const ROWS: usize = 24;
+/// Set at build time: row 3 then draws no highlight when it's selected.
+const UNDRAWN_ROW: bool = option_env!("HELLO_UNDRAWN_ROW").is_some();
 const TICKS: u32 = 5;
 const FRUITS: [&str; 3] = ["Apple", "Pear", "Plum"];
 /// How long a press on the pad lasts before it counts as held.
@@ -173,7 +180,7 @@ impl Hello {
                     }))
                     .px(px(12.))
                     .py(px(4.))
-                    .when(selected, |row| row.bg(rgb(0x1565c0)).text_color(rgb(0xffffff)))
+                    .when(selected && !(UNDRAWN_ROW && row == 2), |row| row.bg(rgb(0x1565c0)).text_color(rgb(0xffffff)))
                     .child(format!("Row {}", row + 1))
             }))
     }
@@ -256,7 +263,7 @@ impl Hello {
                                     .border_1()
                                     .border_color(rgb(0xbdb6a6))
                                     .bg(rgb(0xffffff))
-                                    .child(format!("{fruit} ▾")),
+                                    .child(format!("{fruit} {}", if self.fruits_open { "▴" } else { "▾" })),
                             )
                             .when(self.fruits_open, |dropdown| dropdown.child(deferred(self.fruits(cx)))),
                     ),

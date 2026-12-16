@@ -219,3 +219,4 @@ In `report.json`, each step has a `changes` list:
 | `shows` | Built: on the Mac and on a phone connection's shot, read with Vision on the Mac. |
 | Script values | Built as written above: `slate check` and slate-lsp flag them, and `assume` checks them. |
 | The report | Built: `report.html` and `report.json` list each step's state changes, in tests that check a state. |
+| The proof | [`scripts/prove-visible.sh`](../scripts/prove-visible.sh) plays [`visible.slate`](../crates/slate/examples/visible/visible.slate) on the hello example and the `slate_flutter` example on an iOS simulator, and checks that a hello build with row 3 selected in the tree but not drawn fails at `expect #row-3 is selected`. `busy` and `current` aren't in it: neither app can set them. |
