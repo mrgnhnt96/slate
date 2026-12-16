@@ -97,7 +97,7 @@ impl Kind {
                 "idb ui, an idb process a touch"
             }
             Kind::Simulator => "idb_companion over gRPC, one connection a run",
-            Kind::Iphone => "CoreDevice HID, a worker kept warm between runs",
+            Kind::Iphone => "CoreDevice HID, or WebDriverAgent before iOS 27, a worker kept warm between runs",
         }
     }
 
