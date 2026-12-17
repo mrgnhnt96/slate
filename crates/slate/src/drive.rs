@@ -288,6 +288,10 @@ pub(crate) async fn frame(handle: AnyWindowHandle, cx: &mut AsyncApp) {
 }
 
 pub(crate) fn dispatch(handle: AnyWindowHandle, event: PlatformInput, cx: &mut AsyncApp) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if crate::pick::takes(handle, &event) {
+        return Ok(());
+    }
     cx.update_window(handle, |_, window, cx| {
         window.dispatch_event(event, cx);
     })
@@ -558,8 +562,10 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
                 PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }),
                 cx,
             );
+            #[cfg(target_os = "macos")]
+            let handle = window.window_handle();
             for click_count in 1..=click.count as usize {
-                window.dispatch_event(
+                for event in [
                     PlatformInput::MouseDown(MouseDownEvent {
                         button,
                         position,
@@ -567,12 +573,14 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
                         click_count,
                         first_mouse: false,
                     }),
-                    cx,
-                );
-                window.dispatch_event(
                     PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }),
-                    cx,
-                );
+                ] {
+                    #[cfg(target_os = "macos")]
+                    if crate::pick::takes(handle, &event) {
+                        continue;
+                    }
+                    window.dispatch_event(event, cx);
+                }
             }
         }
         Step::Move(to) => {

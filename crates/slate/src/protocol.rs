@@ -24,6 +24,9 @@ pub const ENV_STEPS: &str = "SLATE_STEPS";
 /// `SLATE_OUT=<folder>`: where a drive's shots and its
 /// [`DRIVE_FILE`](crate::steps::DRIVE_FILE) go. `SLATE_STEPS` needs it.
 pub const ENV_OUT: &str = "SLATE_OUT";
+/// Set to `1` by `slate pick`: the app runs shown, with an overlay that
+/// names the node under the pointer.
+pub const ENV_PICK: &str = "SLATE_PICK";
 
 /// The shot description the app writes into `SLATE_DIR` once the wait is up.
 pub const SHOT_FILE: &str = "shot.json";

@@ -103,6 +103,9 @@ mod native;
 #[cfg(all(feature = "gpui", target_os = "macos"))]
 mod page;
 
+#[cfg(all(feature = "gpui", target_os = "macos"))]
+mod pick;
+
 #[cfg(feature = "gpui")]
 mod render;
 

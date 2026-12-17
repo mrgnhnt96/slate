@@ -976,6 +976,119 @@ fn ns_window(window: &impl HasWindowHandle) -> Result<Id, String> {
     if ns_window.is_null() { Err("the view has no window yet".into()) } else { Ok(ns_window) }
 }
 
+/// An NSWindow, held while it's open: `slate pick` places its overlay over
+/// the window it picks in, outside either one's GPUI update.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Panel(Id);
+
+impl Panel {
+    pub(crate) fn of(window: &impl HasWindowHandle) -> Result<Self, String> {
+        ns_window(window).map(Self)
+    }
+
+    /// The content's place on screen, the rect the window's tree frames
+    /// count from.
+    fn content(self) -> NSRect {
+        // SAFETY: `self.0` is a live NSWindow (the caller keeps it open), on
+        // the main thread; both getters answer an NSRect.
+        unsafe {
+            let frame: NSRect = msg_send![self.0, frame];
+            msg_send![self.0, contentRectForFrameRect: frame]
+        }
+    }
+}
+
+// NSWindowStyleMask: a borderless panel that never activates the app.
+const BORDERLESS: usize = 0;
+const NONACTIVATING_PANEL: usize = 1 << 7;
+/// `NSWindowAbove`.
+const ABOVE: isize = 1;
+
+/// Makes `overlay` a borderless, shadowless window that lets every click
+/// through to what's under it, lays it over `main`'s content, at `main`'s
+/// level, and makes it a child of `main`, so it moves with it and stays just
+/// above it, never above other apps' windows.
+pub(crate) fn lay_over(overlay: Panel, main: Panel) {
+    // SAFETY: both are live NSWindows on the main thread; plain setters.
+    unsafe {
+        let _: () = msg_send![overlay.0, setStyleMask: BORDERLESS | NONACTIVATING_PANEL];
+        let _: () = msg_send![overlay.0, setIgnoresMouseEvents: YES];
+        let _: () = msg_send![overlay.0, setHasShadow: NO];
+        // A panel hides when its app isn't the active one; this one stays
+        // with the window it's over.
+        let _: () = msg_send![overlay.0, setHidesOnDeactivate: NO];
+        let level: isize = msg_send![main.0, level];
+        let _: () = msg_send![overlay.0, setLevel: level];
+        let _: () = msg_send![main.0, addChildWindow: overlay.0 ordered: ABOVE];
+    }
+    follow(overlay, main);
+}
+
+/// Moves `overlay` onto `main`'s content when it isn't there: after `main`
+/// is resized, or moved to a screen of another scale.
+pub(crate) fn follow(overlay: Panel, main: Panel) {
+    let content = main.content();
+    let same = |a: NSRect, b: NSRect| {
+        (a.origin.x - b.origin.x).abs() < 0.5
+            && (a.origin.y - b.origin.y).abs() < 0.5
+            && (a.size.width - b.size.width).abs() < 0.5
+            && (a.size.height - b.size.height).abs() < 0.5
+    };
+    // SAFETY: as in `lay_over`. The overlay is borderless, so its frame is
+    // its content.
+    unsafe {
+        let frame: NSRect = msg_send![overlay.0, frame];
+        if !same(frame, content) {
+            let _: () = msg_send![overlay.0, setFrame: content display: YES];
+        }
+    }
+}
+
+/// Left clicks a person made in the window `slate pick` watches, since it
+/// started, waiting to be picked up.
+static PICK_CLICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+// NSEventMask and NSEventType values for the left button, and the option key
+// of NSEventModifierFlags.
+const LEFT_DOWN: u64 = 1;
+const LEFT_UP: u64 = 2;
+const OPTION: usize = 1 << 19;
+
+/// Keeps a person's left clicks in `main` from the app while `slate pick`
+/// runs, and counts each for [`take_pick_click`]. An option-click goes to
+/// the app as ever, so a person can still use it to get to a screen.
+pub(crate) fn watch_clicks(main: Panel) {
+    let window = main.0 as usize;
+    let handler = block2::RcBlock::new(move |event: *mut c_void| -> *mut c_void {
+        let event = event.cast::<Object>();
+        // SAFETY: AppKit hands the handler a live NSEvent, on the main
+        // thread; these getters work on every mouse event.
+        let (kind, flags, on): (u64, usize, Id) =
+            unsafe { (msg_send![event, type], msg_send![event, modifierFlags], msg_send![event, window]) };
+        if on as usize != window || flags & OPTION != 0 {
+            return event.cast();
+        }
+        if kind == LEFT_UP {
+            PICK_CLICKS.fetch_add(1, Ordering::Relaxed);
+        }
+        std::ptr::null_mut()
+    });
+    let mask: u64 = (1 << LEFT_DOWN) | (1 << LEFT_UP);
+    // SAFETY: on the main thread; AppKit copies the block and keeps the
+    // monitor until it's removed, which it never is: `slate pick` lasts as
+    // long as the app.
+    unsafe {
+        let handler = block2::RcBlock::as_ptr(&handler).cast::<c_void>();
+        let _: Id = msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: mask handler: handler];
+    }
+}
+
+/// Whether a person clicked in the window `slate pick` watches since the
+/// last time this was asked.
+pub(crate) fn take_pick_click() -> bool {
+    PICK_CLICKS.swap(0, Ordering::Relaxed) > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

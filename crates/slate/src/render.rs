@@ -23,6 +23,23 @@ pub(crate) struct Frame {
 #[cfg(not(feature = "render"))]
 pub(crate) enum Frame {}
 
+#[cfg(feature = "render")]
+impl Frame {
+    /// Lays a window drawn over this one (`slate pick`'s overlay, the same
+    /// size) over the frame. `render_to_image` gives straight alpha.
+    pub(crate) fn lay_over(&mut self, image: &image::RgbaImage) {
+        let mut pixels = image.as_raw().clone();
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            let alpha = u16::from(pixel[3]);
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            }
+        }
+        let layer = Layer { x: 0, y: 0, width: image.width(), height: image.height(), opacity: 1.0, pixels };
+        over(&mut self.image, &layer);
+    }
+}
+
 /// How long WebKit gets to hand over a web view's picture. It takes a few
 /// milliseconds, so running out means it never will.
 #[cfg(feature = "render")]

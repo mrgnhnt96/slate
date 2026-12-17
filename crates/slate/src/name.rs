@@ -131,6 +131,42 @@ pub fn what(role: &str, label: Option<&str>) -> String {
     }
 }
 
+/// What `slate pick` says about a node: its role and label, and whether its
+/// selector picks it by itself.
+pub fn about(node: &Node, name: &Name) -> String {
+    let what = what(&node.role, node.label.as_deref().filter(|label| !label.is_empty()));
+    if name.unique {
+        format!("{what} \u{b7} unique")
+    } else {
+        format!("{what} \u{b7} not unique: {} nodes match, so it counts", name.matches)
+    }
+}
+
+/// A node's states as `slate pick` lists them: enabled or disabled, focused
+/// when it is, then each state the node has, as `checked` or `not checked`,
+/// and its value when it has one.
+pub fn states(node: &Node) -> String {
+    use crate::tree::{NODE_STATES, NodeState};
+    let mut states = vec![if node.enabled { "enabled".to_owned() } else { "disabled".to_owned() }];
+    if node.focused {
+        states.push("focused".into());
+    }
+    for (word, state) in NODE_STATES {
+        if matches!(state, NodeState::Disabled | NodeState::Focused) {
+            continue;
+        }
+        match node.state(*state) {
+            Some(true) => states.push((*word).into()),
+            Some(false) => states.push(format!("not {word}")),
+            None => {}
+        }
+    }
+    if let Some(value) = node.value.as_deref().filter(|value| !value.is_empty()) {
+        states.push(format!("value {}", quote(value)));
+    }
+    states.join(", ")
+}
+
 /// The nodes a selector would see, hidden ones left out, each with the id
 /// of the nearest node it's in.
 pub fn shown<'a>(nodes: &'a [Node], within: Option<&'a str>, into: &mut Vec<(&'a Node, Option<&'a str>)>) {
@@ -246,5 +282,24 @@ mod tests {
         assert_eq!(role_word("ListItem"), "listitem");
         assert_eq!(role_word("AXStaticText"), "statictext");
         assert_eq!(role_word("3d"), "*");
+    }
+
+    #[test]
+    fn pick_says_what_the_node_is_and_what_states_it_has() {
+        let tree = mail();
+        let send = tree.find(&Target::Id("send".into())).unwrap();
+        assert_eq!(about(send, &name(&tree, send)), "Button \"Send\" \u{b7} unique");
+        let mut node = send.clone();
+        node.enabled = true;
+        assert_eq!(states(&node), "enabled");
+        node.enabled = false;
+        node.focused = true;
+        node.checked = Some(false);
+        node.expanded = Some(true);
+        node.value = Some("50".into());
+        assert_eq!(states(&node), r#"disabled, focused, not checked, expanded, value "50""#);
+        let alike = Name { selector: "row nth 2".into(), unique: false, matches: 3 };
+        node.label = None;
+        assert_eq!(about(&node, &alike), "Button \u{b7} not unique: 3 nodes match, so it counts");
     }
 }
