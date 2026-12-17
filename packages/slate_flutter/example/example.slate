@@ -32,3 +32,27 @@ test "tap, type and switch by node" @phone {
   tree "after"
   shot "end"
 }
+
+test "drag in stages, checked and shot mid-drag" @phone {
+  tap #details
+  wait for #chip within 3s
+  expect text(#bin-a) == "Bin A"
+
+  press #chip
+  move to #bin-a
+  wait for text(#bin-a) == "Bin A: chip over it" within 3s
+  expect text(#bin-b) == "Bin B"
+  shot "mid-drag"
+  release
+  wait for text(#bin-a) == "Bin A: chip" within 3s
+
+  press #chip
+  move to #bin-b over 200ms
+  expect text(#bin-b) == "Bin B: chip over it"
+  release
+  wait for text(#bin-b) == "Bin B: chip" within 3s
+  expect text(#bin-a) == "Bin A"
+
+  back
+  wait for #add within 3s
+}
