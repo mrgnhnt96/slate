@@ -232,8 +232,9 @@ const GROUPS: &[Group] = &[
     },
     Group {
         name: "Environments and builds",
-        summary: "Set a device's build and permissions up before the tests; fetch a build from a URL into the cache.",
-        commands: &["env up", "build fetch"],
+        summary: "Check environments without a device, set a device's build and permissions up before the tests, \
+                  and fetch a build from a URL into the cache.",
+        commands: &["env check", "env up", "build fetch"],
     },
     Group {
         name: "Checking an app",

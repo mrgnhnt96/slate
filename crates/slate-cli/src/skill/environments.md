@@ -13,6 +13,7 @@ provides = ["fresh-install", "camera-unasked"]
 ```
 
 - `slate explain env.<name>.<key>` says what each key takes; `slate explain camera` and `slate explain not-asked` each permission and state.
+- `slate env check` reads every environment without a device and exits 2 on an unknown key, permission or state, a `fresh-install` it can't have, or a `build` that isn't there or doesn't answer. Run it after editing one.
 - `slate config --env <name>` prints the environment and where each key came from. `slate.local.toml` can give its own `[env.<name>]` keys, for one person's devices.
 - `--env` takes one environment on one device: `--parallel` above 1 is refused.
 - slate doesn't boot a simulator or start an emulator: one that isn't running stops the run.
