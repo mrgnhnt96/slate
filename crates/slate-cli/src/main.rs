@@ -14,6 +14,7 @@ mod doctor;
 mod drawn;
 mod drive;
 mod env;
+mod explain;
 #[cfg(test)]
 mod fake;
 mod help;
@@ -30,6 +31,7 @@ mod report;
 mod rerun;
 mod run;
 mod shoot;
+mod skill;
 mod tell;
 mod touch;
 mod values;
@@ -101,6 +103,35 @@ enum Command {
     ///
     /// Example: slate help --json
     Help(help::HelpArgs),
+    /// Say what a name means: an exit code, a server error code, a report status, a slate.toml key, an
+    /// [env.<name>] key, a permission and its states, a need, or a step. Words list the names with all of them
+    /// in; no words lists every name. Exits 2 when none matches.
+    ///
+    /// Example: slate explain no_node
+    ///
+    /// Example: slate explain app.reuse --json
+    Explain(explain::ExplainArgs),
+    /// Print the guide to slate for an agent, built into this slate: the loop from finding the app to a passing
+    /// run, then a page a topic.
+    ///
+    /// Example: slate skill
+    ///
+    /// Example: slate skill tests
+    ///
+    /// Example: slate skill --path
+    Skill(skill::SkillArgs),
+    /// List what slate can do, grouped, with the commands that do it.
+    ///
+    /// Example: slate capabilities --json
+    Capabilities(skill::CapabilitiesArgs),
+    /// Write a block into the project's AGENTS.md and CLAUDE.md (each made when missing) that points agents at
+    /// slate skill, steps and explain. A file whose slate block differs is left as it is, and the command exits
+    /// 4, unless --force.
+    ///
+    /// Example: slate init-agents
+    ///
+    /// Example: slate init-agents --print
+    InitAgents(skill::InitAgentsArgs),
     /// Launch an app with a token (or attach to one serving already), reach
     /// its built-in server and save the connection under a name.
     ///
@@ -512,7 +543,16 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     // Stops what a slate that's gone left running, and, when this one
     // ends, what it started. steps and help only print.
-    let quiet = matches!(cli.command, Command::WatchInstance(_) | Command::Steps(_) | Command::Help(_));
+    let quiet = matches!(
+        cli.command,
+        Command::WatchInstance(_)
+            | Command::Steps(_)
+            | Command::Help(_)
+            | Command::Explain(_)
+            | Command::Skill(_)
+            | Command::Capabilities(_)
+            | Command::InitAgents(_)
+    );
     let _procs = (!quiet).then(procs::Session::begin);
     // Launching and reaching an app are what shoot, connect and disconnect do.
     let done = |result: Result<(), String>| result.map(|()| Code::Pass).map_err(Exit::connect);
@@ -523,6 +563,10 @@ fn main() -> ExitCode {
         Command::Check(args) => run::check(&args.files, args.json),
         Command::Steps(args) => help::steps(&args),
         Command::Help(args) => help::help(Cli::command(), &args),
+        Command::Explain(args) => explain::explain(&args),
+        Command::Skill(args) => skill::skill(&args),
+        Command::Capabilities(args) => skill::capabilities(&Cli::command(), &args),
+        Command::InitAgents(args) => skill::init_agents(&args),
         Command::Connect(args) => done(connect::run(&args)),
         Command::Disconnect(args) => done(connect::disconnect(&args.name, args.keep_app)),
         Command::Config(args) => launch::config_command(&args).map(|()| Code::Pass).map_err(Exit::config),
@@ -739,6 +783,21 @@ mod tests {
         assert!(help::help(Cli::command(), &hidden).is_err());
         let found = help::HelpArgs { command: vec!["a11y".into()], json: false };
         assert!(help::help(Cli::command(), &found).is_err(), "a11y is doctor's, not slate's");
+    }
+
+    #[test]
+    fn explain_skill_capabilities_and_init_agents_parse() {
+        let Command::Explain(explain) = command(&["explain", "exit", "3", "--json"]).unwrap() else { panic!() };
+        assert_eq!((explain.words, explain.json), (vec!["exit".to_string(), "3".to_string()], true));
+        let Command::Skill(skill) = command(&["skill", "tests", "--path"]).unwrap() else { panic!() };
+        assert_eq!((skill.topic.as_deref(), skill.path, skill.json), (Some("tests"), true, false));
+        let Command::Capabilities(capabilities) = command(&["capabilities", "--json"]).unwrap() else { panic!() };
+        assert!(capabilities.json);
+        let Command::InitAgents(init) = command(&["init-agents", "app", "--force"]).unwrap() else { panic!() };
+        assert_eq!((init.folder, init.force, init.print), (std::path::PathBuf::from("app"), true, false));
+        let Command::InitAgents(here) = command(&["init-agents"]).unwrap() else { panic!() };
+        assert_eq!(here.folder, std::path::PathBuf::from("."));
+        assert!(command(&["init-agents", "--force", "--print"]).is_err());
     }
 
     #[test]
