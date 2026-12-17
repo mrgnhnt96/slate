@@ -16,6 +16,7 @@ mod drive;
 mod env;
 #[cfg(test)]
 mod fake;
+mod help;
 mod lang;
 mod launch;
 mod look;
@@ -37,7 +38,7 @@ mod visual;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use slate::Size;
 
 use crate::record::Video;
@@ -48,6 +49,7 @@ use crate::run::Shots;
 #[command(
     name = "slate",
     version,
+    disable_help_subcommand = true,
     about = "Screenshot and drive a GPUI app without its window showing or taking focus",
     after_help = "Exit codes: 0 everything passed, 1 a test failed, 2 a steps file or command line doesn't read, \
                   3 slate couldn't launch or reach the app, 4 the options or a config aren't right."
@@ -84,6 +86,21 @@ enum Command {
     ///
     /// Example: slate check tests/
     Check(CheckArgs),
+    /// List every step a steps file takes and every line a .slate file has: its syntax, an example and where it
+    /// runs (gpui, flutter-android, flutter-ios, os for the touches a phone's OS sends). Words narrow the list
+    /// to the steps with all of them in. Exits 2 when none has them.
+    ///
+    /// Example: slate steps long press
+    ///
+    /// Example: slate steps flutter-ios --json
+    Steps(help::StepsArgs),
+    /// Print slate's help, or a command's; with --json, the command, its arguments and its subcommands as one
+    /// JSON object, for an agent to read.
+    ///
+    /// Example: slate help drive
+    ///
+    /// Example: slate help --json
+    Help(help::HelpArgs),
     /// Launch an app with a token (or attach to one serving already), reach
     /// its built-in server and save the connection under a name.
     ///
@@ -363,6 +380,9 @@ pub struct CheckArgs {
     /// Steps files and .slate test files, and folders to check every .json and .slate in.
     #[arg(required = true, value_name = "FILE")]
     pub files: Vec<PathBuf>,
+    /// Print what each file holds, or why it doesn't read, as one JSON object.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -483,15 +503,18 @@ impl DriveArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     // Stops what a slate that's gone left running, and, when this one
-    // ends, what it started.
-    let _procs = (!matches!(cli.command, Command::WatchInstance(_))).then(procs::Session::begin);
+    // ends, what it started. steps and help only print.
+    let quiet = matches!(cli.command, Command::WatchInstance(_) | Command::Steps(_) | Command::Help(_));
+    let _procs = (!quiet).then(procs::Session::begin);
     // Launching and reaching an app are what shoot, connect and disconnect do.
     let done = |result: Result<(), String>| result.map(|()| Code::Pass).map_err(Exit::connect);
     let result = match cli.command {
         Command::Shoot(args) => done(shoot::run(&args)),
         Command::Drive(args) if args.watch => rerun::watch(&args),
         Command::Drive(args) => run::drive(&args),
-        Command::Check(args) => run::check(&args.files),
+        Command::Check(args) => run::check(&args.files, args.json),
+        Command::Steps(args) => help::steps(&args),
+        Command::Help(args) => help::help(Cli::command(), &args),
         Command::Connect(args) => done(connect::run(&args)),
         Command::Disconnect(args) => done(connect::disconnect(&args.name, args.keep_app)),
         Command::Config(args) => launch::config_command(&args).map(|()| Code::Pass).map_err(Exit::config),
@@ -525,6 +548,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn command(args: &[&str]) -> Result<Command, clap::Error> {
@@ -678,7 +703,62 @@ mod tests {
     fn check_takes_files() {
         let Command::Check(check) = command(&["check", "a.json", "tests"]).unwrap() else { panic!() };
         assert_eq!(check.files, [PathBuf::from("a.json"), "tests".into()]);
+        assert!(!check.json);
+        let Command::Check(check) = command(&["check", "tests", "--json"]).unwrap() else { panic!() };
+        assert!(check.json);
         assert!(command(&["check"]).is_err());
+    }
+
+    #[test]
+    fn steps_takes_words_and_json() {
+        let Command::Steps(steps) = command(&["steps", "long", "press", "--json"]).unwrap() else { panic!() };
+        assert_eq!((steps.words.as_slice(), steps.json), (["long".to_owned(), "press".into()].as_slice(), true));
+        let Command::Steps(all) = command(&["steps"]).unwrap() else { panic!() };
+        assert!(all.words.is_empty() && !all.json);
+        assert_eq!(help::steps(&all).unwrap(), Code::Pass);
+        let none = help::StepsArgs { words: vec!["no-such-word".into()], json: true };
+        assert_eq!(help::steps(&none).unwrap_err().code, Code::Parse);
+    }
+
+    #[test]
+    fn help_is_slates_own_command() {
+        let Command::Help(help) = command(&["help", "doctor", "ids", "--json"]).unwrap() else { panic!() };
+        assert_eq!((help.command.as_slice(), help.json), (["doctor".to_owned(), "ids".into()].as_slice(), true));
+        let unknown = help::HelpArgs { command: vec!["wiggle".into()], json: true };
+        assert_eq!(help::help(Cli::command(), &unknown).unwrap_err().code, Code::Parse);
+        let hidden = help::HelpArgs { command: vec!["watch-instance".into()], json: true };
+        assert!(help::help(Cli::command(), &hidden).is_err());
+        let found = help::HelpArgs { command: vec!["a11y".into()], json: false };
+        assert!(help::help(Cli::command(), &found).is_err(), "a11y is doctor's, not slate's");
+    }
+
+    #[test]
+    fn help_json_has_every_command_and_its_args() {
+        let json = help::command_json(&Cli::command(), "slate");
+        assert_eq!(json["path"], "slate");
+        let commands = json["commands"].as_array().unwrap();
+        let names: Vec<&str> = commands.iter().map(|command| command["name"].as_str().unwrap()).collect();
+        for name in ["shoot", "drive", "check", "steps", "help", "doctor", "env"] {
+            assert!(names.contains(&name), "{name} isn't in {names:?}");
+        }
+        assert!(!names.contains(&"watch-instance"), "hidden commands are left out");
+        let check = commands.iter().find(|command| command["name"] == "check").unwrap();
+        assert_eq!(check["path"], "slate check");
+        let args = check["args"].as_array().unwrap();
+        let files = args.iter().find(|arg| arg["name"] == "files").unwrap();
+        assert_eq!(
+            (&files["positional"], &files["required"], &files["multiple"]),
+            (&json!(true), &json!(true), &json!(true))
+        );
+        assert_eq!(files["value_names"], json!(["FILE"]));
+        let flag = args.iter().find(|arg| arg["name"] == "json").unwrap();
+        assert_eq!((&flag["long"], &flag["takes_value"]), (&json!("--json"), &json!(false)));
+        let doctor = commands.iter().find(|command| command["name"] == "doctor").unwrap();
+        let a11y = doctor["commands"].as_array().unwrap().iter().find(|c| c["name"] == "accessibility").unwrap();
+        assert_eq!((&a11y["path"], &a11y["aliases"]), (&json!("slate doctor accessibility"), &json!(["a11y"])));
+        let drive = commands.iter().find(|command| command["name"] == "drive").unwrap();
+        let format = drive["args"].as_array().unwrap().iter().find(|arg| arg["name"] == "format").unwrap();
+        assert!(format["possible_values"].as_array().unwrap().contains(&json!("junit")), "{format}");
     }
 
     #[test]

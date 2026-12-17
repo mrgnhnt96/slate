@@ -74,6 +74,8 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | `"back"`, `"home"` | Presses the phone's Back or Home button. On iOS, which has no Back button, `back` swipes in from the left edge. Only on an Android, simulator or iPhone connection. |
 | `{"tap_os": "Allow"}`, `{"tap_os": {"label": "Allow", "timeout": 5000}}` | Taps something the phone's OS draws, which the app's tree never has, such as a permission prompt's button, found by its label on the OS's own screen ([OS labels](#tapping-what-the-os-draws-by-its-label)). Waits up to `timeout` ms (default 10 s) for it, then 1 s more for it to settle. Only on an Android, simulator or iPhone connection. |
 
+`slate steps` prints every step and every `.slate` line, from the same list the test language reads: its syntax, an example and where it runs (`gpui`, `flutter-android`, `flutter-ios`, and `os` for [touches the OS sends](#touches-the-os-sends)). Words narrow it to the steps with all of them in, `slate steps long press`, and `--json` prints them as a list for an agent. `slate help --json` gives every command, its arguments and its subcommands as one JSON object, and `slate help drive --json` one command's. A test fails when a step in these tables or the `.slate` ones below is missing from the list.
+
 After each step Slate draws a frame, so the next click lands on what the window shows now. Before that it waits for the app to [settle](#settle-after-every-step) after a step that acts, up to 2 s, and 50 ms after any other step.
 
 #### Places
@@ -820,7 +822,7 @@ A steps file can record part of a test itself, with two steps slate plays rather
 
 `{"record": "typing"}` starts a recording saved as `<name>.gif` or `.mp4` next to the test's shots (`{"record": {"name": "typing", "format": "gif"}}` picks the kind), and `{"stop_record": "typing"}` stops it. One left running stops at the end of the test. `{"settle": false}` stops the wait for idle after each step that acts, and `{"settle": true}` starts it again ([settle after every step](#settle-after-every-step)). `{"in_window": {"window": "Accounts", "steps": […]}}` plays its steps in another of the app's windows, as a `.slate` file's `in window "Accounts" { … }` does. Recordings are made from the shots the app's server draws, about ten a second, so they show what the app drew, not the device's screen. GIFs are scaled to points and at most 800 wide.
 
-`slate check` reads steps files and `.slate` files without an app, every `.json` and `.slate` in a folder given, and says what's wrong with each and on which line. It also notes a selector in a step that waits on the server (`until`, a choose's `option`), which a server can't take. It exits 2 when a file doesn't read:
+`slate check` reads steps files and `.slate` files without an app, every `.json` and `.slate` in a folder given, and says what's wrong with each and on which line. It also notes a selector in a step that waits on the server (`until`, a choose's `option`), which a server can't take. `--json` says each file's tests, steps, notes or problem as one JSON object. It exits 2 when a file doesn't read:
 
 ```sh
 slate check tests/

@@ -1,57 +1,7 @@
-//! The lines of a test, each one or two steps:
-//!
-//! ```text
-//! click #send                       left click in the middle of a node
-//! click #volume at 30%              how far along it (a slider); at 25%, 50% for x and y
-//! click at 120, 40                  a point in the window
-//! click #row with cmd-shift         modifier keys held
-//! double click #pad                 also triple, right and middle click
-//! hover #pad, hover at 10, 20       the pointer onto a place
-//! unhover #pad                      the pointer out of the window
-//! move to 10, 20                    the pointer to a place; with the button held from a
-//!                                   press, in 10 moves (over 300ms when it says)
-//! long press #pad for 1s            held down (800ms when it doesn't say)
-//! tap #clicker                      the node's own press action, without the pointer
-//! tap #allow like a finger          a real tap by the OS (a phone): also click, long
-//!                                   press, scroll by and drag end with like a finger
-//! back, home                        the phone's Back and Home buttons, by the OS
-//! tap os "Allow" within 5s          what the phone's OS draws, by its label: a
-//!                                   permission prompt's button (10s when it doesn't say)
-//! focus #message
-//! type "hi"                         typed into what has focus
-//! type "hi" into #message           focus, then type
-//! press cmd-k                       keys, as the app's keymap reads them: press j j enter
-//! press #card with alt              the left button down on a place and held (a place:
-//!                                   #id, a label in quotes, at x, y, or an alias), so a
-//!                                   shot or an expect can look mid-drag
-//! release                           the held button let go, where the pointer is
-//! clear #message
-//! set #volume to 40                 a value: a number, or "text"
-//! choose menuitem "Pear" from #fruit within 2s
-//! scroll #rows down 2               wheel ticks; up 2
-//! scroll #rows by 0, 120            points
-//! scroll #rows to top               an edge: top, bottom, left, right
-//! scroll until #row-20 within 5s    a page at a time until the node shows
-//! drag #chip to #bin over 200ms     also drag #chip by 40, 0; with alt
-//! drop "a.md", "b.txt" on #files    files dropped from outside
-//! menu "View > Hide Sidebar"
-//! resize 800x500
-//! wait 300ms
-//! wait for <check> within 3s        until it holds (10s when it doesn't say)
-//! wait for idle within 3s           until nothing is left to draw, animate or
-//!                                   load (10s when it doesn't say)
-//! wait for window "Accounts"        until a window with that title is open; with
-//!                                   to close, until it's closed (10s, or within)
-//! close window                      the window an in window block is in, or the
-//! close window "Accounts"           one with that title
-//! expect <check>                    it holds now
-//! assume <condition>                a script's value holds: the run stops as an error if not
-//! log value                         a value into the report
-//! save users to "users.json"        a value into a file of the run's folder
-//! shot "name", tree "name", menus "name"
-//! compare "name" of #card tolerance 8 allow 0.5% mask #clock
-//! record "name" as gif, stop record "name"
-//! ```
+//! The lines of a test, each one or two steps. What a line can be, with
+//! its syntax, an example and where it runs, is in [`crate::registry`],
+//! which `slate steps` prints and the message for a line that doesn't read
+//! is built from.
 
 use serde_json::Value;
 
@@ -388,11 +338,8 @@ fn checked(cursor: &mut Cursor, names: &Names, waits: bool) -> Result<Checked, E
 /// Marks only a condition on values has after its left side.
 const VALUE_MARKS: &[&str] = &["==", "!=", ">", "<", "+", "-", "*", "/", "|", "."];
 
-fn known() -> &'static str {
-    "a line is let, click, double/triple/right/middle click, hover, unhover, move, long press, tap, focus, type, press, \
-     clear, set, choose, scroll, drag, drop, menu, menus, resize, wait, wait for, wait for idle, expect, assume, shot, \
-     tree, compare, check accessibility, record, stop record, settle, back, home, tap os, wait for window or \
-     close window"
+fn known() -> String {
+    crate::registry::line_starts()
 }
 
 /// A name in quotes after a step that saves something.

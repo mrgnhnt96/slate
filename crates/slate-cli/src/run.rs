@@ -2476,8 +2476,8 @@ impl Write for Output {
 /// `slate check`: reads steps files and `.slate` test files (and every
 /// `.json` and `.slate` in a folder) without an app, and says what's wrong
 /// with each. A `.slate` file of only definitions, for others to import,
-/// is fine without tests.
-pub fn check(paths: &[PathBuf]) -> Result<Code, Exit> {
+/// is fine without tests. With `json`, says it as one JSON object.
+pub fn check(paths: &[PathBuf], json: bool) -> Result<Code, Exit> {
     let mut files = Vec::new();
     for path in paths {
         if path.is_dir() {
@@ -2498,36 +2498,77 @@ pub fn check(paths: &[PathBuf]) -> Result<Code, Exit> {
     if files.is_empty() {
         return Err(Exit::parse("no steps files to check"));
     }
-    let mut problems = 0;
-    for file in &files {
-        if let Some(functions) = lang::library(file) {
-            let plural = if functions == 1 { "" } else { "s" };
-            println!("✓ {} (no tests: a file others import, {functions} function{plural})", file.display());
-            continue;
+    let checked: Vec<Checked> = files.iter().map(|file| checked(file)).collect();
+    let problems = checked.iter().filter(|checked| checked.problem.is_some()).count();
+    if json {
+        let report = serde_json::json!({ "files": checked, "checked": files.len(), "problems": problems });
+        println!("{}", serde_json::to_string_pretty(&report).expect("a check's report is JSON"));
+    } else {
+        for checked in &checked {
+            println!("{checked}");
         }
-        match read(file) {
-            Ok(tests) => {
-                let plural = |count: usize, what: &str| format!("{count} {what}{}", if count == 1 { "" } else { "s" });
-                let steps = plural(tests.iter().map(|test| test.lines.len()).sum(), "step");
-                if lang::is_test_file(file) {
-                    println!("✓ {} ({}, {steps})", file.display(), plural(tests.len(), "test"));
-                } else {
-                    println!("✓ {} ({steps})", file.display());
-                }
-                for problem in tests.iter().filter_map(|test| server_ready(test).err()) {
-                    println!(
-                        "  note: {problem} (an app slate launches plays it itself, with no step times; not with --to)"
-                    );
-                }
-            }
-            Err(problem) => {
-                println!("✗ {problem}");
-                problems += 1;
-            }
-        }
+        println!("{} files, {} with problems", files.len(), problems);
     }
-    println!("{} files, {} with problems", files.len(), problems);
     Ok(if problems > 0 { Code::Parse } else { Code::Pass })
+}
+
+/// What `slate check` found of one file.
+#[derive(Debug, serde::Serialize)]
+struct Checked {
+    file: PathBuf,
+    /// For a file of only definitions, for others to import: its functions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    functions: Option<usize>,
+    /// For a `.slate` file with tests: how many.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tests: Option<usize>,
+    steps: usize,
+    /// What an app's server can't play as it's written.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+    /// Why it doesn't read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problem: Option<String>,
+}
+
+fn checked(file: &Path) -> Checked {
+    let mut checked =
+        Checked { file: file.to_path_buf(), functions: None, tests: None, steps: 0, notes: Vec::new(), problem: None };
+    if let Some(functions) = lang::library(file) {
+        checked.functions = Some(functions);
+        return checked;
+    }
+    match read(file) {
+        Ok(tests) => {
+            checked.steps = tests.iter().map(|test| test.lines.len()).sum();
+            checked.tests = lang::is_test_file(file).then_some(tests.len());
+            checked.notes = tests.iter().filter_map(|test| server_ready(test).err()).collect();
+        }
+        Err(problem) => checked.problem = Some(problem),
+    }
+    checked
+}
+
+impl std::fmt::Display for Checked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let plural = |count: usize, what: &str| format!("{count} {what}{}", if count == 1 { "" } else { "s" });
+        let file = self.file.display();
+        if let Some(problem) = &self.problem {
+            return write!(f, "✗ {problem}");
+        }
+        if let Some(functions) = self.functions {
+            return write!(f, "✓ {file} (no tests: a file others import, {})", plural(functions, "function"));
+        }
+        let steps = plural(self.steps, "step");
+        match self.tests {
+            Some(tests) => write!(f, "✓ {file} ({}, {steps})", plural(tests, "test"))?,
+            None => write!(f, "✓ {file} ({steps})")?,
+        }
+        for note in &self.notes {
+            write!(f, "\n  note: {note} (an app slate launches plays it itself, with no step times; not with --to)")?;
+        }
+        Ok(())
+    }
 }
 
 /// Whether each step's selectors can go to an app's server as refs (`remote::selectors`).
@@ -2685,6 +2726,18 @@ mod tests {
         assert_eq!(items[2], Item::Record { name: "two".into(), encoding: Some(Encoding::Mp4) });
         assert_eq!(items[3], Item::StopRecord("two".into()));
         assert_eq!(items[0].describe(), "record \"all\"");
+    }
+
+    #[test]
+    fn every_steps_file_form_the_registry_gives_reads() {
+        for entry in slate::registry::ENTRIES {
+            for json in entry.json {
+                // A recording stops only once it's started.
+                let start = if json.starts_with(r#"{"stop_record""#) { r#"{"record": "typing"}, "# } else { "" };
+                parse(&format!("[{start}{json}]"))
+                    .unwrap_or_else(|problem| panic!("`{}`'s {json}: {problem}", entry.name));
+            }
+        }
     }
 
     #[test]
@@ -3296,25 +3349,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("good.json"), r#"[{"press": "send"}]"#).unwrap();
         std::fs::write(dir.path().join("notes.txt"), "not a steps file").unwrap();
-        assert_eq!(check(&[dir.path().to_owned()]).unwrap(), Code::Pass);
+        assert_eq!(check(&[dir.path().to_owned()], false).unwrap(), Code::Pass);
         std::fs::write(dir.path().join("bad.json"), r#"[{"press": "send"}, {"tap": 1}]"#).unwrap();
-        assert_eq!(check(&[dir.path().to_owned()]).unwrap(), Code::Parse);
+        assert_eq!(check(&[dir.path().to_owned()], false).unwrap(), Code::Parse);
         std::fs::write(dir.path().join("a.slate"), "test \"a\" {\n  wiggle\n}\n").unwrap();
-        assert_eq!(check(&[dir.path().join("a.slate")]).unwrap(), Code::Parse);
+        assert_eq!(check(&[dir.path().join("a.slate")], false).unwrap(), Code::Parse);
         std::fs::write(dir.path().join("a.slate"), "test \"a\" {\n  tap #send\n}\n").unwrap();
-        assert_eq!(check(&[dir.path().join("a.slate")]).unwrap(), Code::Pass);
+        assert_eq!(check(&[dir.path().join("a.slate")], false).unwrap(), Code::Pass);
         std::fs::remove_file(dir.path().join("bad.json")).unwrap();
-        assert_eq!(check(&[dir.path().to_owned()]).unwrap(), Code::Pass);
+        assert_eq!(check(&[dir.path().to_owned()], false).unwrap(), Code::Pass);
         // A file of definitions for others to import is fine without tests.
         std::fs::write(dir.path().join("helpers.slate"), "fn f() {\n  tap #send\n}\n").unwrap();
-        assert_eq!(check(&[dir.path().to_owned()]).unwrap(), Code::Pass);
+        assert_eq!(check(&[dir.path().to_owned()], false).unwrap(), Code::Pass);
         std::fs::write(dir.path().join("helpers.slate"), "fn f() {\n  wiggle\n}\n").unwrap();
-        assert_eq!(check(&[dir.path().join("helpers.slate")]).unwrap(), Code::Parse);
+        assert_eq!(check(&[dir.path().join("helpers.slate")], false).unwrap(), Code::Parse);
         std::fs::remove_file(dir.path().join("helpers.slate")).unwrap();
-        assert_eq!(check(&[dir.path().join("none")]).unwrap(), Code::Parse);
-        assert_eq!(check(&[dir.path().join("empty-dir-that-is-not-there")]).unwrap(), Code::Parse);
+        assert_eq!(check(&[dir.path().join("none")], false).unwrap(), Code::Parse);
+        assert_eq!(check(&[dir.path().join("empty-dir-that-is-not-there")], false).unwrap(), Code::Parse);
         let empty = tempfile::tempdir().unwrap();
-        assert_eq!(check(&[empty.path().to_owned()]).unwrap_err().code, Code::Parse);
+        assert_eq!(check(&[empty.path().to_owned()], false).unwrap_err().code, Code::Parse);
+        assert_eq!(check(&[dir.path().to_owned()], true).unwrap(), Code::Pass);
+    }
+
+    #[test]
+    fn check_says_each_file_as_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.slate");
+        std::fs::write(&good, "test \"a\" {\n  tap #send\n  wait 1s\n}\n").unwrap();
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, r#"[{"tap": 1}]"#).unwrap();
+        let helpers = dir.path().join("helpers.slate");
+        std::fs::write(&helpers, "fn f() {\n  tap #send\n}\n").unwrap();
+        let json = |file: &Path| serde_json::to_value(checked(file)).unwrap();
+        assert_eq!(json(&good), json!({"file": good, "tests": 1, "steps": 2}));
+        let bad = json(&bad);
+        assert!(bad["problem"].as_str().unwrap().contains("tap"), "{bad}");
+        assert_eq!(json(&helpers), json!({"file": helpers, "functions": 1, "steps": 0}));
     }
 
     #[test]
