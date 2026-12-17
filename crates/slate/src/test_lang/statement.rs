@@ -40,6 +40,10 @@
 //! wait for <check> within 3s        until it holds (10s when it doesn't say)
 //! wait for idle within 3s           until nothing is left to draw, animate or
 //!                                   load (10s when it doesn't say)
+//! wait for window "Accounts"        until a window with that title is open; with
+//!                                   to close, until it's closed (10s, or within)
+//! close window                      the window an in window block is in, or the
+//! close window "Accounts"           one with that title
 //! expect <check>                    it holds now
 //! assume <condition>                a script's value holds: the run stops as an error if not
 //! log value                         a value into the report
@@ -231,6 +235,13 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
                     }
                     cursor.rewind(at);
                 }
+                // `window "Accounts"`, unless the test named a value that.
+                if !names.has("window") && cursor.eat("window") {
+                    if cursor.peek_mark("\"") {
+                        return step(Step::WaitForWindow(wait_for_window(cursor)?));
+                    }
+                    cursor.rewind(at);
+                }
                 let wait = |within: Option<u64>| within.unwrap_or(steps::UNTIL_TIMEOUT);
                 return Ok(vec![match checked(cursor, names, true)? {
                     Checked::Node(check, within) => Action::Step(Step::Until(Until {
@@ -277,6 +288,15 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
         "stop" => {
             cursor.expect("record")?;
             Ok(vec![Action::StopRecord(name(cursor, "stop record")?)])
+        }
+        "close" => {
+            cursor.expect("window")?;
+            let window = if cursor.at_end() {
+                None
+            } else {
+                Some(cursor.string("the window's title in quotes, like close window \"Accounts\", or nothing for the one the block is in")?)
+            };
+            step(Step::CloseWindow(steps::CloseWindow { window }))
         }
         "settle" => match cursor.word("off or on, like settle off")? {
             "off" => Ok(vec![Action::Settle(false)]),
@@ -371,12 +391,26 @@ const VALUE_MARKS: &[&str] = &["==", "!=", ">", "<", "+", "-", "*", "/", "|", ".
 fn known() -> &'static str {
     "a line is let, click, double/triple/right/middle click, hover, unhover, move, long press, tap, focus, type, press, \
      clear, set, choose, scroll, drag, drop, menu, menus, resize, wait, wait for, wait for idle, expect, assume, shot, \
-     tree, compare, check accessibility, record, stop record, settle, back, home or tap os"
+     tree, compare, check accessibility, record, stop record, settle, back, home, tap os, wait for window or \
+     close window"
 }
 
 /// A name in quotes after a step that saves something.
 fn name(cursor: &mut Cursor, step: &str) -> Result<String, Error> {
     cursor.string(&format!("a name in quotes, like {step} \"after\""))
+}
+
+/// `"Accounts" to close within 3s`, after `wait for window`.
+fn wait_for_window(cursor: &mut Cursor) -> Result<steps::WaitWindow, Error> {
+    let window = cursor.string("the window's title in quotes, like wait for window \"Accounts\"")?;
+    let gone = if cursor.eat("to") {
+        cursor.expect("close")?;
+        true
+    } else {
+        false
+    };
+    let timeout = within(cursor)?.unwrap_or(steps::UNTIL_TIMEOUT);
+    Ok(steps::WaitWindow { window, gone, timeout })
 }
 
 /// `within 3s`, when it's there.

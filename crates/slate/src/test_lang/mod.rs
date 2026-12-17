@@ -69,8 +69,19 @@
 //!   } else {
 //!     shot "quiet"
 //!   }
+//!   click #accounts
+//!   wait for window "Accounts" within 3s
+//!   in window "Accounts" {
+//!     click #add-account
+//!     shot "accounts"
+//!     close window
+//!   }
 //! }
 //! ```
+//! An `in window` block's lines read and drive the window with that title
+//! (or id, from `GET /tree`'s `windows`), and its shots, trees and compares
+//! are of that window; the lines outside one are the app's main window's.
+//!
 //! Selectors are [`crate::select`]'s, written straight into the line. A
 //! problem names its line and column, and every problem in the file is
 //! found at once: a file with any is not run.
@@ -327,6 +338,9 @@ pub enum Flow {
     If,
     /// One of an `if`'s branches: what it asks, nothing for `else`.
     Branch(Option<Guard>),
+    /// `in window "Accounts" {`: its lines read and drive the window with
+    /// that title or id.
+    Window(String),
 }
 
 /// What an `if` or `else if` asks: a check on a node or a condition on
@@ -947,7 +961,7 @@ struct Ctx {
 }
 
 /// The words that start a block in a test or a function.
-const BLOCKS: &[&str] = &["for", "retry", "timeout", "on", "precondition", "check", "setup", "if"];
+const BLOCKS: &[&str] = &["for", "retry", "timeout", "on", "precondition", "check", "setup", "if", "in"];
 
 impl<'a> Reader<'a> {
     fn new(text: &'a str, defs: Defs) -> Self {
@@ -1551,7 +1565,9 @@ impl<'a> Reader<'a> {
             return;
         }
         if cursor.code().ends_with('{') {
-            self.errors.push(cursor.error("only if, for, retry, timeout, on error and precondition open a block here"));
+            self.errors.push(
+                cursor.error("only if, for, retry, timeout, on error, precondition and in window open a block here"),
+            );
             self.skip_block();
             return;
         }
@@ -1818,6 +1834,7 @@ impl<'a> Reader<'a> {
                 ctx.handler = was;
                 lines
             }
+            Flow::Window(_) => self.lines(line, "this in window block", ctx),
             _ => {
                 let what = format!("this {} block", code.split_whitespace().next().unwrap_or_default());
                 self.lines(line, &what, ctx)
@@ -2105,6 +2122,15 @@ fn block_header(cursor: &mut Cursor, ctx: &mut Ctx, defs: &Defs, kept: &[Kept]) 
         }
         "precondition" => Flow::Precondition,
         "if" => Flow::Branch(Some(statement::guard(cursor, &ctx.names)?)),
+        "in" => {
+            cursor.expect("window")?;
+            let name_at = cursor.here();
+            let name = cursor.string("the window's title in quotes, like in window \"Accounts\" {")?;
+            if name.trim().is_empty() {
+                return Err(cursor.error_at(name_at, "say which window by its title, like in window \"Accounts\" {"));
+            }
+            Flow::Window(name)
+        }
         _ => return Err(cursor.error_at(at, format!("a {word} block goes in a precondition block"))),
     })
 }

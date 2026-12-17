@@ -264,7 +264,7 @@ fn block_problems() {
     assert!(error("  for it in [1] {\n  }").message.contains("the language's own"));
     assert_eq!(
         error("  click #a {\n  }").message,
-        "only if, for, retry, timeout, on error and precondition open a block here"
+        "only if, for, retry, timeout, on error, precondition and in window open a block here"
     );
     assert_eq!(error("  check {\n  }").message, "a check block goes in a precondition block");
     assert_eq!(error("  on error {\n    on error {\n    }\n  }").message, "an on error block can't go in another");
@@ -390,4 +390,53 @@ fn a_misplaced_call_says_where_its_value_can_go() {
     let message = |line: &str| first_error(&format!("{GIVES}test \"t\" {{\n{line}\n}}\n")).message;
     assert!(message("  expect two() == 2").starts_with("two(...) can't go here"));
     assert!(message("  let x = two() + 1").contains("take it with let first"));
+}
+
+#[test]
+fn an_in_window_block_names_its_window() {
+    let lines = test_lines(
+        "",
+        r#"  click #accounts
+  wait for window "Accounts" within 3s
+  in window "Accounts" {
+    click #add
+    shot "accounts"
+    close window
+  }
+  wait for window "Accounts" to close
+  close window "Settings""#,
+    );
+    let steps = |line: &Line| match &line.action {
+        Action::Step(step) => step.clone(),
+        other => panic!("not a step: {other:?}"),
+    };
+    assert_eq!(
+        steps(&lines[1]),
+        Step::WaitForWindow(crate::steps::WaitWindow { window: "Accounts".into(), gone: false, timeout: 3000 })
+    );
+    let window = block(&lines[2]);
+    assert_eq!((&window.flow, window.code.as_str()), (&Flow::Window("Accounts".into()), r#"in window "Accounts""#));
+    assert_eq!(window.lines.len(), 3);
+    assert_eq!(steps(&window.lines[2]), Step::CloseWindow(crate::steps::CloseWindow::default()));
+    assert_eq!(
+        steps(&lines[3]),
+        Step::WaitForWindow(crate::steps::WaitWindow {
+            window: "Accounts".into(),
+            gone: true,
+            timeout: crate::steps::UNTIL_TIMEOUT
+        })
+    );
+    assert_eq!(steps(&lines[4]), Step::CloseWindow(crate::steps::CloseWindow { window: Some("Settings".into()) }));
+}
+
+#[test]
+fn window_lines_say_what_they_need() {
+    let error = |lines: &str| first_error(&format!("test \"t\" {{\n{lines}\n}}\n"));
+    assert!(error("  in window {\n  }").message.contains("the window's title in quotes"));
+    assert!(error("  in window \"\" {\n  }").message.contains("say which window"));
+    assert!(error("  in #accounts {\n  }").message.contains("`window`"));
+    assert!(error("  close window #x").message.contains("the window's title in quotes"));
+    assert!(error("  wait for window \"A\" to open").message.contains("`close`"));
+    // A value named window is read as that value.
+    assert!(error("  let window = 3\n  wait for window == 3").message.contains("a script value"));
 }
