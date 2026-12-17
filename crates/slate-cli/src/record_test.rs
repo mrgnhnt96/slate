@@ -4,6 +4,11 @@
 //! into a lines file this reads about every 200 ms, and the `.slate` file is
 //! rewritten each time they change, so it holds the test so far while the
 //! app runs and all of it once the app quits.
+//!
+//! `slate record <file.slate> --to <connection>`: record in an app that's
+//! connected already, such as a Flutter app on a simulator, which draws the
+//! overlay and sends each touch (the `overlay` module); Done in its overlay
+//! stops.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -11,6 +16,7 @@ use slate::Size;
 use slate::name::quote;
 use slate::protocol::ENV_RECORD;
 
+use crate::overlay::{self, Mode};
 use crate::pick::{self, PickArgs};
 
 /// A recorded test's name when none is given.
@@ -19,8 +25,8 @@ const DEFAULT_NAME: &str = "recorded";
 #[derive(Debug, clap::Args)]
 pub struct RecordArgs {
     /// The .slate file to write. A new one gets an app block that runs the
-    /// app as launched here; one that's there keeps what it has, and the
-    /// test goes at its end.
+    /// app as launched here (with --to, a comment that says how to play it);
+    /// one that's there keeps what it has, and the test goes at its end.
     #[arg(value_name = "FILE")]
     pub file: PathBuf,
     /// The test's name. "recorded" when left out ("recorded 2" and on when
@@ -40,10 +46,17 @@ pub fn run(args: &RecordArgs) -> Result<(), String> {
         Err(error) => return Err(format!("reading {}: {error}", file.display())),
     };
     let name = test_name(before.as_deref(), args.test.as_deref())?;
-    let head = match &before {
-        Some(text) if !text.trim().is_empty() => format!("{}\n\n", text.trim_end()),
-        _ => format!("{}\n", app_block(file, &args.shown.app, args.shown.size)?),
+    let head = |new: &dyn Fn() -> Result<String, String>| -> Result<String, String> {
+        match &before {
+            Some(text) if !text.trim().is_empty() => Ok(format!("{}\n\n", text.trim_end())),
+            _ => Ok(format!("{}\n", new()?)),
+        }
     };
+    if let Some(to) = &args.shown.to {
+        let head = head(&|| Ok(connection_note(to, file)))?;
+        return on_connection(to, file, &head, &name);
+    }
+    let head = head(&|| app_block(file, &args.shown.app, args.shown.size))?;
     let write = |lines: &[String]| {
         std::fs::write(file, format!("{head}{}", test_block(&name, lines)))
             .map_err(|error| format!("writing {}: {error}", file.display()))
@@ -87,6 +100,51 @@ pub fn run(args: &RecordArgs) -> Result<(), String> {
     let status = status?;
     println!("recorded {} lines into {} as test {}", written.len(), file.display(), quote(&name));
     if status.success() { Ok(()) } else { Err(format!("the app quit with {status}")) }
+}
+
+/// `slate record --to`: records until Done in the app's overlay, or Enter
+/// here.
+fn on_connection(to: &str, file: &Path, head: &str, name: &str) -> Result<(), String> {
+    let client = pick::connection(to)?;
+    let write = |lines: &[String]| {
+        std::fs::write(file, format!("{head}{}", test_block(name, lines)))
+            .map_err(|error| format!("writing {}: {error}", file.display()))
+    };
+    write(&[])?;
+    println!(
+        "recording {} in {to}: use the app; Check, then a touch on a control, checks what it shows or its state. Each \
+         step goes into {} as it's done. Done in the app, or Enter here, stops.",
+        quote(name),
+        file.display()
+    );
+    let mut written: Vec<String> = Vec::new();
+    let session = overlay::watch(
+        &client,
+        Mode::Record,
+        |_| {},
+        |session| {
+            let lines = session.lines();
+            if lines != written {
+                write(&lines)?;
+                written = lines;
+            }
+            Ok(())
+        },
+    )?;
+    let lines = session.lines();
+    write(&lines)?;
+    println!("recorded {} lines into {} as test {}", lines.len(), file.display(), quote(name));
+    Ok(())
+}
+
+/// The top of a new file recorded on a connection, which has no app block:
+/// how to play it.
+fn connection_note(to: &str, file: &Path) -> String {
+    format!(
+        "// Recorded with slate record --to {to}. Play it on the app connected as {to}:\n// slate drive --to {to} \
+         --steps {}\n",
+        file.display()
+    )
 }
 
 /// The test's name: the one given, when the file has no test by it, else
@@ -184,6 +242,18 @@ mod tests {
         assert_eq!(file.tests.len(), 1);
         assert_eq!(file.tests[0].name, "recorded");
         assert!(slate::test_lang::parse(&test_block("empty", &[])).is_ok(), "before the first step");
+    }
+
+    #[test]
+    fn a_file_recorded_on_a_connection_says_how_to_play_it() {
+        let note = connection_note("phone", Path::new("tests/add.slate"));
+        assert_eq!(
+            note,
+            "// Recorded with slate record --to phone. Play it on the app connected as phone:\n// slate drive --to \
+             phone --steps tests/add.slate\n"
+        );
+        let text = format!("{note}\n{}", test_block("recorded", &["tap #add".to_owned()]));
+        assert_eq!(slate::test_lang::parse(&text).unwrap().tests.len(), 1);
     }
 
     #[test]

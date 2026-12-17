@@ -18,6 +18,7 @@ mod fake;
 mod lang;
 mod launch;
 mod look;
+mod overlay;
 mod pick;
 mod procs;
 mod record;
@@ -126,17 +127,24 @@ enum Command {
     /// Launch a GPUI app shown, with an overlay that outlines the node under
     /// the pointer and shows the selector a test would use for it, its role,
     /// label and states. A click copies the selector; an option-click uses
-    /// the app. Connected as --as while it runs.
+    /// the app. Connected as --as while it runs. With --to, pick in a
+    /// connected phone app instead: a touch shows, lifting copies.
     ///
     /// Example: slate pick -- target/debug/my-app
+    ///
+    /// Example: slate pick --to phone
     Pick(pick::PickArgs),
     /// Launch a GPUI app shown, with pick's overlay, and write what's done
     /// in it as a test in a .slate file: each click, run of typing, key,
     /// scroll and drag a line naming the node it was on, and an
     /// option-click a check of what the node shows or its state. The file
-    /// is rewritten as each line comes; quit the app to stop.
+    /// is rewritten as each line comes; quit the app to stop. With --to,
+    /// record in a connected phone app: taps, long presses, drags, typing,
+    /// and Check then a touch for a check; Done in the app stops.
     ///
     /// Example: slate record tests/sign-in.slate -- target/debug/my-app
+    ///
+    /// Example: slate record tests/sign-in.slate --to phone
     Record(record_test::RecordArgs),
     /// Named environments, [env.<name>] in slate.toml.
     Env {

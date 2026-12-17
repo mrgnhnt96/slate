@@ -176,6 +176,18 @@ impl Client {
         json(self.post("/permissions", body, Duration::from_millis(timeout) + WAIT_MARGIN)?)
     }
 
+    /// `GET /overlay`: the overlay's mode and the touches and changes since
+    /// the last read, which it hands over once.
+    pub fn overlay(&self) -> Result<Value, Failure> {
+        json(self.get("/overlay")?)
+    }
+
+    /// `POST /overlay`: turns the overlay on (`{"mode": "pick"}`) or off, or
+    /// changes what it shows (`{"show": {…}}`).
+    pub fn set_overlay(&self, body: &Value) -> Result<Value, Failure> {
+        json(self.post("/overlay", body, REQUEST_TIMEOUT)?)
+    }
+
     pub fn shot(&self) -> Result<Png, Failure> {
         let mut answer = self.get("/shot")?;
         let scale = answer
