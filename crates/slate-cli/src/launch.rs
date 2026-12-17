@@ -8,6 +8,10 @@
 //! this user, as it holds the token), its lease (`.lock`), its log (`.log`)
 //! and its data folder (`.data`).
 //!
+//! A data folder is seeded from a folder of the project's, or from a golden
+//! instance's data folder while that instance isn't running. Where the disk
+//! allows (APFS) the seed is cloned copy-on-write, else copied.
+//!
 //! - A lease is an OS lock on the `.lock` file, held while a run drives the
 //!   instance: two runs never drive one instance, and a run that crashes
 //!   lets go of it with its last breath.
@@ -33,7 +37,7 @@ use slate::protocol::{ENV_ENABLED, ENV_SIZE};
 use slate::wire::{ENV_PORT, ENV_TOKEN, Info, PROTOCOL};
 
 use crate::client::{Client, Failure};
-use crate::config::{AppSettings, Seed, SeedCopy, Vars};
+use crate::config::{AppSettings, Seed, SeedCopy, SeedFrom, Vars};
 use crate::connect::{free_port, new_token};
 
 /// The data folder's path, given to the app as this variable and as `${data}`.
@@ -213,7 +217,8 @@ impl Want {
             .iter()
             .map(|(name, value)| Ok((name, self.vars.expand(value, &keep)?)))
             .collect::<Result<_, String>>()?;
-        let seed = self.app.seed.as_ref().map(|seed| (seed.dir.display().to_string(), seed.copy));
+        // A folder is absolute, so it never reads as an instance.
+        let seed = self.app.seed.as_ref().map(|seed| (seed.from.to_string(), seed.copy));
         let mut what = serde_json::json!({
             "program": self.app.program,
             "args": args,
@@ -316,19 +321,23 @@ impl Drop for Lease {
 
 /// Tries to take the lease on `id`: `None` when another run holds it.
 fn try_lock(dir: &Path, id: &str) -> Result<Option<File>, String> {
+    let file = open_lock(dir, id)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(format!("locking {id}.lock: {error}")),
+    }
+}
+
+fn open_lock(dir: &Path, id: &str) -> Result<File, String> {
     make_dir(dir)?;
     let path = dir.join(format!("{id}.lock"));
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&path)
-        .map_err(|error| format!("opening {}: {error}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(error)) => Err(format!("locking {}: {error}", path.display())),
-    }
+        .map_err(|error| format!("opening {}: {error}", path.display()))
 }
 
 /// Whether a run holds the lease on `id` now.
@@ -390,8 +399,8 @@ impl Instances<'_> {
     /// Launches `want` in `slot`, seeds its data and waits for its server.
     fn launch(&mut self, want: &Want, slot: usize, id: &str, keep: bool, lock: File) -> Result<Lease, String> {
         let data = self.dir.join(format!("{id}.data"));
-        if seed(want.app.seed.as_ref(), &data)? {
-            (self.say)(&format!("seeded {} from {}", data.display(), want.app.seed.as_ref().unwrap().dir.display()));
+        if seed(want.app.seed.as_ref(), &self.dir, id)? {
+            (self.say)(&format!("seeded {} from {}", data.display(), want.app.seed.as_ref().unwrap().from));
         }
         let port = pick_port(want.app.port.map(|port| port.saturating_add(slot as u16)), &mut *self.say)?;
         let token = new_token()?;
@@ -466,28 +475,88 @@ impl Instances<'_> {
     }
 }
 
-/// Copies the seed folder into `data`: before each launch, or only when
-/// `data` isn't there yet. With no seed, `data` is made empty if missing.
-/// Gives whether it copied.
-pub fn seed(seed: Option<&Seed>, data: &Path) -> Result<bool, String> {
+/// Seeds the data folder of instance `id` in `dir`: before each launch, or
+/// only when it isn't there yet. With no seed, it's made empty if missing.
+/// Gives whether it seeded.
+pub fn seed(seed: Option<&Seed>, dir: &Path, id: &str) -> Result<bool, String> {
+    let data = dir.join(format!("{id}.data"));
     let Some(seed) = seed else {
-        make_dir(data)?;
+        make_dir(&data)?;
         return Ok(false);
     };
+    if matches!(&seed.from, SeedFrom::Instance(golden) if golden == id) {
+        return Err(format!("instance {id} can't be seeded from itself; give [seed] instance another one"));
+    }
     if seed.copy == SeedCopy::Once && data.exists() {
         return Ok(false);
     }
-    if !seed.dir.is_dir() {
-        return Err(format!("the seed folder {} isn't there", seed.dir.display()));
-    }
+    // The golden instance's lock is held until its data is copied.
+    let (from, _golden) = match &seed.from {
+        SeedFrom::Dir(from) => {
+            if !from.is_dir() {
+                return Err(format!("the seed folder {} isn't there", from.display()));
+            }
+            (from.clone(), None)
+        }
+        SeedFrom::Instance(golden) => {
+            let (from, lock) = hold_golden(dir, golden)?;
+            (from, Some(lock))
+        }
+    };
     let partial = data.with_extension("data.partial");
     let _ = std::fs::remove_dir_all(&partial);
-    copy_dir(&seed.dir, &partial).map_err(|error| format!("copying {}: {error}", seed.dir.display()))?;
+    copy_seed(&from, &partial).map_err(|error| format!("copying {}: {error}", from.display()))?;
     if data.exists() {
-        std::fs::remove_dir_all(data).map_err(|error| format!("clearing {}: {error}", data.display()))?;
+        std::fs::remove_dir_all(&data).map_err(|error| format!("clearing {}: {error}", data.display()))?;
     }
-    std::fs::rename(&partial, data).map_err(|error| format!("making {}: {error}", data.display()))?;
+    std::fs::rename(&partial, &data).map_err(|error| format!("making {}: {error}", data.display()))?;
     Ok(true)
+}
+
+/// A golden instance's data folder, and a lock that keeps runs from starting
+/// it while it's read. Several seeds can read it at once. Refused while it
+/// runs, as its data may be half written.
+fn hold_golden(dir: &Path, id: &str) -> Result<(PathBuf, File), String> {
+    let data = dir.join(format!("{id}.data"));
+    if !data.is_dir() {
+        return Err(format!(
+            "no golden instance {id}: {} isn't there; slate up launches an instance and prints its id",
+            data.display()
+        ));
+    }
+    let lock = open_lock(dir, id)?;
+    match lock.try_lock_shared() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(format!("golden instance {id} is in use by a run; seed from it once the run ends"));
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(format!("locking golden instance {id}: {error}")),
+    }
+    if let Some(record) = Record::load(dir, id)
+        && record.alive()
+    {
+        return Err(format!(
+            "golden instance {id} is running (pid {}); quit it first (slate cleanup keeps its data)",
+            record.pid
+        ));
+    }
+    Ok((data, lock))
+}
+
+/// Clones `from` as `to`, which mustn't exist, sharing its blocks until
+/// either side changes; copies it where the disk can't (another volume, a
+/// disk that isn't APFS, another system).
+fn copy_seed(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use rustix::fs::{CWD, CloneFlags, fclonefileat};
+        // Opened, so a seed folder that's a link clones what it points at.
+        if fclonefileat(File::open(from)?, CWD, to, CloneFlags::empty()).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_dir_all(to);
+    }
+    copy_dir(from, to)
 }
 
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -500,7 +569,8 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
             copy_dir(&entry.path(), &target)?;
         } else if kind.is_symlink() {
             std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &target)?;
-        } else {
+        } else if kind.is_file() {
+            // A socket or pipe an app left in its data has nothing to copy.
             std::fs::copy(entry.path(), &target)?;
         }
     }
@@ -1136,23 +1206,88 @@ mod tests {
         std::fs::create_dir_all(from.join("sub")).unwrap();
         std::fs::write(from.join("sub/notes.txt"), "seed").unwrap();
         let data = dir.path().join("x.data");
-        let each = Seed { dir: from.clone(), copy: SeedCopy::Each };
-        assert!(seed(Some(&each), &data).unwrap());
+        let seed = |from: Option<&Seed>, id: &str| seed(from, dir.path(), id);
+        let each = Seed { from: SeedFrom::Dir(from.clone()), copy: SeedCopy::Each };
+        assert!(seed(Some(&each), "x").unwrap());
         std::fs::write(data.join("sub/notes.txt"), "changed").unwrap();
         std::fs::write(data.join("new.txt"), "").unwrap();
-        assert!(seed(Some(&each), &data).unwrap());
+        assert!(seed(Some(&each), "x").unwrap());
         assert_eq!(std::fs::read_to_string(data.join("sub/notes.txt")).unwrap(), "seed");
         assert!(!data.join("new.txt").exists(), "fresh each time");
-        let once = Seed { dir: from.clone(), copy: SeedCopy::Once };
+        let once = Seed { from: SeedFrom::Dir(from.clone()), copy: SeedCopy::Once };
         std::fs::write(data.join("sub/notes.txt"), "changed").unwrap();
-        assert!(!seed(Some(&once), &data).unwrap());
+        assert!(!seed(Some(&once), "x").unwrap());
         assert_eq!(std::fs::read_to_string(data.join("sub/notes.txt")).unwrap(), "changed", "kept");
-        let other = dir.path().join("y.data");
-        assert!(seed(Some(&once), &other).unwrap(), "copied the first time");
-        let gone = Seed { dir: dir.path().join("nope"), copy: SeedCopy::Each };
-        assert!(seed(Some(&gone), &other).unwrap_err().contains("isn't there"));
-        assert!(!seed(None, &dir.path().join("z.data")).unwrap());
+        assert!(seed(Some(&once), "y").unwrap(), "copied the first time");
+        let gone = Seed { from: SeedFrom::Dir(dir.path().join("nope")), copy: SeedCopy::Each };
+        assert!(seed(Some(&gone), "y").unwrap_err().contains("isn't there"));
+        assert!(!seed(None, "z").unwrap());
         assert!(dir.path().join("z.data").is_dir());
+    }
+
+    #[test]
+    fn a_seed_keeps_links_and_changes_apart_from_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("seed");
+        std::fs::create_dir_all(from.join("sub")).unwrap();
+        std::fs::write(from.join("sub/notes.txt"), "seed").unwrap();
+        std::os::unix::fs::symlink("sub/notes.txt", from.join("link")).unwrap();
+        // A seed folder that's itself a link is followed.
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&from, &linked).unwrap();
+        let each = Seed { from: SeedFrom::Dir(linked), copy: SeedCopy::Each };
+        assert!(seed(Some(&each), dir.path(), "x").unwrap());
+        let data = dir.path().join("x.data");
+        assert!(data.symlink_metadata().unwrap().is_dir(), "a folder of its own, not a link");
+        assert_eq!(std::fs::read_link(data.join("link")).unwrap(), Path::new("sub/notes.txt"));
+        std::fs::write(data.join("sub/notes.txt"), "changed").unwrap();
+        assert_eq!(std::fs::read_to_string(from.join("sub/notes.txt")).unwrap(), "seed");
+        assert!(!dir.path().join("x.data.partial").exists());
+    }
+
+    #[test]
+    fn a_golden_instance_seeds_others_while_it_is_not_running() {
+        let _one = one_at_a_time();
+        let dir = tempfile::tempdir().unwrap();
+        let instances_dir = dir.path().join("instances");
+        let mut apps = FakeApps::default();
+        let mut golden = want(dir.path(), "");
+        golden.app.reuse = true;
+        let held = instances(dir.path(), &mut apps, &mut |_| {}).acquire(&golden, 1, false).unwrap();
+        let id = held[0].record.id.clone();
+        let record = held[0].record.clone();
+        std::fs::write(instances_dir.join(format!("{id}.data/notes.txt")), "golden").unwrap();
+        let from = Seed { from: SeedFrom::Instance(id.clone()), copy: SeedCopy::Each };
+
+        let problem = seed(Some(&from), &instances_dir, "other").unwrap_err();
+        assert!(problem.contains("in use by a run"), "{problem}");
+        drop(held);
+        // A process another test spawns may hold the lock until it execs.
+        let start = Instant::now();
+        while leased(&instances_dir, &id) && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let problem = seed(Some(&from), &instances_dir, "other").unwrap_err();
+        assert!(problem.contains("is running"), "{problem}");
+        assert!(!instances_dir.join("other.data").exists());
+
+        record.quit();
+        let mut seeded = want(dir.path(), &format!("[seed]\ninstance = \"{id}\"\n"));
+        assert_ne!(seeded.id(0).unwrap(), id);
+        seeded.app.reuse = false;
+        let mut said = Vec::new();
+        let mut say = |text: &str| said.push(text.to_owned());
+        let leases = instances(dir.path(), &mut apps, &mut say).acquire(&seeded, 1, false).unwrap();
+        let data = instances_dir.join(format!("{}.data", leases[0].record.id));
+        assert_eq!(std::fs::read_to_string(data.join("notes.txt")).unwrap(), "golden");
+        assert!(said.iter().any(|line| line.ends_with(&format!("from instance {id}"))), "{said:?}");
+        drop(leases);
+
+        let problem = seed(Some(&from), &instances_dir, &id).unwrap_err();
+        assert!(problem.contains("from itself"), "{problem}");
+        let gone = Seed { from: SeedFrom::Instance("nope".into()), copy: SeedCopy::Each };
+        let problem = seed(Some(&gone), &instances_dir, "other").unwrap_err();
+        assert!(problem.contains("no golden instance nope"), "{problem}");
     }
 
     #[test]

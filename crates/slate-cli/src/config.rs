@@ -36,6 +36,7 @@
 //! [seed]
 //! dir = "fixtures/data"
 //! copy = "each"        # before each launch, or "once": the first time only
+//! # instance = "<id>"  # instead of dir: a golden instance's data folder
 //!
 //! [run]
 //! shots = "failure"    # failure, every or never
@@ -189,6 +190,8 @@ pub struct Timeouts {
 #[serde(deny_unknown_fields)]
 pub struct SeedFile {
     pub dir: Option<String>,
+    /// A golden instance's id: its data folder is the seed, in place of `dir`.
+    pub instance: Option<String>,
     pub copy: Option<SeedCopy>,
 }
 
@@ -243,6 +246,15 @@ impl File {
             Size::parse(size).map_err(|problem| format!("app.size: {problem}"))?;
         }
         self.app.look()?.check().map_err(|problem| format!("app.time: {problem}"))?;
+        if let Some(id) = &self.seed.instance {
+            if self.seed.dir.is_some() {
+                return Err("seed: give dir or instance, not both".into());
+            }
+            // It names files in the instances folder.
+            if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                return Err(format!("seed.instance: {id:?} isn't an instance's id, as slate up prints it"));
+            }
+        }
         if let Some(shots) = &self.run.shots
             && !SHOTS.contains(&shots.as_str())
         {
@@ -461,8 +473,25 @@ pub struct AppSettings {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Seed {
-    pub dir: PathBuf,
+    pub from: SeedFrom,
     pub copy: SeedCopy,
+}
+
+/// What an instance's data folder is seeded with.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SeedFrom {
+    Dir(PathBuf),
+    /// The data folder of the instance with this id.
+    Instance(String),
+}
+
+impl fmt::Display for SeedFrom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dir(dir) => dir.display().fmt(f),
+            Self::Instance(id) => write!(f, "instance {id}"),
+        }
+    }
 }
 
 /// Every setting of a run, resolved.
@@ -620,8 +649,13 @@ impl Sources<'_> {
             Some(size) => Some(size),
             None => self.pick_in(|file| file.app.size.clone()).map(|(size, _)| Size::parse(&size)).transpose()?,
         };
-        let seed = self.pick_in(|file| file.seed.dir.clone()).map(|(dir, layer)| Seed {
-            dir: absolute(&layer.dir().join(dir)),
+        // The nearest file that says what to seed from wins, `dir` or `instance`.
+        let seeded = self.pick_in(|file| file.seed.instance.clone().map(Ok).or_else(|| file.seed.dir.clone().map(Err)));
+        let seed = seeded.map(|(seeded, layer)| Seed {
+            from: match seeded {
+                Ok(id) => SeedFrom::Instance(id),
+                Err(dir) => SeedFrom::Dir(absolute(&layer.dir().join(dir))),
+            },
             copy: self.pick_in(|file| file.seed.copy).map(|(copy, _)| copy).unwrap_or_default(),
         });
         let mut env = BTreeMap::new();
@@ -978,7 +1012,7 @@ pub fn describe(settings: &Settings) -> String {
                     SeedCopy::Each => "before each launch",
                     SeedCopy::Once => "the first time only",
                 };
-                line("seed", format!("{} ({copy})", seed.dir.display()), from);
+                line("seed", format!("{} ({copy})", seed.from), from);
             }
             line("cwd", app.cwd.display().to_string(), from);
         }
@@ -1075,6 +1109,12 @@ mod tests {
         assert!(File::parse("[vars.data]").unwrap_err().contains("slate's own"));
         assert!(File::parse("[vars.\"a-b\"]").is_err());
         assert!(File::parse("[seed]\ncopy = \"twice\"").is_err());
+        let both = File::parse("[seed]\ndir = \"a\"\ninstance = \"b\"").unwrap_err();
+        assert!(both.contains("not both"), "{both}");
+        for id in ["", "../x", "a/b"] {
+            let problem = File::parse(&format!("[seed]\ninstance = \"{id}\"")).unwrap_err();
+            assert!(problem.contains("seed.instance"), "{id}: {problem}");
+        }
     }
 
     #[test]
@@ -1126,10 +1166,20 @@ mod tests {
         assert_eq!(app.value.size, Some(Size { width: 1280., height: 820. }));
         assert!(app.value.reuse && !app.value.shown);
         assert_eq!(app.value.cwd, PathBuf::from("/p"));
-        assert_eq!(app.value.seed, Some(Seed { dir: "/p/fixtures/seed".into(), copy: SeedCopy::Once }));
+        assert_eq!(app.value.seed, Some(Seed { from: SeedFrom::Dir("/p/fixtures/seed".into()), copy: SeedCopy::Once }));
         assert_eq!((settings.launch.value, settings.wait.value, settings.test.value), (9000, 1000, 30_000));
         assert_eq!(settings.wait.from, Source::Default);
         assert_eq!((settings.shots.value.as_str(), settings.parallel.value), ("every", 3));
+    }
+
+    #[test]
+    fn the_nearest_file_says_what_to_seed_from() {
+        let project = layer("/p/slate.toml", "[app]\npath = \"a\"\n[seed]\ninstance = \"hello-0a-0\"\n");
+        let folder = layer("/p/t/slate.toml", "[seed]\ndir = \"data\"\n");
+        let seed = |folder| resolve(Some(&project), folder, &Flags::default()).app.unwrap().value.seed.unwrap();
+        assert_eq!(seed(None).from, SeedFrom::Instance("hello-0a-0".into()));
+        // The project file is nearer than a test folder's, as for `dir`.
+        assert_eq!(seed(Some(&folder)).from, SeedFrom::Instance("hello-0a-0".into()));
     }
 
     #[test]

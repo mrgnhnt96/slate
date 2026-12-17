@@ -7191,6 +7191,7 @@ dependencies = [
  "prost",
  "rcgen",
  "ring",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
