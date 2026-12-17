@@ -710,12 +710,17 @@ pub fn min_size(window: &impl HasWindowHandle) -> Result<crate::Size, String> {
 }
 
 /// Asks the window for its accessibility children, as a screen reader does.
-/// GPUI builds its accessibility tree only once something has, so until then
-/// it has none. Says whether this was the first time, when the app needs a
-/// frame to build the tree.
+/// GPUI builds each window's accessibility tree only once something has, so
+/// until then it has none. Says whether this was the window's first time,
+/// when the app needs a frame to build the tree.
 pub fn wake_accessibility(window: &impl HasWindowHandle) -> Result<bool, String> {
-    static WOKE: AtomicBool = AtomicBool::new(false);
-    if WOKE.load(Ordering::SeqCst) {
+    static WOKE: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+    let ns_window = ns_window(window)?;
+    // SAFETY: `ns_window` is the live window. Its number is unique for the
+    // session, unlike its address, which a later window can reuse.
+    let number: isize = unsafe { msg_send![ns_window, windowNumber] };
+    let mut woke = WOKE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if woke.contains(&number) {
         return Ok(false);
     }
     // AccessKit sits on the window's content view, which hosts GPUI's own.
@@ -723,7 +728,7 @@ pub fn wake_accessibility(window: &impl HasWindowHandle) -> Result<bool, String>
     // SAFETY: `view` is the live content view; the answer is an autoreleased
     // array we don't keep.
     let _: Id = unsafe { msg_send![view, accessibilityChildren] };
-    WOKE.store(true, Ordering::SeqCst);
+    woke.push(number);
     Ok(true)
 }
 
