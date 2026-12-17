@@ -28,6 +28,7 @@ use crate::config::{Set, Source};
 use crate::connect::Link;
 
 pub mod build;
+pub mod check;
 pub mod permissions;
 pub mod reinstall;
 

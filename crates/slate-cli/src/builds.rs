@@ -241,6 +241,39 @@ impl Cache {
         }
     }
 
+    /// Whether `url` could be fetched now, asked with a HEAD and nothing
+    /// downloaded. A warning when only the cached copy would do.
+    pub fn probe(&self, url: &str) -> Result<Option<String>, Problem> {
+        let (url, pinned) = split_pin(url)?;
+        check_url(&url)?;
+        let folder = self.dir.join(key(&url));
+        let path = folder.join(file_name(&url));
+        let cached = read_sidecar(&folder)
+            .filter(|sidecar| sidecar.url == url && pinned.as_ref().is_none_or(|pin| pin == &sidecar.sha256))
+            .filter(|sidecar| intact(&path, sidecar));
+        // A cached copy that matches its pin is used without asking.
+        if pinned.is_some() && cached.is_some() {
+            return Ok(None);
+        }
+        let why = match self.agent().head(&url).call() {
+            // As for a fetch (`head`): a server may refuse HEAD and allow GET.
+            Ok(reply) if reply.status().is_success() || matches!(reply.status().as_u16(), 403 | 405 | 501) => {
+                return Ok(None);
+            }
+            Ok(reply) if reply.status().as_u16() < 500 => {
+                return Err(Problem::Refused(format!("{url}: the server answered {}", reply.status().as_u16())));
+            }
+            Ok(reply) => format!("the server answered {}", reply.status().as_u16()),
+            Err(error) => match unreachable(error) {
+                Failed::Unreachable(why) | Failed::Refused(why) => why,
+            },
+        };
+        match cached {
+            Some(cached) => Ok(offline(&url, path, &cached, &why)?.warning),
+            None => Err(Problem::Unreachable(format!("{url}: {why}, and there's no cached copy"))),
+        }
+    }
+
     fn agent(&self) -> ureq::Agent {
         let roots =
             if self.roots.is_empty() { RootCerts::WebPki } else { RootCerts::Specific(Arc::new(self.roots.clone())) };

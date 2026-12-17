@@ -38,7 +38,7 @@ permissions = { camera = "denied", notifications = "granted" }
 - `slate.local.toml` takes `[env.<name>]` tables too, for one person's devices and builds. A key there wins over the same key in `slate.toml`'s table of that name. As with `[vars]`, it only fills in environments `slate.toml` declares: a table only in the local file is an error, `no such environment`. `slate config --env <name>` prints the environment and where each key came from.
 - `--env` takes one environment, on one device. With `--parallel` above 1 it is refused.
 - Without `--to`, `slate drive --env` connects to the environment's device and app itself, as `slate connect` would (on the Mac, launching `build` or `slate.toml`'s app), and disconnects when the run ends. With `--to`, the connection's device and app must be the environment's, or the run stops before anything plays.
-- An unknown key, permission name or state is an error when the file is read, before anything plays.
+- An unknown key, permission name or state is an error when the file is read, before anything plays. `slate env check` finds these, and a `build` that isn't there or doesn't answer, without a device.
 
 ### States
 

@@ -828,6 +828,13 @@ A steps file can record part of a test itself, with two steps slate plays rather
 slate check tests/
 ```
 
+`slate env check` checks [test environments](docs/environments.md) with no device: every `[env.<name>]` in the nearest `slate.toml`, or in each file given, with the `slate.local.toml` beside it merged. It says an unknown key, permission name or state, a `fresh-install` the environment can't have, a `build` path that isn't there, and a build URL that isn't https or doesn't answer a `HEAD` request (one with a cached copy only warns). Nothing is downloaded. It exits 2 on any problem:
+
+```bash
+slate env check
+slate env check slate.toml apps/shop/slate.toml
+```
+
 ## Rerun as you save
 
 ```sh
