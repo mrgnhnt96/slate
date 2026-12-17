@@ -895,6 +895,10 @@ The selector is the node's `#id` when no other node has it. Without one, it's th
 
 The app has to call the slate crate and serve: a debug build, or a release build given `SLATE_TOKEN`. While it runs it's connected as `app` (`--as` to name it otherwise), so `slate tree`, `act` and `shot` reach it. The tree adds the overlay's nodes (`#slate-pick-outline`, labeled with the selector, and `#slate-pick-selector`, `-about`, `-states` and `-hint`), and a shot shows the overlay as you see it. A click Slate plays (`slate act '{"click": …}'`) picks as a person's does; `scripts/prove-pick.sh` proves it on hello that way. `--size` sets the window size. The overlay is a window of its own, so the app counts one window more while you pick.
 
+### Pick on a phone
+
+`slate pick --to <name>` picks on a `slate_flutter` app that's already [connected](#drive-an-app-through-its-own-server), such as one on a simulator: `slate connect --simulator <bundle> --device <udid> --as phone`, then `slate pick --to phone`. The app puts the overlay over itself and sends each touch to `slate`, which names the node the same way and says what the overlay shows. A touch outlines the node and shows its selector; lifting the finger prints the selector and copies it to the Mac's clipboard. Touches stop at the overlay, so the app doesn't see them, until you turn Use app on in the overlay's card. Done in the card, or Enter in the terminal, stops it and takes the overlay down. The app needs this `slate_flutter` (`GET /info` says `"overlay": true`) and an `Overlay` in its widgets, which a `MaterialApp`, `CupertinoApp` or `WidgetsApp` has.
+
 ## Record a test by using the app
 
 `slate record <file.slate> -- <app>` launches a GPUI app shown, with [the pick overlay](#point-at-a-control-and-get-its-selector), and writes what you do in its window as a test in that file. Each step becomes a line that names the node it was on with the selector `slate pick` shows, and a point in the window only where no node is. An option-click on a node doesn't reach the app: it adds a check on what the node shows or its state. The overlay says the last line recorded, the command prints each line as `slate: recorded <line>` once it's done, and the file is rewritten as each line comes, so it holds the test so far while you work. Quit the app, or close its window, to stop.
@@ -935,6 +939,30 @@ test "recorded" {
 | An option-click on a node | `expect #remember is checked` (or `is not`) for a node that's checked, selected or expanded; `is disabled`; for a text field, `shows "…"` with its text or `is empty`; `number(#volume) == 30` for a value that's a number; else `shows` with its value or label, or `is visible` for a node with neither |
 
 The test starts with `wait for` the first node it acts on (`wait for idle` when that's a point), and has no `wait 300ms` lines: every step that acts already settles, waiting until the app is idle ([settle after every step](#settle-after-every-step)), and a check waits for what it checks. A new file gets an `app` block that runs the app as you launched it, its path read from the file's folder, and the `--size` you gave. A file that's there keeps what it has, and the test goes at its end: `--test "sign in"` names it (`recorded` when you don't, `recorded 2` when the file has that). Lone modifier keys and `cmd-q` aren't recorded.
+
+### Record on a phone
+
+`slate record <file.slate> --to <name>` records on a connected `slate_flutter` app, through [the same overlay](#pick-on-a-phone). Touches go on to the app; the overlay's card says the last line recorded and has Check and Done. The file starts with a note on how to play it, `slate drive --to <name> --steps <file>`, since a phone app isn't launched from an `app` block.
+
+| You do | It writes |
+| --- | --- |
+| A tap | `tap #add`; `tap #card like a finger` on a node that doesn't take a press, which plays as a touch from the OS |
+| A touch held half a second or more | `long press #hold`, or `long press #card like a finger` |
+| A finger moved more than 4 points | `drag #chip to #bin-b`, or `drag #chip by 0, -34` |
+| Typing into a text field | `type "Ada" into #name`, one line for a run of typing; deleting what the run typed takes it back. Any other change to the text, such as a paste or a correction, is `set #name to "…"` |
+| Check, then a touch on a node | The same `expect` lines an option-click makes on a Mac. The app doesn't get that touch |
+
+Only the first finger down is followed. Done, or Enter in the terminal, stops it; so does the app going away for 5 s.
+
+```sh
+slate connect --simulator dev.slate.slateFlutterExample --device <udid> --as phone
+slate record tests/count.slate --to phone
+slate drive --to phone --steps tests/count.slate --out run
+```
+
+`scripts/prove-flutter-record.sh` picks and records on the `slate_flutter` example on a simulator that way, with touches from the simulator's OS, and replays the recording.
+
+### Replay it
 
 Replay it hidden as any `.slate` file: `slate drive --steps tests/hello.slate --out run`. It records what Slate plays into the window as it does a person's input, so `slate act` drives a recording too, and the app is connected as `app` (`--as`) while it runs, as under `slate pick`. `scripts/prove-record.sh` records a session on hello that way and replays it.
 
@@ -1175,6 +1203,7 @@ scripts/prove-looks.sh --simulator <udid>      # baselines hold with the clock u
 scripts/prove-watch.sh --simulator <udid>      # --watch runs once per save and --failed only what failed, on hello and slate_flutter
 scripts/prove-pick.sh       # slate pick on hello: the overlay's outline and text, shots and the copied selector
 scripts/prove-record.sh     # slate record on hello: each recorded line, then the file replayed hidden
+scripts/prove-flutter-record.sh --simulator <udid>   # slate pick and record --to on the slate_flutter example, then the recording replayed
 ```
 
 `scripts/prove-servers.sh` drives apps through their own servers, writing to `target/slate-proof/servers`. It builds the `slate_flutter` example in debug and release for the only adb device (`--android <serial>` to pick one) and for the booted simulator (`--simulator <udid>`), where the release app is the iPhone build that [`scripts/ios-sim-release.sh`](scripts/ios-sim-release.sh) converts, since Flutter builds no release apps for the simulator. On the simulator it also launches the release app with only `SLATE_PORT`, and with a malformed token, and checks that neither opens a port and that the malformed token's reason is printed. It needs `flutter` on `PATH` or in `$FLUTTER`. For each build it launches the app the way a person would and checks that a release build opens no socket and prints nothing. Then it connects with `slate connect` and plays [`example.slate`](packages/slate_flutter/example/example.slate) over `slate drive --to`: waits, expects, taps, typing into a field, switching a switch, and a drag in stages (`press`, `move to`, `release`) checked and shot mid-drag. On a fresh launch it presses, long-presses, scrolls the list a page, focuses and types with `slate act` and checks the tree shows each one. Last it takes a shot and checks that a request with a wrong token, a malformed one and none gets `401`. `--mac` does the same for `crates/slate/examples/hello.rs` built for release, and plays `hello.nodes.slate`, `hello.actions.slate` and `hello.checks.slate` over the server.
@@ -1186,6 +1215,8 @@ scripts/prove-record.sh     # slate record on hello: each recorded line, then th
 `scripts/prove-pick.sh` launches hello under `slate pick` and, without touching the Mac's pointer or keyboard, plays a move onto each of six controls and a click with `slate act`. For each it checks that `#slate-pick-outline` sits on the control's frame and is labeled with its selector, that the panel says the selector, role, label and states, that the click put the selector on the clipboard and never reached the app, and saves a shot with the overlay. Then it checks that an option-click reaches the app, and that closing the window quits the app and ends `slate pick`. It writes `target/slate-proof/pick/results.tsv` and the shots, and exits 1 when any check fails. It overwrites the clipboard.
 
 `scripts/prove-record.sh` launches hello under `slate record --size 800x500` and, without touching the Mac's pointer or keyboard, plays a session into it with `slate act`: clicks on the button, the field and a row, typing, a key, a scroll over the rows, a drag of the chip onto a bin, a click on the checkbox, and option-clicks on the checkbox and the button. It checks that the option-clicks never reached the app, that the overlay says the last line recorded (a skip while the screen is locked, since macOS doesn't put the overlay on a locked screen), that closing the window ends `slate record`, each line of the recorded test and its `app` block, and that `slate drive` replays the file hidden and the test passes. It writes `target/slate-proof/record/results.tsv`, `recorded.slate` and the replay's run folder, and exits 1 when any check fails.
+
+`scripts/prove-flutter-record.sh` builds the `slate_flutter` example for the simulator and connects to it, then touches it from the simulator's OS with `idb ui tap` and `idb ui text`, never inside the app. Under `slate pick --to` it holds a finger on the Add button and checks that the overlay's card shows `#add`, that `slate pick` printed and copied it, and that the app's count didn't move; then Done ends it. Under `slate record --to` it taps Add twice, holds Hold, types a name and makes a check on the count, and checks the card says the last line recorded, that the app got every touch but the check's, that Done ends `slate record`, and each recorded line. Last it relaunches the app and replays the file with `slate drive --to`, which has to pass. It writes `target/slate-proof/flutter-record/results.tsv`, `recorded.slate`, `overlay.png` and the replay's run folder, and exits 1 when any check fails. It puts the clipboard back.
 
 `scripts/prove-looks.sh` plays [`looks.slate`](crates/slate/examples/looks/looks.slate), whose `slate.toml` [fixes the clock](docs/time-and-look.md) at `2026-03-14T09:26` UTC, in four looks: `light`, `dark`, `de-DE` (light, in German) and `text-1.5` (light, text half as large again), every one but `de-DE` in `en-US`. It launches the app once for each look with that look's flags and `--var look=<look>`, so each compares against its own baseline, `baselines/<kit>-<platform>/<look>.png`. Each test reads the date and time the app shows, then compares the whole window with tolerance `0` and nothing masked, the clock included. It plays the `@hello` tests on the hello example built for release and, with `--simulator <udid>`, the `@flutter` tests on the `slate_flutter` example on that booted simulator, and plays every look twice, from a fresh launch each time: both runs have to match exactly. It checks that no two looks of an app draw the same picture, and plays a copy whose `slate.toml` doesn't fix the time on each app, which has to fail at its `compare`. `--update` records the baselines again first. The Flutter baselines are an iPhone 17 simulator's: another size of phone fails them. It writes `target/slate-proof/looks/results.tsv` and exits 1 when any check fails.
 

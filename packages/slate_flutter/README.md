@@ -80,13 +80,15 @@ Other things the tree does that are worth knowing:
 
 ## What it does
 
-`GET /info`, `GET /tree`, `POST /act`, `POST /wait`, `GET /idle` and `GET /shot`, with the checks the protocol asks for: a loopback `Host`, no `Origin`, the token, and a body of 1 MiB at most. Requests are answered one at a time.
+`GET /info`, `GET /tree`, `POST /act`, `POST /wait`, `GET /idle`, `GET /shot`, and `GET` and `POST /overlay`, with the checks the protocol asks for: a loopback `Host`, no `Origin`, the token, and a body of 1 MiB at most. Requests are answered one at a time.
 
-`POST /act` does `press`, `long_press`, `focus`, `set_text`, `scroll` with a node, `show`, `increase`, `decrease` and `type` (which adds to the focused text field's text). A `long_press` from a steps file comes with its `duration`, which this server takes but can't hold for: a semantics long press has no hold time. Pointer steps (`click`, `move`, `drag`, `scroll` at a point), `key`, `menu`, `menus` and `resize` answer `501 unsupported`. `GET /info` lists what this server does.
+`POST /act` does `press`, `long_press`, `focus`, `set_text`, `scroll` with a node, `show`, `increase`, `decrease`, `type` (which adds to the focused text field's text), and `set_value` and `clear`, a steps file's `set` and `clear` on a text field, which focus it first. A `long_press` from a steps file comes with its `duration`, which this server takes but can't hold for: a semantics long press has no hold time. Pointer steps (`click`, `move`, `drag`, `scroll` at a point), `key`, `menu`, `menus` and `resize` answer `501 unsupported`. `GET /info` lists what this server does.
 
 After an act the server draws a frame and waits until the app is idle, for at most a second, before it answers.
 
 `GET /shot` is a PNG of the root layer in device pixels, with the pixels per point in its `Slate-Scale` header.
+
+`/overlay` is how `slate pick --to` and `slate record --to` work on the app: the server puts an overlay over the app's widgets, in the `Overlay` its `MaterialApp`, `CupertinoApp` or `WidgetsApp` has, and hands `slate` each touch with the tree under it and each change to the focused field's text. `slate` says what the overlay shows: an outline on a node, and a card with its selector and a hint, with Done and Use app (pick) or Check (record). The overlay turns itself off when `slate` hasn't read it for 10 s. See [`docs/protocol.md`](../../docs/protocol.md#get-overlay-and-post-overlay) and [Point at a control](../../README.md#pick-on-a-phone) in the main README.
 
 ## Fix the time and look for a test
 

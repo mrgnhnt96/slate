@@ -319,6 +319,7 @@ A Flutter app's release build on an iPhone answers:
 | `act` | The [`POST /act`](#post-act) forms this server does, by their key. `scroll` is the wheel turn at a point and `scroll_node` the node form. A form not listed gets `501 unsupported`. |
 | `idle` | `true` when the server says when the app is idle: it answers [`GET /idle`](#get-idle) and `POST /wait` with `idle`. A server that leaves it out doesn't, and answers those with `404 no_endpoint` and `400 bad_request`. A GPUI app built with this `slate` and a Flutter app with this `slate_flutter` say `true`. |
 | `windows` | `true` when the server takes [`?window=`](#windows) on every endpoint, lists `windows` in `GET /tree`, does `close_window` and waits for a window with `POST /wait`. A server that leaves it out drives one window. |
+| `overlay` | `true` when the server draws the overlay [`slate pick --to` and `slate record --to`](#get-overlay-and-post-overlay) use. A Flutter app with this `slate_flutter` says `true`. |
 | `look` | The [time and look](time-and-look.md) the app takes and what it applied: `takes`, the settings it can take, and `set`, each one this launch gave it and it applied, by key, with `text_size` a number and the rest strings. `{"takes": ["time", "zone", "appearance", "accent"], "set": {"time": "2026-03-14T09:26:00", "appearance": "dark"}}`. Left out by a server that doesn't take them, or before the app's window is attached. `shot.json` and the drive file of an app without a server carry the same `look`. |
 
 ## `GET /tree`
@@ -394,6 +395,7 @@ Each one needs its action in the node's `actions`, or it gets `422 no_action`. A
 | `{"long_press": <target>}`, `{"long_press": {"node": <target>, "duration": 800}}` | Long-presses it. The second form is a steps file's `long_press`, which `slate drive` sends with its hold time in milliseconds; Flutter's semantics long press has no hold, so it checks `duration` and leaves it unused. | No | Yes |
 | `{"focus": <target>}` | Moves the keyboard focus to it. | Yes | Yes |
 | `{"set_text": {"node": <target>, "text": "Hello"}}` | Replaces a text field's text. | No | Yes |
+| `{"set_value": {"node": <target>, "value": "Hello"}}`, `{"clear": <target>}` | A steps file's `set` and `clear`: sets a field's text or a slider's value, or empties a field. Flutter sets only a text field's text, focusing it first, since its fields take text only with the focus; a `value` that isn't text gets `501 unsupported` there. | Yes | Yes |
 | `{"scroll": {"node": <target>, "direction": "down"}}` | Scrolls it one page: `up`, `down`, `left` or `right`, the content that comes into view. | No | Yes |
 | `{"show": <target>}` | Scrolls its ancestors until it's in view. | No | Yes |
 | `{"increase": <target>}`, `{"decrease": <target>}` | Moves a slider or stepper one step. | No | Yes |
@@ -590,6 +592,52 @@ The answer has the same shape as [`GET /permissions`](#get-permissions), with on
 - A permission the app doesn't [declare](#get-permissions) gets `422 failed` naming what to add, and the OS is never asked: iOS stops an app that asks without the usage key, and Android answers denied without a prompt. The message is `the app doesn't declare camera; add NSCameraUsageDescription to its Info.plist` on iOS, and `the app doesn't declare camera; add <uses-permission android:name="android.permission.CAMERA" /> to AndroidManifest.xml` on Android.
 - On a platform other than Android or iOS, both endpoints answer `501 unsupported`.
 
+## `GET /overlay` and `POST /overlay`
+
+The overlay `slate pick --to` and `slate record --to` work through, on a server whose [`GET /info`](#get-info) says `"overlay": true` (a Flutter app with this `slate_flutter`). The app draws it over itself and watches each touch; `slate` names the nodes, writes the lines and says what the overlay shows. A GPUI app draws its own overlay when `slate pick` or `slate record` launches it, and doesn't serve these.
+
+`POST /overlay` turns it on or off and sets what it shows. Both fields are optional:
+
+```json
+{
+  "mode": "record",
+  "show": {
+    "frame": { "x": 20, "y": 100, "width": 200, "height": 48 },
+    "selector": "#add",
+    "about": "Button \"Add\" · unique",
+    "states": "enabled",
+    "hint": "Recorded: tap #add"
+  }
+}
+```
+
+| Field | What it is |
+| --- | --- |
+| `mode` | `pick`, `record` or `off`. Answers `{"mode": …}`. An app with no `Overlay` in its widgets gets `422 no_overlay`. |
+| `show` | What the overlay shows: an outline at `frame` (in points), and a card with the `selector`, `about`, `states` and `hint` lines, each left out when it's not given. It replaces what was shown. |
+
+The card has a Done button, and Use app (pick) or Check (record). In pick, touches stop at the overlay unless Use app is on; in record they go on to the app, except the one touch after Check. The card sits at the bottom, over the keyboard when it shows, or at the top when the outline is in the lower half. Its nodes are in the tree, inside the node with id `slate-pick-overlay`, which `slate` leaves out of what it names.
+
+`GET /overlay` answers the mode and what happened since the last read, each event handed over once, at most 4000 kept:
+
+```json
+{ "mode": "record", "events": [
+  { "kind": "down", "pointer": 1, "x": 120.0, "y": 124.0, "ms": 52011, "app": true, "nodes": [ … ] },
+  { "kind": "up", "pointer": 1, "x": 120.5, "y": 124.0, "ms": 52090, "app": true, "nodes": [ … ] }
+] }
+```
+
+| `kind` | What happened |
+| --- | --- |
+| `down`, `up` | A finger went down or came up, at `x`, `y` in points, `ms` milliseconds on the app's clock. `app` says whether the app got it. `nodes` is the tree as the finger found it: read before the app's next frame, so an `up` has the tree from before the app answered the touch. |
+| `move` | A finger moved: `pointer`, `x`, `y`, `ms`. |
+| `cancel` | The OS took the touch back: `pointer`. |
+| `check` | The touch after Check came up, with where it went down and the tree there. The app didn't get it. |
+| `text` | The focused text field's text changed, from the keyboard: the field's `ref`, its text `before` and its `value` now, and the tree's `nodes`. A field that hides its text never says. |
+| `done` | Done was pressed. |
+
+A touch that goes down on the card is the overlay's and isn't sent. The overlay turns itself off after 10 s with no `GET /overlay`, so it doesn't stay up after `slate` quits.
+
 ## Errors
 
 Every error is a JSON body with an HTTP status:
@@ -615,6 +663,7 @@ Every error is a JSON body with an HTTP status:
 | 422 | `no_action` | The node doesn't have that action. | Check its `actions`. A click at its middle may work where a press doesn't. |
 | 422 | `disabled` | The node is disabled. | Wait for it to be enabled. |
 | 422 | `out_of_view` | The node's middle is outside the window or scrolled out of a scroll area. | `show` it or scroll to it first. |
+| 422 | `no_overlay` | `POST /overlay` on an app that has no `Overlay` to draw in, such as one without a `WidgetsApp`. | Build the app with a `MaterialApp`, `CupertinoApp` or `WidgetsApp`. |
 | 422 | `failed` | The app turned the action down, such as a menu item that's disabled or not there, or couldn't ask for a permission. The message says why. | Read the message. |
 | 501 | `unsupported` | This server doesn't do that act form, can't take a shot, or runs where there are no permissions to read. | Check `act` in [`GET /info`](#get-info). |
 | 500 | `internal` | The server failed. | Report it with the message. |
