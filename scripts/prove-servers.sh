@@ -13,7 +13,7 @@
 #     long-presses, focuses and types, scrolls and shoots by node;
 #   - a wrong token and no token get 401;
 #   - a .slate test file passes through `slate drive --to` (waits and
-#     expects included).
+#     expects included, and a drag in stages shot mid-drag).
 #
 #   scripts/prove-servers.sh [--android SERIAL] [--simulator UDID] [--mac] [--out DIR]
 #
@@ -125,6 +125,7 @@ drive_flutter() {
   local name="$1" dir="$2"
   shift 2
   "$slate" drive --to "$name" --steps "$tests" --out "$dir/drive"
+  [ -s "$dir/drive/drag in stages, checked and shot mid-drag/mid-drag.png" ] || fail "$dir/drive has no mid-drag shot"
   "$slate" connect "$@" --as "$name" > /dev/null
   "$slate" tree --to "$name" --out "$dir/start.json" > /dev/null
   expect_field "$dir/start.json" row-0 hidden False

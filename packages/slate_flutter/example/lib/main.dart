@@ -16,7 +16,7 @@ void main() => SlateServer.runApp(const ExampleApp(), accent: true);
 /// with a tell a person can see: a row taps selected and fills, "More"
 /// expands and flips its arrow, "Reset" is disabled and dimmed until there's
 /// a count, and the code field is invalid, with a red border, while it has
-/// anything but digits. It follows the launch's appearance, accent, text
+/// anything but digits. The details page has a chip to drag into bins. It follows the launch's appearance, accent, text
 /// size and language (English or German), and shows the date and time from
 /// `clock`, so a launch with a fixed time shows that time.
 class ExampleApp extends StatelessWidget {
@@ -254,18 +254,82 @@ class _ExampleScreenState extends State<ExampleScreen> {
 }
 
 /// A page pushed over the example screen, so Back (on iOS, a swipe in from
-/// the left edge) has somewhere to go back from.
-class DetailsScreen extends StatelessWidget {
+/// the left edge) has somewhere to go back from, with a chip to drag into
+/// two bins: a bin says when the chip is over it, mid-drag, with a thicker
+/// border, and when it's been dropped in it.
+class DetailsScreen extends StatefulWidget {
   const DetailsScreen({super.key});
+
+  @override
+  State<DetailsScreen> createState() => _DetailsScreenState();
+}
+
+class _DetailsScreenState extends State<DetailsScreen> {
+  String? _binned;
+
+  Widget _bin(String id, String name) => DragTarget<String>(
+    onAcceptWithDetails: (_) => setState(() => _binned = id),
+    builder: (context, over, _) {
+      final colors = Theme.of(context).colorScheme;
+      final label = over.isNotEmpty
+          ? '$name: chip over it'
+          : (_binned == id ? '$name: chip' : name);
+      return Semantics(
+        identifier: id,
+        container: true,
+        child: Container(
+          height: 64,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: over.isEmpty ? colors.outline : colors.primary,
+              width: over.isEmpty ? 1 : 3,
+            ),
+          ),
+          child: Text(label),
+        ),
+      );
+    },
+  );
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Details')),
-      body: Center(
-        child: Semantics(
-          identifier: 'details-page',
-          child: const Text('Nothing more to see'),
+      body: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          children: [
+            Semantics(
+              identifier: 'details-page',
+              child: const Text('Nothing more to see'),
+            ),
+            const SizedBox(height: 32),
+            Semantics(
+              identifier: 'chip',
+              child: const Draggable<String>(
+                data: 'chip',
+                feedback: Material(
+                  color: Colors.transparent,
+                  child: Chip(label: Text('Chip')),
+                ),
+                childWhenDragging: Opacity(
+                  opacity: 0.4,
+                  child: Chip(label: Text('Chip')),
+                ),
+                child: Chip(label: Text('Chip')),
+              ),
+            ),
+            const SizedBox(height: 32),
+            Row(
+              children: [
+                Expanded(child: _bin('bin-a', 'Bin A')),
+                const SizedBox(width: 16),
+                Expanded(child: _bin('bin-b', 'Bin B')),
+              ],
+            ),
+          ],
         ),
       ),
     );
