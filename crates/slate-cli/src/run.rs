@@ -1607,6 +1607,8 @@ impl<W: Write> Player<'_, '_, W> {
         let left = self.left();
         // Whether a step that acts played: the app settles after it.
         let mut acted = false;
+        // Whether it closed a window, which then can't say it's idle.
+        let mut closed = false;
         // Past a timeout, or a value that didn't fill, it doesn't play.
         let result = match (self.overdue().or(unfilled), item) {
             (Some(problem), _) => Err(problem),
@@ -1652,6 +1654,7 @@ impl<W: Write> Player<'_, '_, W> {
                     }
                     None => {
                         acted = step.acts();
+                        closed = matches!(step, Step::CloseWindow(_));
                         remote::play_step(client, info, &step, dir).map_err(|problem| problem.of_step(&step))
                     }
                 }
@@ -1688,6 +1691,7 @@ impl<W: Write> Player<'_, '_, W> {
                         described = format!("{described} → {shown}");
                         self.before(&step, line, index);
                         acted = step.acts();
+                        closed = matches!(*step, Step::CloseWindow(_));
                         remote::play_step(client, info, &step, dir)
                     }
                     Ok(Done::Save { name, contents, shown }) => {
@@ -1710,7 +1714,7 @@ impl<W: Write> Player<'_, '_, W> {
             (result, _) => result,
         };
         let settled = match (&result, acted) {
-            (Ok(_), true) => self.settle_after(index),
+            (Ok(_), true) => self.settle_after(index, closed),
             _ => None,
         };
         let out = self.out;
@@ -1750,16 +1754,18 @@ impl<W: Write> Player<'_, '_, W> {
     /// test settles and the app's server says when it's idle: for the run's
     /// settle timeout at most, and no longer than the timeouts the step is
     /// in. The step did what it does, so an app still busy then doesn't fail
-    /// it: it's kept for a warning, and the next step plays. Gives how long
-    /// it waited, or none when it didn't.
-    fn settle_after(&mut self, index: usize) -> Option<u64> {
+    /// it: it's kept for a warning, and the next step plays. After a step
+    /// that closed a window, the main window answers. Gives how long it
+    /// waited, or none when it didn't.
+    fn settle_after(&mut self, index: usize, closed: bool) -> Option<u64> {
         let timeout = self.options.settle.filter(|_| self.settle && self.info.idle)?;
         let timeout = self.left().map_or(timeout, |left| timeout.min(left));
         if timeout == 0 {
             return None;
         }
         let started = Instant::now();
-        if let Err(problem) = remote::wait_for_idle(&self.client, timeout) {
+        let client = if closed { self.client.in_main() } else { self.client.clone() };
+        if let Err(problem) = remote::wait_for_idle(&client, timeout) {
             let why = problem.message.strip_suffix(" (timeout)").unwrap_or(&problem.message).to_owned();
             self.unsettled.push((index, why));
         }
@@ -3115,6 +3121,54 @@ mod tests {
         );
         assert!(out.path().join("accounts.png").exists());
         assert!(told.contains("in window \"Accounts\" › press \"add\""), "{told}");
+    }
+
+    #[test]
+    fn the_app_settles_in_the_main_window_after_a_block_closes_its_own() {
+        let closed = std::sync::atomic::AtomicBool::new(false);
+        let fake = Fake::start(move |request| match request.line().as_str() {
+            "GET /info" => {
+                let mut info = fake::info(&["press", "close_window"]);
+                info["windows"] = true.into();
+                info["idle"] = true.into();
+                Reply::json(200, info)
+            }
+            line if line.starts_with("POST /act?window=Accounts {\"close") => {
+                closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                Reply::json(200, json!({}))
+            }
+            line if line.starts_with("POST /wait?window=") && closed.load(std::sync::atomic::Ordering::SeqCst) => {
+                Reply::error(404, "no_window", "no window is \"Accounts\"")
+            }
+            _ => Reply::json(200, json!({"idle": true, "busy": []})),
+        });
+        let test =
+            test(r#"[{"in_window": {"window": "Accounts", "steps": [{"press": "add"}, {"close_window": {}}]}}]"#);
+        let out = tempfile::tempdir().unwrap();
+        let mut reporter = Reporter::new(Format::Verbose, Vec::new());
+        let options = Options { settle: Some(2000), ..options(Shots::Never) };
+        let report = play(
+            &Client::new(fake.port, "t"),
+            &test,
+            out.path(),
+            out.path(),
+            &options,
+            &mut reporter,
+            &mut Around::alone(&mut || Span::Run),
+        );
+        assert_eq!(report.status, Status::Passed, "{:?}", report.problem);
+        let idle = r#"{"idle":true,"timeout":2000}"#;
+        assert_eq!(
+            fake.lines(),
+            [
+                "GET /info".to_owned(),
+                r#"POST /act?window=Accounts {"press":"add"}"#.to_owned(),
+                format!("POST /wait?window=Accounts {idle}"),
+                r#"POST /act?window=Accounts {"close_window":{}}"#.to_owned(),
+                format!("POST /wait {idle}"),
+            ]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     }
 
     #[test]
