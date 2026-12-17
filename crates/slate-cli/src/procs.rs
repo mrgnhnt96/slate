@@ -284,6 +284,31 @@ fn elapsed(text: &str) -> Option<u64> {
     Some(days * 86_400 + seconds)
 }
 
+/// The processes whose environment has `name`, and its value in each, as
+/// `ps axeww` gives them. macOS shows no environment for Apple's own
+/// programs, only for the user's (such as the apps slate launches).
+pub fn marked(name: &str) -> Vec<(u32, String)> {
+    let Ok(output) =
+        Command::new("ps").args(["axeww", "-o", "pid=,command="]).stdin(Stdio::null()).stderr(Stdio::null()).output()
+    else {
+        return Vec::new();
+    };
+    marked_in(&String::from_utf8_lossy(&output.stdout), name)
+}
+
+/// `ps axeww -o pid=,command=` lines whose words have `name=`.
+fn marked_in(text: &str, name: &str) -> Vec<(u32, String)> {
+    let prefix = format!("{name}=");
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            let value = words.find_map(|word| word.strip_prefix(&prefix))?;
+            Some((pid, value.to_owned()))
+        })
+        .collect()
+}
+
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs())
 }
@@ -1296,6 +1321,19 @@ mod tests {
             Some(process(10692, 10692, 935, "/opt/homebrew/bin/idb_companion --udid X"))
         );
         assert_eq!(read_ps("PID PPID", 1000), None);
+    }
+
+    #[test]
+    fn reads_a_variable_from_each_process_environment() {
+        let text = "  501 /Applications/Hello.app/Contents/MacOS/hello --user ada HOME=/Users/a SLATE_INSTANCE=hello-1a2b-0@9f\n\
+                    \x20 502 /bin/sleep 30\n\
+                    \x20 503 helper SLATE_INSTANCE_OTHER=x SLATE_INSTANCE=hello-1a2b-1@9f\n\
+                    PID COMMAND\n";
+        assert_eq!(
+            marked_in(text, "SLATE_INSTANCE"),
+            [(501, "hello-1a2b-0@9f".to_owned()), (503, "hello-1a2b-1@9f".to_owned())]
+        );
+        assert!(marked_in(text, "SLATE_NOPE").is_empty());
     }
 
     #[test]

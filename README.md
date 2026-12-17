@@ -1060,12 +1060,12 @@ Steps files, `.slate` files and the app's arguments and environment take `${name
 slate drive --steps tests/*.json --out run --parallel 4 --var password=hunter2
 ```
 
-`--parallel N` launches N hidden instances (at most 10), shares the tests out from one queue, a test to an instance at a time, and tells them as one run with one report; with an app after `--` it launches N at once. Each instance is leased while a run drives it, so two runs at once never share one: the second launches its own. An instance launched for one run is quit when it ends, and when slate itself is killed a watcher it started quits it. With `reuse = true` instances are kept and the next run reuses the ones that still answer; `--fresh` launches new ones anyway. Instances, their logs and data folders live in `~/.slate/instances` (or `$SLATE_HOME/instances`).
+`--parallel N` launches N hidden instances (at most 10), shares the tests out from one queue, a test to an instance at a time, and tells them as one run with one report; with an app after `--` it launches N at once. Each instance is leased while a run drives it, so two runs at once never share one: the second launches its own. An instance launched for one run is quit when it ends, and when slate itself is killed a watcher it started quits it. With `reuse = true` instances are kept and the next run reuses the ones that still answer, only when they were launched the same way: the same app, arguments, environment, size, shown or hidden, time and look settings and seed. A run with other settings says which differ (`size was 800x600, now 1024x768`) and launches a fresh one; `--fresh` launches new ones anyway. An instance whose process outlives SIGKILL is marked stuck and never reused. Instances, their logs and data folders live in `~/.slate/instances` (or `$SLATE_HOME/instances`).
 
 ```sh
 slate up --count 4     # launch (or reuse) 4 instances and keep them for the runs to come
 slate health           # does each instance answer? exits 3 when one doesn't; --to NAME checks a connection
-slate cleanup          # quit the instances slate launched that no run is using; --all too, --data their data folders
+slate cleanup          # quit the instances slate launched that no run is using, and app processes it launched that lost their record; --all too, --data their data folders
 ```
 
 On a Mac's APFS disk a seed is cloned copy-on-write: a large one is ready almost at once and takes no more space until the app changes it. Across volumes, on other disks and on other systems it's copied.
