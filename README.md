@@ -895,6 +895,49 @@ The selector is the node's `#id` when no other node has it. Without one, it's th
 
 The app has to call the slate crate and serve: a debug build, or a release build given `SLATE_TOKEN`. While it runs it's connected as `app` (`--as` to name it otherwise), so `slate tree`, `act` and `shot` reach it. The tree adds the overlay's nodes (`#slate-pick-outline`, labeled with the selector, and `#slate-pick-selector`, `-about`, `-states` and `-hint`), and a shot shows the overlay as you see it. A click Slate plays (`slate act '{"click": …}'`) picks as a person's does; `scripts/prove-pick.sh` proves it on hello that way. `--size` sets the window size. The overlay is a window of its own, so the app counts one window more while you pick.
 
+## Record a test by using the app
+
+`slate record <file.slate> -- <app>` launches a GPUI app shown, with [the pick overlay](#point-at-a-control-and-get-its-selector), and writes what you do in its window as a test in that file. Each step becomes a line that names the node it was on with the selector `slate pick` shows, and a point in the window only where no node is. An option-click on a node doesn't reach the app: it adds a check on what the node shows or its state. The overlay says the last line recorded, the command prints each line as `slate: recorded <line>` once it's done, and the file is rewritten as each line comes, so it holds the test so far while you work. Quit the app, or close its window, to stop.
+
+```sh
+cargo build --example hello -p slate --features render
+slate record tests/hello.slate --size 800x500 -- target/debug/examples/hello
+```
+
+```text
+app {
+  run "../target/debug/examples/hello"
+  size 800x500
+}
+
+test "recorded" {
+  wait for #clicker
+  click #clicker
+  click #message
+  type "Recorded by Slate"
+  click #row-3
+  press j
+  scroll #rows by 0, 120
+  drag #chip to #bin-b
+  click #remember
+  expect #remember is checked
+  expect #clicker shows "Clicked 1 times"
+}
+```
+
+| You do | It writes |
+| --- | --- |
+| A click, double or triple click, right or middle click, with keys held | `click #send`, `double click #pad`, `right click #row-3 with shift`. On a slider or scroll bar, how far along it: `click #volume at 30%`; on a node that's no control, far from its middle, where in it: `click #card at 10%, 90%`; where no node is, `click at 500, 300` |
+| Typing while a text field has the keyboard | `type "…"`, one line for a run of typing. Backspace takes back the last character of the run |
+| Any other key | `press enter`, `press cmd-k`; keys pressed one after another share a line: `press j j` |
+| The wheel or a trackpad over a scroll area | `scroll #rows by 0, 120` (points; positive scrolls down the page, right), or `scroll #rows down 2` for wheel ticks, for the nearest area around the pointer that scrolls or holds rows. Scrolling on over the same area adds to the line |
+| A drag of more than 4 points with the left button | `drag #chip to #bin-b`, or `drag #chip by 0, -34` when it ends on the node it started on, or on one inside or around it |
+| An option-click on a node | `expect #remember is checked` (or `is not`) for a node that's checked, selected or expanded; `is disabled`; for a text field, `shows "…"` with its text or `is empty`; `number(#volume) == 30` for a value that's a number; else `shows` with its value or label, or `is visible` for a node with neither |
+
+The test starts with `wait for` the first node it acts on (`wait for idle` when that's a point), and has no `wait 300ms` lines: every step that acts already settles, waiting until the app is idle ([settle after every step](#settle-after-every-step)), and a check waits for what it checks. A new file gets an `app` block that runs the app as you launched it, its path read from the file's folder, and the `--size` you gave. A file that's there keeps what it has, and the test goes at its end: `--test "sign in"` names it (`recorded` when you don't, `recorded 2` when the file has that). Lone modifier keys and `cmd-q` aren't recorded.
+
+Replay it hidden as any `.slate` file: `slate drive --steps tests/hello.slate --out run`. It records what Slate plays into the window as it does a person's input, so `slate act` drives a recording too, and the app is connected as `app` (`--as`) while it runs, as under `slate pick`. `scripts/prove-record.sh` records a session on hello that way and replays it.
+
 ## Check an app's ids
 
 `slate doctor ids` reports accessibility ids that two nodes on one screen share, and controls with no id (buttons, fields, switches and anything else that takes a press or a value). Hidden nodes aren't checked. It reads the screen a connected app shows, or plays tests and checks the screen as each starts and after each step:
@@ -1112,6 +1155,7 @@ The run report shows the time each step spent settling, which counts in its time
 | `SLATE_TOKEN=<hex>`, `SLATE_PORT=<port>` | command | Serve the [in-app protocol](docs/protocol.md) on that port with that token; the command sends the steps over it. |
 | `SLATE_OUT=<folder>` | command | Where the app writes `<name>.png` for each shot step (in device pixels), `<name>.json` for each menus and tree step and `drive.json`. |
 | `SLATE_PICK=1` | `slate pick` | Show the window with [the pick overlay](#point-at-a-control-and-get-its-selector). Needs `SLATE_TOKEN` or a debug build. |
+| `SLATE_RECORD=<file>` | `slate record` | Show the window with the pick overlay and [record what's done in it](#record-a-test-by-using-the-app) as `.slate` lines, one to a line in that file, rewritten as each changes. Needs `SLATE_TOKEN` or a debug build. |
 
 `shot.json` holds the window number (the CGWindowID), the scale factor, the size in points, and the rendered image's path or why there isn't one. `drive.json` holds how many steps played, each shot (the same fields plus its name), the names of the menu bar records and trees saved and the error that stopped the steps, if any. The types are in `slate::protocol`, `slate::steps` and `slate::tree`.
 
@@ -1130,6 +1174,7 @@ scripts/prove-visible.sh --simulator <udid>    # tests judge the screen: state e
 scripts/prove-looks.sh --simulator <udid>      # baselines hold with the clock unmasked, in light, dark, German and large text, on hello and slate_flutter
 scripts/prove-watch.sh --simulator <udid>      # --watch runs once per save and --failed only what failed, on hello and slate_flutter
 scripts/prove-pick.sh       # slate pick on hello: the overlay's outline and text, shots and the copied selector
+scripts/prove-record.sh     # slate record on hello: each recorded line, then the file replayed hidden
 ```
 
 `scripts/prove-servers.sh` drives apps through their own servers, writing to `target/slate-proof/servers`. It builds the `slate_flutter` example in debug and release for the only adb device (`--android <serial>` to pick one) and for the booted simulator (`--simulator <udid>`), where the release app is the iPhone build that [`scripts/ios-sim-release.sh`](scripts/ios-sim-release.sh) converts, since Flutter builds no release apps for the simulator. On the simulator it also launches the release app with only `SLATE_PORT`, and with a malformed token, and checks that neither opens a port and that the malformed token's reason is printed. It needs `flutter` on `PATH` or in `$FLUTTER`. For each build it launches the app the way a person would and checks that a release build opens no socket and prints nothing. Then it connects with `slate connect` and plays [`example.slate`](packages/slate_flutter/example/example.slate) over `slate drive --to`: waits, expects, taps, typing into a field, switching a switch, and a drag in stages (`press`, `move to`, `release`) checked and shot mid-drag. On a fresh launch it presses, long-presses, scrolls the list a page, focuses and types with `slate act` and checks the tree shows each one. Last it takes a shot and checks that a request with a wrong token, a malformed one and none gets `401`. `--mac` does the same for `crates/slate/examples/hello.rs` built for release, and plays `hello.nodes.slate`, `hello.actions.slate` and `hello.checks.slate` over the server.
@@ -1139,6 +1184,8 @@ scripts/prove-pick.sh       # slate pick on hello: the overlay's outline and tex
 `scripts/prove-visible.sh` plays [`visible.slate`](crates/slate/examples/visible/visible.slate), which checks [what the screen shows](docs/visible-state.md): each state the app reports, with `is` after the step that changed it, so the node's area has to change too (`selected` rows, a `checked` box, an `expanded` dropdown, `focused` fields and lists, `disabled` and `invalid` on the phone), `shows`, `visible` and `hidden`, and `assume` on values read from a file. Its `@hello` tests play on the hello example built for release with `render`, and with `--simulator <udid>` its `@flutter` tests on the `slate_flutter` example on that booted simulator, in one launch. It also builds hello with `HELLO_UNDRAWN_ROW=1`, where row 3 is selected in the tree but draws no highlight, plays a copy of the `@hello` tests on it and checks it fails at `expect #row-3 is selected`, saying the row is selected in the tree but its area looks the same, and nowhere else. Around the runs it checks that `slate check` flags an `expect` on a script value and offers `assume`, and that `report.json` lists each state change with its before and after crops. It writes `target/slate-proof/visible/results.tsv` and exits 1 when any check fails. Neither app can set `busy` or `current`; only a web view in a Mac app reports them.
 
 `scripts/prove-pick.sh` launches hello under `slate pick` and, without touching the Mac's pointer or keyboard, plays a move onto each of six controls and a click with `slate act`. For each it checks that `#slate-pick-outline` sits on the control's frame and is labeled with its selector, that the panel says the selector, role, label and states, that the click put the selector on the clipboard and never reached the app, and saves a shot with the overlay. Then it checks that an option-click reaches the app, and that closing the window quits the app and ends `slate pick`. It writes `target/slate-proof/pick/results.tsv` and the shots, and exits 1 when any check fails. It overwrites the clipboard.
+
+`scripts/prove-record.sh` launches hello under `slate record --size 800x500` and, without touching the Mac's pointer or keyboard, plays a session into it with `slate act`: clicks on the button, the field and a row, typing, a key, a scroll over the rows, a drag of the chip onto a bin, a click on the checkbox, and option-clicks on the checkbox and the button. It checks that the option-clicks never reached the app, that the overlay says the last line recorded (a skip while the screen is locked, since macOS doesn't put the overlay on a locked screen), that closing the window ends `slate record`, each line of the recorded test and its `app` block, and that `slate drive` replays the file hidden and the test passes. It writes `target/slate-proof/record/results.tsv`, `recorded.slate` and the replay's run folder, and exits 1 when any check fails.
 
 `scripts/prove-looks.sh` plays [`looks.slate`](crates/slate/examples/looks/looks.slate), whose `slate.toml` [fixes the clock](docs/time-and-look.md) at `2026-03-14T09:26` UTC, in four looks: `light`, `dark`, `de-DE` (light, in German) and `text-1.5` (light, text half as large again), every one but `de-DE` in `en-US`. It launches the app once for each look with that look's flags and `--var look=<look>`, so each compares against its own baseline, `baselines/<kit>-<platform>/<look>.png`. Each test reads the date and time the app shows, then compares the whole window with tolerance `0` and nothing masked, the clock included. It plays the `@hello` tests on the hello example built for release and, with `--simulator <udid>`, the `@flutter` tests on the `slate_flutter` example on that booted simulator, and plays every look twice, from a fresh launch each time: both runs have to match exactly. It checks that no two looks of an app draw the same picture, and plays a copy whose `slate.toml` doesn't fix the time on each app, which has to fail at its `compare`. `--update` records the baselines again first. The Flutter baselines are an iPhone 17 simulator's: another size of phone fails them. It writes `target/slate-proof/looks/results.tsv` and exits 1 when any check fails.
 
