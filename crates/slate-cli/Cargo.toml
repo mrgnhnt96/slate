@@ -40,6 +40,10 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 http = "1"
 
+# clonefile without unsafe code, for seeding data folders copy-on-write.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+
 [dev-dependencies]
 # A certificate for the local TLS server the https tests talk to.
 rcgen = "0.14"

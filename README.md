@@ -1023,6 +1023,7 @@ settle = 2000                  # for the app to be idle after a step that acts
 [seed]
 dir = "fixtures/data"          # copied into the instance's own data folder, ${data}
 copy = "each"                  # before each launch, or "once": the first time only
+# instance = "hello-1f2e3d4c5b-0" # instead of dir: seed from a golden instance
 
 [run]
 shots = "failure"              # failure, every or never
@@ -1066,6 +1067,23 @@ slate up --count 4     # launch (or reuse) 4 instances and keep them for the run
 slate health           # does each instance answer? exits 3 when one doesn't; --to NAME checks a connection
 slate cleanup          # quit the instances slate launched that no run is using; --all too, --data their data folders
 ```
+
+On a Mac's APFS disk a seed is cloned copy-on-write: a large one is ready almost at once and takes no more space until the app changes it. Across volumes, on other disks and on other systems it's copied.
+
+#### Seed from a golden instance
+
+Set up an app's data once by hand (sign in, make the records your tests need), and seed other instances from it:
+
+1. `slate up` launches an instance and prints its id. Set the app up, then quit it: `slate cleanup` quits the instances no run is using and keeps their data.
+2. Put that id in place of `dir`:
+
+```toml
+[seed]
+instance = "hello-1f2e3d4c5b-0" # the id slate up printed
+copy = "each"
+```
+
+Slate refuses while the golden instance runs, as its data may be half written, and refuses to seed an instance from itself. `slate cleanup --data` removes the golden data too. Launching the golden instance again with the settings it was made with seeds it again, if they had a `[seed]` with `copy = "each"`.
 
 ### The time and look a run sets
 
