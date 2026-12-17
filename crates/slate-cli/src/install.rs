@@ -634,7 +634,8 @@ pub fn command(args: &InstallArgs) -> Result<(), Problem> {
     }
     match device {
         Device::Mac => println!("{}", build.path.display()),
-        device => println!("installed {} on {device}", build.path.display()),
+        device if build.path == given => println!("installed {} on {device}", given.display()),
+        device => println!("installed {} on {device}, from {}", build.path.display(), given.display()),
     }
     Ok(())
 }
