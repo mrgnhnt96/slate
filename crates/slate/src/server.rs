@@ -743,6 +743,7 @@ fn info(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Info, Reply> {
         act: ACTS.map(String::from).to_vec(),
         idle: true,
         windows: true,
+        overlay: false,
         look: crate::apply::report(),
     })
 }

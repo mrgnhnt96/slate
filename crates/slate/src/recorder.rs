@@ -5,9 +5,15 @@
 //! node instead of reaching the app ([`check`]). No GPUI in here: the app
 //! side (`record.rs`) reads the tree as each event comes and hands it over.
 //!
+//! A phone's touches ([`Recorder::lift`]) are taps, long presses and drags,
+//! and its typing comes as the focused field's text changing
+//! ([`Recorder::text`]): `tap #add`, `type "Ada" into #name`.
+//!
 //! The lines wait by settling, never by time: every step that acts already
 //! waits for the app to settle, so the only wait is the first line, for the
 //! node the first step acts on.
+
+use std::time::Duration;
 
 use crate::name::{self, quote};
 use crate::steps::{Button, Modifiers};
@@ -21,6 +27,9 @@ const DRAG_AFTER: f32 = 4.;
 const OFF_MIDDLE: f32 = 25.;
 /// The points of a wheel line, for a sideways scroll by lines.
 const LINE: f32 = 20.;
+/// How long a finger stays down before a touch is a long press: Flutter's
+/// `kLongPressTimeout`.
+pub const LONG_PRESS_AFTER: Duration = Duration::from_millis(500);
 
 /// Where the pointer was, with the node under it named from the tree read
 /// then.
@@ -39,6 +48,10 @@ pub struct Aimed {
     pub along: bool,
     /// A control, which a click anywhere on does the same.
     pub control: bool,
+    /// It has a press action, so a tap replays as one.
+    pub press: bool,
+    /// It has a long press action.
+    pub long_press: bool,
 }
 
 impl Spot {
@@ -92,6 +105,8 @@ fn aimed(tree: &Tree, node: &Node) -> Aimed {
         frame: node.frame,
         along: is_role(node, &["slider", "scrollbar"]),
         control: name::is_control(node),
+        press: node.actions.iter().any(|action| action == "press"),
+        long_press: node.actions.iter().any(|action| action == "long_press"),
     }
 }
 
@@ -207,10 +222,36 @@ struct Held {
 /// click makes a double click of, a run of typing or keys, a scroll.
 #[derive(Clone, Debug, PartialEq)]
 enum Pending {
-    Click { place: String, button: Button, count: usize, modifiers: Option<String> },
+    Click {
+        place: String,
+        button: Button,
+        count: usize,
+        modifiers: Option<String>,
+    },
     Typing(String),
     Keys(Vec<String>),
-    Scroll { place: String, area: Option<Frame>, at: (f32, f32), delta: Delta },
+    Scroll {
+        place: String,
+        area: Option<Frame>,
+        at: (f32, f32),
+        delta: Delta,
+    },
+    /// A touch: its line, and the node when it's a plain tap on one, which
+    /// typing into that node then stands for.
+    Tap {
+        line: String,
+        node: Option<String>,
+    },
+    /// Text added at the end of a field.
+    Typed {
+        field: String,
+        text: String,
+    },
+    /// A field's text changed another way: all of it.
+    Set {
+        field: String,
+        value: String,
+    },
 }
 
 impl Pending {
@@ -228,6 +269,10 @@ impl Pending {
             }
             Pending::Typing(text) if text.is_empty() => None,
             Pending::Typing(text) => Some(format!("type {}", quote(text))),
+            Pending::Tap { line, .. } => Some(line.clone()),
+            Pending::Typed { text, .. } if text.is_empty() => None,
+            Pending::Typed { field, text } => Some(format!("type {} into {field}", quote(text))),
+            Pending::Set { field, value } => Some(format!("set {field} to {}", quote(value))),
             Pending::Keys(keys) => Some(format!("press {}", keys.join(" "))),
             Pending::Scroll { place, delta, .. } => match *delta {
                 Delta::Points { dx, dy } if number(dx) == "0" && number(dy) == "0" => None,
@@ -325,6 +370,11 @@ impl Recorder {
         self.held = Some(Held { spot, button, count, modifiers, moved: false });
     }
 
+    /// The press went nowhere: the OS took the touch back.
+    pub fn cancel(&mut self) {
+        self.held = None;
+    }
+
     /// The pointer moved with a button held.
     pub fn dragged(&mut self, at: (f32, f32)) {
         if let Some(held) = &mut self.held {
@@ -342,15 +392,7 @@ impl Recorder {
         let modifiers = modifier_keys(held.modifiers);
         if moved && held.button == Button::Left {
             self.commit();
-            let from = held.spot.place();
-            let to = match &spot.node {
-                Some(to) if !related(&held.spot, &spot) => format!("to {}", to.selector),
-                _ => {
-                    let (dx, dy) = (spot.at.0 - held.spot.at.0, spot.at.1 - held.spot.at.1);
-                    format!("by {}, {}", number(dx), number(dy))
-                }
-            };
-            self.lines.push(format!("drag {from} {to}{}", with(&modifiers)));
+            self.lines.push(format!("{}{}", drag(&held.spot, &spot), with(&modifiers)));
             return;
         }
         let place = held.spot.place();
@@ -419,12 +461,88 @@ impl Recorder {
         }
     }
 
+    /// A finger came up at `spot`, `held` after it went down ([`Recorder::down`]
+    /// with the left button): a drag when it moved, else a long press or a
+    /// tap. A tap or long press on a node that has that action plays it
+    /// (`tap #add`); anywhere else it plays as a finger (`tap #card at 10%,
+    /// 10% like a finger`).
+    pub fn lift(&mut self, spot: Spot, held: Duration) {
+        let Some(down) = self.held.take() else {
+            return;
+        };
+        self.begin(down.spot.node.as_ref().map(|node| node.selector.as_str()));
+        self.commit();
+        if down.moved || distance(down.spot.at, spot.at) > DRAG_AFTER {
+            self.lines.push(drag(&down.spot, &spot));
+            return;
+        }
+        let place = down.spot.place();
+        let plain = down.spot.node.as_ref().filter(|node| node.selector == place);
+        let long = held >= LONG_PRESS_AFTER;
+        let line = match plain {
+            Some(node) if long && node.long_press => format!("long press {place}"),
+            Some(node) if !long && node.press => format!("tap {place}"),
+            _ if long => format!("long press {place} like a finger"),
+            _ => format!("tap {place} like a finger"),
+        };
+        let node = plain.filter(|_| !long).map(|node| node.selector.clone());
+        self.pending = Some(Pending::Tap { line, node });
+    }
+
+    /// The text of the field `field` names went from `before` to `after`,
+    /// typed on a phone's keyboard. Text added at its end makes a
+    /// `type … into` line, which goes on with the next change there and
+    /// stands for the tap that focused the field; any other change sets the
+    /// field's whole text.
+    pub fn text(&mut self, field: &str, before: &str, after: &str) {
+        self.begin(Some(field));
+        match &mut self.pending {
+            Some(Pending::Typed { field: typing, text }) if typing == field => {
+                if let Some(added) = after.strip_prefix(before) {
+                    text.push_str(added);
+                    return;
+                }
+                let gone = before.strip_prefix(after).filter(|gone| text.ends_with(gone));
+                if let Some(gone) = gone {
+                    text.truncate(text.len() - gone.len());
+                } else {
+                    self.pending = Some(Pending::Set { field: field.into(), value: after.into() });
+                }
+                return;
+            }
+            Some(Pending::Set { field: setting, value }) if setting == field => {
+                *value = after.into();
+                return;
+            }
+            Some(Pending::Tap { node: Some(node), .. }) if node == field => self.pending = None,
+            _ => {}
+        }
+        self.commit();
+        self.pending = Some(match after.strip_prefix(before) {
+            Some(added) => Pending::Typed { field: field.into(), text: added.into() },
+            None => Pending::Set { field: field.into(), value: after.into() },
+        });
+    }
+
     /// A check on the node `selector` names, from [`check`].
     pub fn check(&mut self, selector: &str, line: String) {
         self.begin(Some(selector));
         self.commit();
         self.lines.push(line);
     }
+}
+
+/// A drag from where a press went down to where it came up: onto another
+/// node, or by how far.
+fn drag(from: &Spot, to: &Spot) -> String {
+    let onto = match &to.node {
+        Some(node) if !related(from, to) => format!("to {}", node.selector),
+        _ => {
+            let (dx, dy) = (to.at.0 - from.at.0, to.at.1 - from.at.1);
+            format!("by {}, {}", number(dx), number(dy))
+        }
+    };
+    format!("drag {} {onto}", from.place())
 }
 
 fn distance(a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -659,6 +777,85 @@ mod tests {
         assert!(!recorder.scroll_more((560., 300.), Delta::from_wheel(true, 1., 0.)));
         let lines = recorder.lines();
         assert_eq!(lines, ["wait for idle", "scroll at 500, 300 by -40, 0"]);
+        parses(&lines);
+    }
+
+    fn touch(recorder: &mut Recorder, tree: &Tree, at: (f32, f32), to: (f32, f32), ms: u64) {
+        recorder.down(Spot::of(tree, at), Button::Left, 1, Modifiers::default());
+        recorder.dragged(to);
+        recorder.lift(Spot::of(tree, to), Duration::from_millis(ms));
+    }
+
+    /// Hello as a phone app has it: the button, chip and field with the
+    /// actions Flutter gives them.
+    fn phone() -> Tree {
+        let mut tree = hello();
+        for node in &mut tree.nodes[0].children {
+            match node.id.as_deref() {
+                Some("clicker") | Some("message") => node.actions = vec!["press".into(), "focus".into()],
+                Some("chip") => node.actions = vec!["press".into(), "long_press".into()],
+                _ => {}
+            }
+        }
+        tree
+    }
+
+    #[test]
+    fn touches_are_taps_long_presses_and_drags() {
+        let tree = phone();
+        let mut recorder = Recorder::default();
+        touch(&mut recorder, &tree, (60., 30.), (61., 31.), 90);
+        // No press action, off its middle, or no node: a finger plays it.
+        touch(&mut recorder, &tree, (420., 30.), (420., 30.), 90);
+        touch(&mut recorder, &tree, (500., 300.), (500., 300.), 90);
+        touch(&mut recorder, &tree, (40., 374.), (40., 374.), 700);
+        touch(&mut recorder, &tree, (500., 70.), (500., 70.), 700);
+        touch(&mut recorder, &tree, (170., 250.), (170., 150.), 300);
+        touch(&mut recorder, &tree, (40., 374.), (230., 374.), 300);
+        recorder.finish();
+        let lines = recorder.lines();
+        assert_eq!(
+            lines,
+            [
+                "wait for #clicker",
+                "tap #clicker",
+                "tap #card at 10%, 10% like a finger",
+                "tap at 500, 300 like a finger",
+                "long press #chip",
+                "long press #card like a finger",
+                "drag #row-3 by 0, -100",
+                "drag #chip to #bin-b",
+            ]
+        );
+        parses(&lines);
+    }
+
+    #[test]
+    fn typing_on_a_phone_types_into_the_field_it_tapped() {
+        let tree = phone();
+        let mut recorder = Recorder::default();
+        touch(&mut recorder, &tree, (100., 75.), (100., 75.), 80);
+        assert_eq!(recorder.lines().last().unwrap(), "tap #message");
+        recorder.text("#message", "hi there", "hi there A");
+        recorder.text("#message", "hi there A", "hi there Ada");
+        recorder.text("#message", "hi there Ada", "hi there Ad");
+        assert_eq!(recorder.lines(), ["wait for #message", r#"type " Ad" into #message"#]);
+        // A change before the end sets the whole text in its place, and goes
+        // on doing so.
+        recorder.text("#message", "hi there Ad", "hi Ad");
+        recorder.text("#message", "hi Ad", "hi Ada");
+        assert_eq!(recorder.lines().last().unwrap(), r#"set #message to "hi Ada""#);
+        // Text typed and taken back leaves no line.
+        touch(&mut recorder, &tree, (60., 30.), (60., 30.), 80);
+        recorder.text("#message", "", "x");
+        recorder.text("#message", "x", "");
+        recorder.text("#volume", "30", "");
+        recorder.finish();
+        let lines = recorder.lines();
+        assert_eq!(
+            lines,
+            ["wait for #message", r#"set #message to "hi Ada""#, "tap #clicker", r#"set #volume to """#,]
+        );
         parses(&lines);
     }
 

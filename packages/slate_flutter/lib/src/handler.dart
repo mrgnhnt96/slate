@@ -7,6 +7,7 @@ import 'driver.dart';
 import 'errors.dart';
 import 'look.dart';
 import 'messages.g.dart';
+import 'overlay.dart';
 import 'permissions.dart';
 
 /// The largest request body the server reads.
@@ -23,7 +24,9 @@ class SlateHandler {
     required this.permissions,
     required String token,
     this.look = LookReport.nothing,
-  }) : _token = utf8.encode(token);
+    SlateOverlay? overlay,
+  }) : overlay = overlay ?? SlateOverlay(driver),
+       _token = utf8.encode(token);
 
   final SlateDriver driver;
   final AppInfo app;
@@ -31,6 +34,9 @@ class SlateHandler {
   /// What the app took of the launch's time and look, for `GET /info`.
   final LookReport look;
   final SlatePermissions permissions;
+
+  /// What `slate pick` and `slate record` draw over the app.
+  final SlateOverlay overlay;
   final List<int> _token;
   Future<void> _last = Future.value();
 
@@ -58,6 +64,10 @@ class SlateHandler {
           await _json(response, await permissions.read());
         case ('POST', '/permissions'):
           await _json(response, await permissions.request(await _body(request)));
+        case ('GET', '/overlay'):
+          await _json(response, overlay.read());
+        case ('POST', '/overlay'):
+          await _json(response, overlay.set(await _body(request)));
         case ('GET', '/shot'):
           final (png, scale) = await driver.shot();
           response.headers

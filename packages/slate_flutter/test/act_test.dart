@@ -101,6 +101,32 @@ void main() {
     driver.dispose();
   });
 
+  testWidgets('set_value and clear, a steps file\'s set and clear, replace a field\'s text', (tester) async {
+    final controller = TextEditingController(text: 'Bob');
+    final driver = await drive(
+      tester,
+      Semantics(
+        identifier: 'name',
+        child: TextField(controller: controller),
+      ),
+    );
+    await driver.act({
+      'set_value': {'node': 'name', 'value': 'Ada'},
+    });
+    expect(controller.text, 'Ada');
+    await driver.act({'clear': 'name'});
+    expect(controller.text, isEmpty);
+    expect(
+      await caught(
+        driver.act({
+          'set_value': {'node': 'name', 'value': 4},
+        }),
+      ),
+      isSlate(501, 'unsupported'),
+    );
+    driver.dispose();
+  });
+
   testWidgets('scroll moves a list by a page, named the way slate names it', (tester) async {
     final controller = ScrollController();
     final driver = await drive(

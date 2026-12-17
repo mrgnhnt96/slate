@@ -3,6 +3,10 @@
 //! `slate`'s `pick` module). It's connected as `slate connect` would, so
 //! `slate tree`, `act` and `shot` reach it while it runs, and the
 //! connection goes when the app quits.
+//!
+//! `slate pick --to <connection>`: pick in an app that's connected already,
+//! such as a Flutter app on a simulator, which draws the overlay itself
+//! (the `overlay` module).
 
 use std::collections::BTreeMap;
 use std::process::{Command, ExitStatus};
@@ -13,9 +17,14 @@ use slate::protocol::{ENV_PICK, ENV_SIZE};
 use slate::wire::{ENV_PORT, ENV_TOKEN};
 
 use crate::connect::{self, Connection, Link};
+use crate::overlay::{self, Mode};
 
 #[derive(Debug, clap::Args)]
 pub struct PickArgs {
+    /// Pick in an app connected already (slate connect --as NAME), such as
+    /// a Flutter app on a phone, in place of launching one.
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["app", "size", "name"])]
+    pub to: Option<String>,
     /// The connection's name, for slate tree, act and shot --to.
     #[arg(long = "as", value_name = "NAME", default_value = connect::DEFAULT_NAME)]
     pub name: String,
@@ -27,7 +36,7 @@ pub struct PickArgs {
     pub timeout: u64,
     /// The app and its arguments, after `--`. It must call the slate crate
     /// and serve: a debug build, or a release build given SLATE_TOKEN.
-    #[arg(last = true, value_name = "APP", required = true)]
+    #[arg(last = true, value_name = "APP", required_unless_present = "to")]
     pub app: Vec<String>,
 }
 
@@ -47,6 +56,9 @@ fn env(token: &str, port: u16, size: Option<Size>, mode: (&str, &str)) -> Vec<(S
 
 /// `slate pick`: runs until the app quits.
 pub fn run(args: &PickArgs) -> Result<(), String> {
+    if let Some(to) = &args.to {
+        return on_connection(to);
+    }
     let status = shown(
         args,
         (ENV_PICK, "1"),
@@ -60,6 +72,44 @@ pub fn run(args: &PickArgs) -> Result<(), String> {
         || {},
     )?;
     if status.success() { Ok(()) } else { Err(format!("the app quit with {status}")) }
+}
+
+/// `slate pick --to`: until Done in the app's overlay, or Enter here.
+fn on_connection(to: &str) -> Result<(), String> {
+    let client = connection(to)?;
+    println!(
+        "picking in {to}: touch a control to see its selector, lift to copy it; Use app lets touches through. Done in \
+         the app, or Enter here, stops."
+    );
+    overlay::watch(
+        &client,
+        Mode::Pick,
+        |selector| {
+            println!("{selector}");
+            if let Err(problem) = copy(selector) {
+                eprintln!("slate: couldn't copy {selector}: {problem}");
+            }
+        },
+        |_| Ok(()),
+    )?;
+    Ok(())
+}
+
+/// The client for the saved connection `name`.
+pub fn connection(name: &str) -> Result<crate::client::Client, String> {
+    Ok(Connection::load(&connect::connections_dir()?, name)?.client())
+}
+
+/// Puts `text` on the Mac's clipboard.
+fn copy(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut child = Command::new("pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("running pbcopy: {error}"))?;
+    child.stdin.take().ok_or("pbcopy took no input")?.write_all(text.as_bytes()).map_err(|error| error.to_string())?;
+    let status = child.wait().map_err(|error| error.to_string())?;
+    if status.success() { Ok(()) } else { Err(format!("pbcopy quit with {status}")) }
 }
 
 /// Launches the app shown in `mode`, connected as `slate connect` would,

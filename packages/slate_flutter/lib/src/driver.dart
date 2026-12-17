@@ -29,6 +29,8 @@ const List<String> actForms = [
   'long_press',
   'focus',
   'set_text',
+  'set_value',
+  'clear',
   'scroll_node',
   'show',
   'increase',
@@ -162,6 +164,14 @@ class SlateDriver {
     return SlateTree.read(_owner?.rootSemanticsNode, _scale);
   }
 
+  /// The tree the last frame left, read at once without drawing another:
+  /// what was on the screen as a finger came down, before the app answers
+  /// it. Null before semantics have been built.
+  SlateTree? now() {
+    final root = _owner?.rootSemanticsNode;
+    return root == null ? null : SlateTree.read(root, _scale);
+  }
+
   /// The tree's `rev`, which goes up whenever what the tree says changes.
   int _revOf(SlateTree tree) {
     final text = jsonEncode(tree.toJson());
@@ -183,6 +193,7 @@ class SlateDriver {
     'window': await window(),
     'act': actForms,
     'idle': true,
+    'overlay': true,
     'look': look.toJson(),
   };
 
@@ -215,6 +226,17 @@ class SlateDriver {
         final text = fields['text'];
         if (text is! String) throw const SlateError.badRequest('set_text.text: should be a string');
         return _nodeAction('set_text', Target.parse(fields['node'], 'set_text.node'), text);
+      case 'set_value':
+        // A steps file's `set #field to "…"`, which a recording writes for
+        // text changed other than at its end.
+        final fields = bodyFields(value, form, required: const {'node', 'value'});
+        final text = fields['value'];
+        if (text is! String) {
+          throw const SlateError.unsupported('this server sets only a text field\'s text; use increase or decrease');
+        }
+        return _replaceText(Target.parse(fields['node'], 'set_value.node'), text);
+      case 'clear':
+        return _replaceText(Target.parse(value, form), '');
       case 'scroll' when value is Map && value.containsKey('node'):
         final fields = bodyFields(value, form, required: const {'node', 'direction'});
         final direction = fields['direction'];
@@ -272,6 +294,17 @@ class SlateDriver {
     await _settle();
     final after = (await read()).byRef(node.ref) ?? node;
     return {'node': after.toJson(children: false)};
+  }
+
+  /// A field's text replaced, as `set_text` does, after focusing it when it
+  /// takes text only with the focus, as Flutter's text fields do.
+  Future<Map<String, Object?>> _replaceText(Target target, String text) async {
+    final node = target.find(await read());
+    if (!node.can('set_text') && node.can('focus') && node.enabled) {
+      _owner!.performAction(node.ref, SemanticsAction.focus);
+      await _settle();
+    }
+    return _nodeAction('set_text', RefTarget(node.ref), text);
   }
 
   /// A finger put down on [place] and held there until a `release`. A

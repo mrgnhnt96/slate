@@ -64,6 +64,11 @@ pub struct Info {
     /// server that drives one window only.
     #[serde(default)]
     pub windows: bool,
+    /// Whether the server draws `slate pick` and `slate record`'s overlay:
+    /// it answers `GET /overlay` and `POST /overlay`. False from a server
+    /// older than that, and from a GPUI app, whose overlay is a window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlay: bool,
     /// What the app took of its time and look (`docs/time-and-look.md`);
     /// none from a server older than that, which takes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]

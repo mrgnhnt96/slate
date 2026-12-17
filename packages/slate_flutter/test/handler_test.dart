@@ -95,6 +95,18 @@ void main() {
       expect(info['app'], {'id': 'dev.slate.test', 'name': 'Test', 'version': '1.0.0', 'build': '1'});
       expect(info['act'], containsAll(['press', 'set_text', 'type']));
       expect(info['idle'], isTrue);
+      expect(info['overlay'], isTrue);
+    });
+  });
+
+  testWidgets('POST /overlay turns the overlay on and GET /overlay reads its events', (tester) async {
+    await serve(tester, () async {
+      final on = await send('POST', '/overlay', json: {'mode': 'record'});
+      expect(on.json, {'mode': 'record'});
+      expect((await send('GET', '/overlay')).json, {'mode': 'record', 'events': <Object?>[]});
+      final bad = await send('POST', '/overlay', json: {'mode': 'paint'});
+      expect(bad.status, 400);
+      expect((await send('POST', '/overlay', json: {'mode': 'off'})).json, {'mode': 'off'});
     });
   });
 
