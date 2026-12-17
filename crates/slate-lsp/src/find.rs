@@ -24,6 +24,7 @@ const WORDS: &[&str] = &[
     "move",
     "long",
     "press",
+    "release",
     "tap",
     "like",
     "finger",

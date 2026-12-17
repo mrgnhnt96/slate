@@ -8,7 +8,8 @@
 //! double click #pad                 also triple, right and middle click
 //! hover #pad, hover at 10, 20       the pointer onto a place
 //! unhover #pad                      the pointer out of the window
-//! move to 10, 20                    the pointer to a point
+//! move to 10, 20                    the pointer to a place; with the button held from a
+//!                                   press, in 10 moves (over 300ms when it says)
 //! long press #pad for 1s            held down (800ms when it doesn't say)
 //! tap #clicker                      the node's own press action, without the pointer
 //! tap #allow like a finger          a real tap by the OS (a phone): also click, long
@@ -20,6 +21,10 @@
 //! type "hi"                         typed into what has focus
 //! type "hi" into #message           focus, then type
 //! press cmd-k                       keys, as the app's keymap reads them: press j j enter
+//! press #card with alt              the left button down on a place and held (a place:
+//!                                   #id, a label in quotes, at x, y, or an alias), so a
+//!                                   shot or an expect can look mid-drag
+//! release                           the held button let go, where the pointer is
 //! clear #message
 //! set #volume to 40                 a value: a number, or "text"
 //! choose menuitem "Pear" from #fruit within 2s
@@ -47,8 +52,8 @@
 use serde_json::Value;
 
 use crate::steps::{
-    self, At, Button, Choose, Click, Compare, Drag, Edge, FileDrop, LongPress, NodeValue, OsTap, Place, Point, Scroll,
-    SetValue, Step, Until,
+    self, At, Button, Choose, Click, Compare, Drag, Edge, FileDrop, LongPress, MoveTo, NodeValue, OsTap, Place, Point,
+    PressAt, Release, Scroll, SetValue, Step, Until,
 };
 
 use super::condition::check;
@@ -103,8 +108,13 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
         "unhover" => step(Step::Unhover(cursor.target()?)),
         "move" => {
             cursor.expect("to")?;
-            step(Step::Move(point(cursor)?))
+            let mut to = MoveTo::to(place(cursor)?);
+            if cursor.eat("over") {
+                to.duration = Some(cursor.duration("how long the move takes")?);
+            }
+            step(Step::MoveTo(to))
         }
+        "release" => step(Step::Release(Release {})),
         "long" => {
             cursor.expect("press")?;
             let place = place(cursor)?;
@@ -151,6 +161,10 @@ fn actions(cursor: &mut Cursor, names: &mut Names) -> Result<Vec<Action>, Error>
                 return Ok(vec![Action::Step(Step::Focus(node)), typed]);
             }
             Ok(vec![typed])
+        }
+        "press" if cursor.place_next() => {
+            let place = place(cursor)?;
+            step(Step::PressAt(PressAt { place, modifiers: modifiers(cursor)? }))
         }
         "press" => {
             let (_, keys) = cursor.remainder();

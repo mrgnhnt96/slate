@@ -205,7 +205,7 @@ fn every_pointer_step() {
         click(Place::Node { node: id("pad"), at: Some(At::Point { x: 25., y: 75. }) }, Button::Left, 1, None)
     );
     assert_eq!(step("hover at 10, 20"), json(r#"[{"hover": {"x": 10, "y": 20}}]"#)[0]);
-    assert_eq!(step("move to 10, 20"), Step::Move(Point { x: 10., y: 20. }));
+    assert_eq!(step("move to 10, 20"), json(r#"[{"move_to": {"x": 10, "y": 20}}]"#)[0]);
     assert_eq!(step("long press #pad for 1.2s"), json(r#"[{"long_press": {"node": "pad", "duration": 1200}}]"#)[0]);
     assert_eq!(
         step("drag #chip by 40, -10 over 300ms with alt"),
@@ -270,6 +270,39 @@ fn like_a_finger_goes_to_the_os() {
     assert!(error("  right click #pad like a finger").message.contains("a tap: the left button"));
     assert!(error("  scroll #rows down 2 like a finger").message.contains("by dx or dy"));
     assert!(error("  click #a like a dog").message.contains("finger"));
+}
+
+#[test]
+fn press_move_and_release_drag_in_stages() {
+    assert_eq!(
+        steps("  press #card with alt\n  move to #done over 300ms\n  shot \"mid\"\n  release"),
+        json(
+            r#"[{"press_at": {"node": "card", "modifiers": "alt"}},
+                {"move_to": {"node": "done", "duration": 300}},
+                {"shot": "mid"},
+                {"release": {}}]"#
+        )
+    );
+    assert_eq!(step("press at 10, 20"), json(r#"[{"press_at": {"x": 10, "y": 20}}]"#)[0]);
+    assert_eq!(step("press 10, 20"), json(r#"[{"press_at": {"x": 10, "y": 20}}]"#)[0]);
+    assert_eq!(step("press \"Card\""), json(r#"[{"press_at": {"label": "Card"}}]"#)[0]);
+    assert_eq!(
+        step("press button \"Card\" at 25%"),
+        json(r#"[{"press_at": {"node": {"role": "button", "label": "Card"}, "at": 25}}]"#)[0]
+    );
+    assert_eq!(
+        step("move to #pad at 25%, 75%"),
+        json(r#"[{"move_to": {"node": "pad", "at": {"x": 25, "y": 75}}}]"#)[0]
+    );
+}
+
+#[test]
+fn press_takes_keys_unless_a_place_follows() {
+    for keys in ["cmd-k", "j j enter", "cmd-[", "shift-;", "1", "escape", "cmd-shift-p"] {
+        assert_eq!(step(&format!("press {keys}")), Step::Key(keys.into()), "{keys}");
+    }
+    let file = steps_of("alias card = #card\ntest \"t\" {\n  press card\n  release\n}\n");
+    assert!(matches!(&file[0], Step::PressAt(_)), "{file:?}");
 }
 
 #[test]

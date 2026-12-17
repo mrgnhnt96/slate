@@ -10,8 +10,9 @@
 # no points, no fixed waits) and
 # checks the tree it saved shows what the steps did, and a third time with
 # crates/slate/examples/hello.actions.json (hover, double, right and % clicks,
-# long press, unhover, set and clear values, a dropdown, a drag between nodes,
-# a file drop and scrolls, all by node), and a fourth with
+# long press, unhover, set and clear values, a dropdown, a drag in stages shot
+# mid-drag, a drag between nodes, a file drop and scrolls, all by node), and a
+# fourth with
 # crates/slate/examples/hello.checks.json (expect and until on states, text,
 # counts and numbers), then crates/slate/examples/hello.checks-miss.json, an
 # until that must time out naming the nodes nearest what it waited for.
@@ -182,12 +183,16 @@ echo "a popout opened by a button and one opened by a key stay hidden, and the a
 watched drive-popout --windows 3 target/release/slate drive --steps crates/slate/examples/hello.popout.json \
   --out "$out/drive-popout" --size 800x500 --wait 0 -- "$out/render/hello"
 
-echo "drive the node actions (hover, clicks, long press, values, dropdown, drag, file drop, scrolls):"
+echo "drive the node actions (hover, clicks, long press, values, dropdown, drags, file drop, scrolls):"
 watched drive-actions target/release/slate drive --steps crates/slate/examples/hello.actions.json \
   --out "$out/drive-actions" --size 800x500 --wait 0 -- "$out/render/hello"
 # The steps wait for each label they change, so these check what the last
 # ones left: the slider's value set through accessibility, the field's text
 # set by typing over it, and the list scrolled back near the top.
+if [ ! -s "$out/drive-actions/mid-drag.png" ]; then
+  echo "FAIL: drive-actions has no mid-drag shot" >&2
+  exit 1
+fi
 if ! grep -A3 '"id": "volume"' "$out/drive-actions/after.json" | grep -q '"value": "80"'; then
   echo "FAIL: drive-actions/after.json doesn't show the volume set to 80" >&2
   exit 1

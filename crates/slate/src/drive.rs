@@ -22,7 +22,7 @@ use crate::act;
 use crate::check::Check;
 use crate::idle::{Draws, FRAME_GAP};
 use crate::protocol::Shot;
-use crate::steps::{self, Button, DRAG_FRAME, Drive, DriveShot, NodeValue, POLL, SETTLE, Step, Until};
+use crate::steps::{self, Button, DRAG_FRAME, Drive, DriveShot, MoveTo, NodeValue, POLL, Place, SETTLE, Step, Until};
 use crate::tree::Tree;
 use crate::wire::Busy;
 
@@ -91,6 +91,13 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
         drive.played += 1;
         settle(handle, step, cx).await;
     }
+    // A drive that ends mid-drag lets go, so the app isn't left holding it.
+    if act::holding() {
+        if let Err(problem) = act::release(cx) {
+            eprintln!("slate: letting go of the held button: {problem}");
+        }
+        settle(handle, &Step::Release(steps::Release {}), cx).await;
+    }
     drive
 }
 
@@ -119,12 +126,24 @@ pub(crate) async fn act(handle: AnyWindowHandle, step: &Step, folder: &Path, cx:
         Step::Menu(path) => choose_menu(path),
         Step::Press(target) => act::press(handle, target, cx).await,
         Step::Focus(target) => act::focus(handle, target, cx).await,
+        Step::Click(_) | Step::LongPress(_) | Step::Drag(_) | Step::Drop(_) | Step::Unhover(_) if act::holding() => {
+            act::not_held()
+        }
+        Step::Hover(place) if act::holding() => {
+            act::move_to(handle, &MoveTo { moves: 1, ..MoveTo::to(place.clone()) }, cx).await
+        }
+        Step::Move(at) if act::holding() => {
+            act::move_to(handle, &MoveTo { moves: 1, ..MoveTo::to(Place::Point(*at)) }, cx).await
+        }
         Step::Click(click) => act::click(handle, click, cx).await,
         Step::Hover(place) => act::hover(handle, place, cx).await,
         Step::Unhover(target) => act::unhover(handle, target, cx).await,
         Step::LongPress(press) => act::long_press(handle, press, cx).await,
         Step::Scroll(scroll) => act::scroll(handle, scroll, cx).await,
         Step::Drag(drag) => act::drag(handle, drag, cx).await,
+        Step::PressAt(press) => act::press_at(handle, press, cx).await,
+        Step::MoveTo(to) => act::move_to(handle, to, cx).await,
+        Step::Release(_) => act::release(cx),
         Step::Clear(target) => act::set_value(handle, target, &NodeValue::Text(String::new()), cx).await,
         Step::SetValue(set) => act::set_value(handle, &set.node, &set.value, cx).await,
         Step::Choose(choose) => act::choose(handle, choose, cx).await,
@@ -471,6 +490,9 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
         | Step::LongPress(_)
         | Step::Scroll(_)
         | Step::Drag(_)
+        | Step::PressAt(_)
+        | Step::MoveTo(_)
+        | Step::Release(_)
         | Step::Clear(_)
         | Step::SetValue(_)
         | Step::Choose(_)

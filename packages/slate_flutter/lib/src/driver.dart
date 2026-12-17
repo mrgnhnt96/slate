@@ -4,6 +4,7 @@ import 'dart:io' show Platform, pid;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart' show EditableText;
@@ -12,6 +13,7 @@ import 'errors.dart';
 import 'loading.dart';
 import 'look.dart';
 import 'messages.g.dart';
+import 'place.dart';
 import 'target.dart';
 import 'tree.dart';
 
@@ -32,6 +34,9 @@ const List<String> actForms = [
   'increase',
   'decrease',
   'type',
+  'press_at',
+  'move_to',
+  'release',
 ];
 
 /// Act forms from docs/protocol.md that this server doesn't do yet.
@@ -54,6 +59,12 @@ const Duration _idleLook = Duration(milliseconds: 50);
 
 /// The longest an act waits for the app to be idle before it answers.
 const Duration _actSettle = Duration(milliseconds: 1000);
+
+/// How many moves a `move_to` makes when it doesn't say, as slate's drag.
+const int _moves = 10;
+
+/// The pause after each move when a `move_to` gives no duration.
+const Duration _moveFrame = Duration(milliseconds: 16);
 
 /// One thing that keeps the app from being idle, as `GET /idle` gives it:
 /// its `kind` for programs and its `message` for people.
@@ -87,6 +98,14 @@ class SlateDriver {
   bool? _cursorWas;
   int _rev = 0;
   String? _lastTree;
+
+  /// The finger a `press_at` holds down until a `release`, and where it is.
+  ({int pointer, Offset at})? _held;
+  int _pointers = 0;
+
+  /// The time pointer events carry, which a fling's speed is read from.
+  final Stopwatch _clock = Stopwatch()..start();
+  Duration _lastEvent = Duration.zero;
 
   /// Turns on the semantics tree, which Flutter builds only while someone
   /// asks for it, as a screen reader does, and stops text cursors blinking.
@@ -208,6 +227,27 @@ class SlateDriver {
       case 'type':
         if (value is! String) throw const SlateError.badRequest('type: should be a string');
         return _type(value);
+      case 'press_at':
+        final (place, options) = Place.read(value, form, const {'modifiers'});
+        if (options['modifiers'] != null) {
+          throw const SlateError.unsupported('this server doesn\'t hold keys during a press; leave out modifiers');
+        }
+        return _pressAt(place);
+      case 'move_to':
+        final (place, options) = Place.read(value, form, const {'moves', 'duration'});
+        final moves = options['moves'] ?? _moves;
+        if (moves is! int || moves < 1 || moves > 100) {
+          throw const SlateError.badRequest('move_to.moves: should be 1 to 100');
+        }
+        final duration = options['duration'];
+        if (duration != null && (duration is! int || duration < 0 || duration > 60000)) {
+          throw const SlateError.badRequest('move_to.duration: should be milliseconds, 0 to 60000');
+        }
+        final frame = duration is int ? Duration(milliseconds: duration) ~/ moves : _moveFrame;
+        return _moveTo(place, moves, frame);
+      case 'release':
+        bodyFields(value, form);
+        return _release();
       case final form when _unsupported.contains(form):
         throw SlateError.unsupported('this server doesn\'t do $form; GET /info lists what it does');
       case final form when _ownEndpoint.containsKey(form):
@@ -232,6 +272,86 @@ class SlateDriver {
     await _settle();
     final after = (await read()).byRef(node.ref) ?? node;
     return {'node': after.toJson(children: false)};
+  }
+
+  /// A finger put down on [place] and held there until a `release`. A
+  /// finger, not a mouse button, since a scroll view drags only by touch.
+  Future<Map<String, Object?>> _pressAt(Place place) async {
+    if (_held != null) throw const SlateError(422, 'failed', 'the button is held down from a press; release it first');
+    final at = place.locate(await read());
+    final pointer = _pointers++;
+    _pointer(
+      PointerDownEvent(
+        pointer: pointer,
+        viewId: view.viewId,
+        timeStamp: _now(),
+        kind: PointerDeviceKind.touch,
+        position: at,
+      ),
+    );
+    _held = (pointer: pointer, at: at);
+    await _settle();
+    return {};
+  }
+
+  /// The held finger moved to [place] in [moves] steps, drawing a frame
+  /// and waiting [frame] after each, so the app sees a drag.
+  Future<Map<String, Object?>> _moveTo(Place place, int moves, Duration frame) async {
+    final held = _held;
+    if (held == null) {
+      throw const SlateError(422, 'failed', 'nothing is held down to move; press_at a place first');
+    }
+    final to = place.locate(await read());
+    var at = held.at;
+    for (var index = 1; index <= moves; index++) {
+      final next = Offset.lerp(held.at, to, index / moves)!;
+      _pointer(
+        PointerMoveEvent(
+          pointer: held.pointer,
+          viewId: view.viewId,
+          timeStamp: _now(),
+          kind: PointerDeviceKind.touch,
+          position: next,
+          delta: next - at,
+        ),
+      );
+      at = next;
+      _held = (pointer: held.pointer, at: at);
+      await _frame();
+      if (frame > Duration.zero) await _pause(frame);
+    }
+    await _settle();
+    return {};
+  }
+
+  /// The held finger lifted where it is.
+  Future<Map<String, Object?>> _release() async {
+    final held = _held;
+    if (held == null) {
+      throw const SlateError(422, 'failed', 'nothing is held down to release; press_at a place first');
+    }
+    _held = null;
+    _pointer(
+      PointerUpEvent(
+        pointer: held.pointer,
+        viewId: view.viewId,
+        timeStamp: _now(),
+        kind: PointerDeviceKind.touch,
+        position: held.at,
+      ),
+    );
+    await _settle();
+    return {};
+  }
+
+  void _pointer(PointerEvent event) => GestureBinding.instance.handlePointerEvent(event);
+
+  /// The time for the next pointer event, later than the last by at least
+  /// a frame, as a widget test's clock doesn't move between pumps.
+  Duration _now() {
+    final now = _clock.elapsed;
+    _lastEvent = now > _lastEvent + _moveFrame ? now : _lastEvent + _moveFrame;
+    return _lastEvent;
   }
 
   /// Adds [text] to the end of the focused text field's text.

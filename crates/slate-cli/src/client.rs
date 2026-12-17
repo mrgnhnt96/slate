@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -26,6 +27,9 @@ pub struct Client {
     base: String,
     token: String,
     touch: Option<Arc<dyn Touch>>,
+    /// Whether a `press_at` holds the app's button down, until a `release`:
+    /// shared by the client's copies, which all talk to the one app.
+    held: Arc<AtomicBool>,
 }
 
 /// Why a request didn't get the answer it wanted.
@@ -84,7 +88,13 @@ impl Client {
             .proxy(None)
             .timeout_global(Some(timeout))
             .build();
-        Self { agent: config.into(), base: format!("http://127.0.0.1:{port}"), token: token.to_owned(), touch: None }
+        Self {
+            agent: config.into(),
+            base: format!("http://127.0.0.1:{port}"),
+            token: token.to_owned(),
+            touch: None,
+            held: Arc::default(),
+        }
     }
 
     /// The same client, with the OS's touches for its device.
@@ -95,6 +105,16 @@ impl Client {
     /// The OS's touches for the app's device: a phone connection has them.
     pub fn touch(&self) -> Option<&dyn Touch> {
         self.touch.as_deref()
+    }
+
+    /// Whether a `press_at` this client sent holds the button down.
+    pub fn held(&self) -> bool {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// Notes that the button is held down, or no longer.
+    pub fn hold(&self, held: bool) {
+        self.held.store(held, Ordering::Relaxed);
     }
 
     pub fn info(&self) -> Result<Info, Failure> {
