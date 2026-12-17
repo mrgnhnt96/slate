@@ -4,7 +4,7 @@ The rules for named test environments: what a test needs the app to have before 
 
 None of this is built yet. This page is the spec the work to come builds to: the Flutter package reads and requests permissions, `slate.toml` takes environments and the run keeps a record, and each platform (Android emulator, iOS simulator, real iPhone, Mac) sets the states. Where this page and the code disagree, one of them is a bug.
 
-**Contents:** [An environment](#an-environment) · [Needs and provides](#needs-and-provides) · [Permissions](#permissions) · [Which key the app declares](#which-key-the-app-declares) · [Reading the state](#reading-the-state) · [Reaching a state](#reaching-a-state) · [Reinstalling](#reinstalling) · [Builds and devices](#builds-and-devices) · [Setup, in order](#setup-in-order) · [The record](#the-record) · [The Mac](#the-mac) · [What Slate never does](#what-slate-never-does)
+**Contents:** [An environment](#an-environment) · [Needs and provides](#needs-and-provides) · [Permissions](#permissions) · [Which key the app declares](#which-key-the-app-declares) · [Reading the state](#reading-the-state) · [Reaching a state](#reaching-a-state) · [Reinstalling](#reinstalling) · [Builds and devices](#builds-and-devices) · [A build from a URL](#a-build-from-a-url) · [Setup, in order](#setup-in-order) · [The record](#the-record) · [The Mac](#the-mac) · [What Slate never does](#what-slate-never-does)
 
 ## An environment
 
@@ -29,7 +29,7 @@ permissions = { camera = "denied", notifications = "granted" }
 | --- | --- | --- |
 | `device` | none: required | The device the run uses, one of `{ android = "<serial>" }`, `{ simulator = "<udid or name>" }`, `{ ios = "<udid>" }` or `{ mac = true }`, the devices `slate connect` takes with `--serial`, `--device`, `--udid` and `--mac`. |
 | `app` | none: required | The app's package (Android) or bundle id (iOS, Mac). |
-| `build` | none: use what's installed | The `.apk`, `.app` or `.ipa` to install, read from the file's folder. See [Builds and devices](#builds-and-devices). On the Mac, the app to launch, as after `slate connect --mac --`; without it, `slate.toml`'s `[app]`. |
+| `build` | none: use what's installed | The `.apk`, `.app` or `.ipa` to install, read from the file's folder, or an https URL to fetch it from ([A build from a URL](#a-build-from-a-url)). See [Builds and devices](#builds-and-devices). On the Mac, the app to launch, as after `slate connect --mac --`; without it, `slate.toml`'s `[app]`. |
 | `permissions` | `{}`: leave every permission as it is | Each [permission name](#permissions) and the [state](#states) it has to be in. A permission the table leaves out is neither read nor changed. |
 | `reinstall` | `"never"` | `"if-needed"` lets Slate delete the app and install it again when nothing cheaper reaches a state. See [Reinstalling](#reinstalling). |
 | `provides` | `[]` | The needs this environment meets, as [needs and provides](#needs-and-provides) describes. |
@@ -211,7 +211,26 @@ The record keeps the reason in `fresh_install.reason`, and each permission the r
 - Without `build`, the device must have the app already, or the run stops before anything plays.
 - `build` is installed when the device doesn't have the app, or has a different build from the file's. A build is told by its SHA-256 (of the `.apk`, `.ipa`, or every file in the `.app`): on Android, the installed APK's hash (`adb shell sha256sum`); elsewhere, the hash the [record](#the-record) kept when setup installed it, while the installed app's version and build number are still the record's. Installing over the app (`adb install -r`, `xcrun simctl install`, `xcrun devicectl device install app`) keeps its data and permissions; it isn't a reinstall. Android installs an `.apk` (not an `.aab`), the simulator an `.app`, a real iPhone an `.app` or `.ipa`; on the Mac `build` is the app to launch and nothing is installed.
 - The record keeps the device's model (Android's `ro.product.model`, the simulator's or iPhone's name) and the build: its path and hash.
+- `build` can be an https URL. Setup downloads it into the cache (see [A build from a URL](#a-build-from-a-url)) and installs the cached file. The record keeps the cached file's path.
 - An install that would replace the app rather than update it (signed with another key, or an older version) loses the app's data, so it counts as a reinstall: with `reinstall = "never"`, setup stops before installing and says why. Slate checks the installed app's signature and version against the build before it installs; where it can't tell beforehand, it reads the permissions after installing and records a reinstall when they were reset.
+
+### A build from a URL
+
+An env's `build`, `[app] path` in `slate.toml`, and `slate build fetch <url>` all take an https URL. Plain http is refused unless the host is this machine (`localhost`, `127.0.0.1`, `[::1]`).
+
+```toml
+[env.release]
+device = { android = "emulator-5554" }
+app = "com.example.app"
+build = "https://builds.example.com/app-release.apk#sha256=9f2c…"
+```
+
+- Downloads go in `$SLATE_HOME/builds/<key>/<file>` (`~/.slate/builds` by default). `<key>` comes from the URL. `<file>` is the last part of the URL's path, or `build` when the path has none. A sidecar, `.fetched.json`, sits beside the file. It holds the URL, the server's ETag, size and Last-Modified, and the file's SHA-256.
+- A download is written to a `.part` file first. Slate checks it, then moves it into place, so the cache never holds half a build. The check uses the pinned SHA-256 when there is one: `--sha256 <hex>`, or `#sha256=<hex>` at the end of the URL. Otherwise it uses the MD5 the server gives: `Content-MD5`, `x-goog-hash`, or an ETag of 32 hex digits, as S3 and Google Cloud Storage send. The length must also match `Content-Length`. A build that fails the check is deleted, and slate stops with exit 4.
+- A pinned copy whose SHA-256 still matches is used with no request at all. Without a pin, slate sends a HEAD and reuses the copy when the ETag and size are unchanged (or, when the server sends no ETag, the Last-Modified date and size). A server that sends none of these is downloaded from each time.
+- If the server can't be reached (no connection, a timeout, or a 5xx answer), slate uses the cached copy when it still matches its sidecar's SHA-256. It warns on stderr: `slate: warning: couldn't reach <url> (…); using the cached copy <path>`. With no cached copy, slate stops with exit 3. A 4xx answer, such as a 404, is no network failure: slate stops with exit 4 and doesn't fall back to the cache.
+- `slate build fetch <url> [--sha256 <hex>]` prints the cached file's path on stdout.
+- Slate only downloads here. Unpacking a `.zip`, `.tar.gz` or `.dmg` is a separate step, so setup installs only the formats listed above.
 
 ## Setup, in order
 

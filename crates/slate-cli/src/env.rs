@@ -344,7 +344,8 @@ pub struct Environment {
     pub name: String,
     pub device: Set<Device>,
     pub app: Set<String>,
-    /// Read from the folder of the file that gave it.
+    /// Read from the folder of the file that gave it, or an https URL as
+    /// written, fetched at setup.
     pub build: Option<Set<PathBuf>>,
     pub permissions: Set<BTreeMap<Permission, State>>,
     pub reinstall: Set<Reinstall>,
@@ -380,10 +381,14 @@ impl Environment {
         let app = Set { value: app.env.app.clone().expect("picked"), from: from(app) };
         let build = pick(&|env| env.build.is_some()).map(|table| {
             let dir = table.path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            Set {
-                value: crate::config::absolute(&dir.join(table.env.build.as_deref().expect("picked"))),
-                from: from(table),
-            }
+            let build = table.env.build.as_deref().expect("picked");
+            // A URL is fetched when setup installs it (`build::up`).
+            let value = if crate::builds::is_url(build) {
+                PathBuf::from(build)
+            } else {
+                crate::config::absolute(&dir.join(build))
+            };
+            Set { value, from: from(table) }
         });
         let permissions = match pick(&|env| env.permissions.is_some()) {
             Some(table) => Set {
@@ -809,6 +814,9 @@ mod tests {
         assert_eq!(env.device.value, Device::Simulator("iPhone 16".into()));
         assert_eq!(env.app.value, "com.example.app");
         assert_eq!(env.build.unwrap().value, PathBuf::from("/p/build/Runner.app"), "read from the file's folder");
+        let url = FIRST_LAUNCH.replace("build/Runner.app", "https://x.com/Runner.app.zip");
+        let fetched = resolve("first-launch", &url, None).unwrap();
+        assert_eq!(fetched.build.unwrap().value, PathBuf::from("https://x.com/Runner.app.zip"), "a URL as written");
         assert_eq!(env.permissions.value[&Permission::Notifications], State::Provisional);
         assert_eq!(env.permissions.value.len(), 3);
         assert_eq!(env.reinstall.value, Reinstall::IfNeeded);

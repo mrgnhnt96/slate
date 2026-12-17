@@ -4,6 +4,7 @@
 //! app) and read and drive it over `docs/protocol.md`.
 
 mod bench;
+mod builds;
 mod changes;
 mod client;
 mod config;
@@ -156,6 +157,11 @@ enum Command {
         #[command(subcommand)]
         command: DoctorCommand,
     },
+    /// Builds from a URL, kept in a cache slate checks.
+    Build {
+        #[command(subcommand)]
+        command: BuildCommand,
+    },
     /// Time how long things take on a device.
     Bench {
         #[command(subcommand)]
@@ -171,6 +177,19 @@ enum BenchCommand {
     ///
     /// Example: slate bench os-taps --device emulator-5554 --json android.json
     OsTaps(bench::OsTapsArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum BuildCommand {
+    /// Download a build into $SLATE_HOME/builds and print its path. It's
+    /// checked against --sha256, else the MD5 the server gives, and kept: a
+    /// pinned copy is used with no request, and another is downloaded again
+    /// only when the server's ETag or size changes. When the server can't be
+    /// reached, the cached copy is used with a warning. An env's build and
+    /// [app] path take a URL too, and fetch it the same way.
+    ///
+    /// Example: slate build fetch https://example.com/app-release.apk --sha256 <hex>
+    Fetch(builds::FetchArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -489,6 +508,9 @@ fn main() -> ExitCode {
         Command::Env { command: EnvCommand::Up(args) } => env::permissions::up_command(&args).map(|()| Code::Pass),
         Command::Doctor { command: DoctorCommand::Ids(args) } => doctor::ids(&args),
         Command::Doctor { command: DoctorCommand::Accessibility(args) } => doctor::accessibility(&args),
+        Command::Build { command: BuildCommand::Fetch(args) } => {
+            builds::fetch_command(&args).map(|()| Code::Pass).map_err(Exit::from)
+        }
         Command::Bench { command: BenchCommand::OsTaps(args) } => bench::os_taps(&args).map(|()| Code::Pass),
     };
     let code = match result {
@@ -639,6 +661,17 @@ mod tests {
             (Format::Junit, Some(Shots::Every), true, Some(Video::Gif))
         );
         assert!(parse_drive(&["drive", "--steps", "a.json", "--out", "o", "--format", "xml", "--", "app"]).is_err());
+    }
+
+    #[test]
+    fn build_fetch_takes_a_url_and_a_pin() {
+        let Command::Build { command: BuildCommand::Fetch(fetch) } =
+            command(&["build", "fetch", "https://x.com/a.apk", "--sha256", "ab"]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((fetch.url.as_str(), fetch.sha256.as_deref()), ("https://x.com/a.apk", Some("ab")));
+        assert!(command(&["build", "fetch"]).is_err(), "a URL is required");
     }
 
     #[test]

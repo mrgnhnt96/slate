@@ -388,6 +388,33 @@ fn an_iphone_that_isn_t_there_or_paired_stops_the_run() {
 }
 
 #[test]
+fn a_build_from_a_url_is_fetched_into_the_cache_and_installed_from_there() {
+    let (base, served) = crate::builds::tests::server();
+    served.set(b"new", Some("v1"));
+    let home = tempfile::tempdir().unwrap();
+    let cache = || Ok(Cache::at(home.path().join("builds")));
+    let table = format!("device = {{ android = \"emu-1\" }}\napp = \"com.x\"\nbuild = \"{base}/app-release.apk\"");
+    let env = environment(&table, Path::new("/p"));
+    let mut script = android(&format!("{}  /data/app/base.apk\n", sha256_of(b"old")));
+
+    let ready = up_from(&env, None, &mut script, cache).unwrap();
+
+    let apk = ready.build.as_ref().unwrap().path.clone();
+    assert!(apk.starts_with(home.path().join("builds")) && apk.ends_with("app-release.apk"), "{}", apk.display());
+    assert_eq!(script.installs(), [format!("adb -s emu-1 install -r {}", apk.display())]);
+    assert_eq!(ready.build.unwrap().sha256, Some(sha256_of(b"new")));
+
+    served.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut script = android(&format!("{}  /data/app/base.apk\n", sha256_of(b"new")));
+    let ready = up_from(&env, None, &mut script, cache).unwrap();
+    assert!(!ready.installed, "the cached copy, offline, is the one the device has");
+
+    let gone = environment(&table.replace("app-release", "other"), Path::new("/p"));
+    let stop = up_from(&gone, None, &mut script, cache).unwrap_err();
+    assert!(matches!(&stop, Stop::Unreachable(why) if why.starts_with("env e: fetching")), "{stop:?}");
+}
+
+#[test]
 fn the_mac_installs_nothing_and_keeps_the_build_s_path() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app"), b"bin").unwrap();

@@ -456,7 +456,8 @@ pub struct Set<T> {
 /// The app to launch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppSettings {
-    /// A path (read from the folder of the file that gave it), or a name to find on the PATH.
+    /// A path (read from the folder of the file that gave it), a name to
+    /// find on the PATH, or an https URL to fetch the app from.
     pub program: String,
     pub args: Vec<String>,
     pub size: Option<Size>,
@@ -740,9 +741,16 @@ fn env_name(name: &str) -> String {
     format!("SLATE_VAR_{}", name.to_ascii_uppercase())
 }
 
-/// A path read from `dir`, or a bare name left for the PATH.
+/// A path read from `dir`, or a bare name left for the PATH. A URL stays
+/// as it is: it's fetched when the app launches (`builds::fetch_app`).
 fn program_in(path: &str, dir: &Path) -> String {
-    if path.contains('/') { absolute(&dir.join(path)).display().to_string() } else { path.to_owned() }
+    if crate::builds::is_url(path) {
+        path.to_owned()
+    } else if path.contains('/') {
+        absolute(&dir.join(path)).display().to_string()
+    } else {
+        path.to_owned()
+    }
 }
 
 /// `path` from the root, with `.` and `..` folded away.
@@ -1282,6 +1290,9 @@ mod tests {
         let bare = layer("/p/slate.toml", "[app]\npath = \"hello\"");
         assert_eq!(resolve(Some(&bare), None, &Flags::default()).app.unwrap().value.program, "hello", "on the PATH");
         assert!(resolve(None, None, &Flags::default()).app.is_none());
+        let url = layer("/p/slate.toml", "[app]\npath = \"https://x.com/builds/hello\"");
+        let program = resolve(Some(&url), None, &Flags::default()).app.unwrap().value.program;
+        assert_eq!(program, "https://x.com/builds/hello", "a URL is fetched at launch, not read from the folder");
     }
 
     #[test]
