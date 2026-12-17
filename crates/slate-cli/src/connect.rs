@@ -372,6 +372,8 @@ pub fn link(
         None => free_port()?,
     };
     let (program, rest) = args.app.split_first().ok_or("no app to launch")?;
+    // An .app, or an archive of one, launches its executable.
+    let program = &crate::builds::program(program).map_err(|problem| problem.to_string())?;
     let mut env = vec![(ENV_TOKEN.to_owned(), token.to_owned()), (ENV_PORT.to_owned(), port.to_string())];
     if !args.shown {
         env.push((ENV_ENABLED.to_owned(), "1".to_owned()));

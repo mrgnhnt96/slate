@@ -38,9 +38,13 @@ impl Script {
 }
 
 impl Tools for Script {
-    fn run(&mut self, program: &str, args: &[String], _: &[(String, String)]) -> Result<String, String> {
+    fn run(&mut self, program: &str, args: &[String], env: &[(String, String)]) -> Result<String, String> {
         let line = format!("{program} {}", args.join(" "));
         self.calls.push(line.clone());
+        // Archives are unpacked for real.
+        if program == "ditto" || program == "tar" {
+            return crate::connect::System.run(program, args, env);
+        }
         let found = self.answers.iter().find(|(key, _)| line.starts_with(key.as_str()));
         found.map_or(Ok(String::new()), |(_, answer)| answer.clone())
     }
@@ -163,8 +167,8 @@ fn android_says_what_it_can_t_install_or_reach() {
         Stop::Refused(why) => why,
         other => panic!("{other:?}"),
     };
-    assert!(refused(&env("app.aab")).contains("an app bundle, which adb doesn't install: give the .apk"));
-    assert!(refused(&env("Runner.app")).contains("isn't one an Android device installs: an .apk"));
+    let why = refused(&env("Runner.app"));
+    assert!(why.contains("isn't one an Android device installs: an .apk, .aab or .apks"), "{why}");
     assert!(refused(&env("missing.apk")).contains("isn't there: build the app first"));
     let mut gone = android("");
     gone.first("adb -s emu-1 get-state", Err("adb: device 'emu-1' not found"));
@@ -279,10 +283,11 @@ fn a_simulator_stops_on_another_app_an_older_build_or_one_that_isn_t_booted() {
     let Stop::Refused(why) = up(&first, None, &mut older).unwrap_err() else { panic!() };
     assert!(why.contains("its build number 9 is older than the installed 15"), "{why}");
     assert!(older.installs().is_empty());
-    let Stop::Refused(why) = up(&env("iPhone 16", "Runner.ipa"), None, &mut simulator(&app, "")).unwrap_err() else {
+    std::fs::write(dir.path().join("Runner.apk"), b"apk").unwrap();
+    let Stop::Refused(why) = up(&env("iPhone 16", "Runner.apk"), None, &mut simulator(&app, "")).unwrap_err() else {
         panic!()
     };
-    assert!(why.contains("a simulator installs: an .app"), "{why}");
+    assert!(why.contains("a simulator installs: an .app or .ipa"), "{why}");
     let unreachable = |device: &str| match up(&env(device, "Runner.app"), None, &mut simulator(&app, "")) {
         Err(Stop::Unreachable(why)) => why,
         other => panic!("{other:?}"),
@@ -412,6 +417,77 @@ fn a_build_from_a_url_is_fetched_into_the_cache_and_installed_from_there() {
     let gone = environment(&table.replace("app-release", "other"), Path::new("/p"));
     let stop = up_from(&gone, None, &mut script, cache).unwrap_err();
     assert!(matches!(&stop, Stop::Unreachable(why) if why.starts_with("env e: fetching")), "{stop:?}");
+}
+
+/// Runs `program` in `dir`, which must succeed.
+fn sh(dir: &Path, program: &str, args: &[&str]) {
+    let status = std::process::Command::new(program).args(args).current_dir(dir).status().unwrap();
+    assert!(status.success(), "{program} {args:?}");
+}
+
+#[test]
+fn an_archived_apk_is_unpacked_once_and_kept_by_the_archive_s_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cache = || Ok(Cache::at(home.path().join("builds")));
+    std::fs::create_dir_all(dir.path().join("out/release")).unwrap();
+    std::fs::write(dir.path().join("out/release/app-release.apk"), b"new").unwrap();
+    sh(dir.path(), "tar", &["-czf", "app.tar.gz", "out"]);
+    let env = environment("device = { android = \"emu-1\" }\napp = \"com.x\"\nbuild = \"app.tar.gz\"", dir.path());
+    let mut script = android(&format!("{}  /data/app/base.apk\n", sha256_of(b"old")));
+
+    let ready = up_from(&env, None, &mut script, cache).unwrap();
+
+    let sha256 = hash(&dir.path().join("app.tar.gz")).unwrap();
+    let apk = home.path().join("builds/unpacked").join(&sha256).join("out/release/app-release.apk");
+    assert_eq!(script.installs(), [format!("adb -s emu-1 install -r {}", apk.display())]);
+    let build = ready.build.unwrap();
+    assert_eq!(build, RecordBuild { path: dir.path().join("app.tar.gz"), sha256: Some(sha256) }, "the archive's");
+    // The device has the APK in it: nothing is unpacked or installed.
+    let mut again = android(&format!("{}  /data/app/base.apk\n", sha256_of(b"new")));
+    assert!(!up_from(&env, None, &mut again, cache).unwrap().installed);
+    assert!(!again.calls.iter().any(|call| call.starts_with("tar")), "{:?}", again.calls);
+}
+
+#[test]
+fn a_simulator_installs_the_app_in_an_ipa() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cache = || Ok(Cache::at(home.path().join("builds")));
+    runner_app(&dir.path().join("stage/Payload"));
+    std::fs::create_dir_all(dir.path().join("stage/Payload/Runner.app/Frameworks/Flutter.framework")).unwrap();
+    sh(dir.path(), "ditto", &["-c", "-k", "stage", "Runner.ipa"]);
+    let env = environment("device = { simulator = \"AAAA\" }\napp = \"com.x\"\nbuild = \"Runner.ipa\"", dir.path());
+    let mut script = Script::new(&[
+        ("xcrun simctl list devices -j", Ok(&simulators())),
+        ("xcrun simctl get_app_container", Err("No such app")),
+        ("plutil -extract CFBundleExecutable", Ok("Runner\n")),
+        ("xcrun vtool -show-build", Ok("Load command 9\n      cmd LC_BUILD_VERSION\n platform IOSSIMULATOR\n")),
+        ("plutil -convert json -o - /", Ok(&plist("com.x", "1.2.0", "16"))),
+    ]);
+
+    let ready = up_from(&env, None, &mut script, cache).unwrap();
+
+    let sha256 = hash(&dir.path().join("Runner.ipa")).unwrap();
+    let app = home.path().join("builds/unpacked").join(&sha256).join(".slate/ipa/Payload/Runner.app");
+    assert_eq!(script.installs(), [format!("xcrun simctl install AAAA {}", app.display())]);
+    assert_eq!(ready.build.unwrap().path, dir.path().join("Runner.ipa"), "the record names the build as given");
+}
+
+#[test]
+fn the_mac_launches_an_app_s_executable_and_keeps_the_build_s_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cache = || Ok(Cache::at(home.path().join("builds")));
+    let macos = dir.path().join("Demo.app/Contents/MacOS");
+    std::fs::create_dir_all(&macos).unwrap();
+    std::fs::write(macos.join("demo"), b"bin").unwrap();
+    let env = environment("device = { mac = true }\napp = \"com.x\"\nbuild = \"Demo.app\"", dir.path());
+    let mut script = Script::new(&[("plutil -extract CFBundleExecutable", Ok("demo\n"))]);
+    let ready = up_from(&env, None, &mut script, cache).unwrap();
+    let sha256 = hash(&dir.path().join("Demo.app")).unwrap();
+    assert_eq!(ready.build, Some(RecordBuild { path: macos.join("demo"), sha256: Some(sha256) }));
+    assert!(!ready.installed);
 }
 
 #[test]
