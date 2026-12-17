@@ -1000,7 +1000,7 @@ A `slate.toml` holds what a run of a project needs, so the command line doesn't 
 
 ```toml
 [app]
-path = "target/debug/my-app"   # read from this file's folder; a bare name is looked up on the PATH
+path = "target/debug/my-app"   # read from this file's folder; a bare name is looked up on the PATH; an https URL is fetched (docs/environments.md, "A build from a URL")
 args = ["--data", "${data}"]
 size = "1280x820"
 port = 7600                    # the first port to try; the next free one when it's taken

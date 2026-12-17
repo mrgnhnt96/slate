@@ -27,6 +27,11 @@ rustls = { version = "0.23.48", default-features = false, features = ["ring", "s
 # The SHA-256 an environment's record keeps of the build it installed: ring,
 # already built for rustls.
 ring = { version = "0.17", default-features = false }
+# A fetched build is checked against the MD5 its server gives
+# (`Content-MD5`, base64, or an ETag that is one): pure Rust, both already in
+# the lock file.
+md-5 = "0.10"
+base64 = "0.22"
 # A simulator's touches go to its idb_companion over gRPC on a Unix socket,
 # one connection a run: tonic's client only (no server, no TLS), idb's
 # messages written out with prost's derives (no protoc), and a runtime with

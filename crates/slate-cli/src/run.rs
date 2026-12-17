@@ -2120,7 +2120,8 @@ pub fn drive_in(args: &DriveArgs, walk: Option<Arc<dyn Look>>, session: &mut Ses
             );
         }
     }
-    let settings = config::settings(explicit, folders, &flags).map_err(Exit::config)?;
+    let mut settings = config::settings(explicit, folders, &flags).map_err(Exit::config)?;
+    crate::builds::fetch_app(&mut settings.app)?;
     // The environment's record, checked before anything plays.
     let setup = settings.env.as_ref().map(|env| EnvRun::check(env, args.parallel, args.to.as_deref())).transpose()?;
     let provided = setup.as_ref().map_or_else(Provided::nothing, EnvRun::provided);

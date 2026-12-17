@@ -823,7 +823,8 @@ pub fn up_command(args: &UpArgs) -> Result<(), String> {
         reuse: Some(true),
         ..args.project.flags()
     };
-    let settings = crate::config::settings(args.project.config.as_deref(), &[], &flags)?;
+    let mut settings = crate::config::settings(args.project.config.as_deref(), &[], &flags)?;
+    crate::builds::fetch_app(&mut settings.app).map_err(|problem| problem.to_string())?;
     let app = settings.app.ok_or("no app: give one after -- or set app.path in slate.toml")?.value;
     let want = Want { app, vars: settings.vars, timeout: Duration::from_millis(settings.launch.value) };
     let mut say = |text: &str| eprintln!("slate: {text}");

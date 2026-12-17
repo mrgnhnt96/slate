@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::{Device, Environment, Record, RecordApp, RecordBuild, Reinstall};
+use crate::builds::{self, Cache};
+use crate::config::Set;
 use crate::connect::Tools;
 
 /// Why setup stops before the first test.
@@ -80,13 +82,45 @@ impl Ready {
 
 /// Checks `env`'s device and installs its build when the device has
 /// another, `previous` being the record of the last setup on this device
-/// and app.
+/// and app. A build that's a URL is fetched into the cache in `$SLATE_HOME`.
 pub fn up(env: &Environment, previous: Option<&Record>, tools: &mut dyn Tools) -> Result<Ready, Stop> {
-    let setup = Setup { env, previous, tools };
-    setup.run().map_err(|stop| match stop {
+    up_from(env, previous, tools, Cache::home)
+}
+
+/// [`up`], a URL build fetched into the cache `cache` gives.
+fn up_from(
+    env: &Environment,
+    previous: Option<&Record>,
+    tools: &mut dyn Tools,
+    cache: impl FnOnce() -> Result<Cache, String>,
+) -> Result<Ready, Stop> {
+    let run = |tools: &mut dyn Tools| {
+        let fetched = fetched(env, cache)?;
+        Setup { env: fetched.as_ref().unwrap_or(env), previous, tools }.run()
+    };
+    run(tools).map_err(|stop| match stop {
         Stop::Unreachable(why) => Stop::Unreachable(format!("env {}: {why}", env.name)),
         Stop::Refused(why) => Stop::Refused(format!("env {}: {why}", env.name)),
     })
+}
+
+/// `env` with its build, when that's a URL, the file fetched into the
+/// cache; `None` when it isn't one.
+fn fetched(env: &Environment, cache: impl FnOnce() -> Result<Cache, String>) -> Result<Option<Environment>, Stop> {
+    let Some(build) = &env.build else {
+        return Ok(None);
+    };
+    let url = build.value.to_string_lossy();
+    if !builds::is_url(&url) {
+        return Ok(None);
+    }
+    let local = cache().map_err(Stop::Refused)?.local(&url).map_err(|problem| match problem {
+        builds::Problem::Unreachable(why) => Stop::Unreachable(why),
+        builds::Problem::Refused(why) => Stop::Refused(why),
+    })?;
+    let mut env = env.clone();
+    env.build = Some(Set { value: local, from: build.from.clone() });
+    Ok(Some(env))
 }
 
 struct Setup<'a> {

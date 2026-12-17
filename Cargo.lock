@@ -7184,10 +7184,12 @@ dependencies = [
 name = "slate-cli"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "http",
  "hyper-util",
  "image",
+ "md-5",
  "prost",
  "rcgen",
  "ring",
