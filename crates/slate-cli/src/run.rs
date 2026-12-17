@@ -36,6 +36,7 @@ use crate::remote;
 use crate::report::{
     Code, Exit, Format, Problem, Reporter, Run, Saved, SavedKind, Status, StepReport, TestReport, millis,
 };
+use crate::rerun::{Failed, Held as WarmApps, Session, Watched};
 use crate::tell::{self, Befores, Folders, Judged};
 use crate::values::{self, Done, Scope, Value as Held};
 use crate::visual::{self, Baselines};
@@ -321,6 +322,11 @@ pub trait Expander {
     /// imports it.
     fn expand(&mut self, test: &Path, path: &Path, text: &str) -> Result<String, String>;
 
+    /// A file about to be read: a test file, an import or the global file.
+    fn seen(&mut self, path: &Path) {
+        let _ = path;
+    }
+
     /// The run variables the test file at `test`, and each file it imports,
     /// may name: any, unless it's known which.
     fn run_vars(&mut self, test: &Path) -> RunVars {
@@ -356,9 +362,15 @@ struct RunFill<'a> {
     flags: &'a config::Flags,
     /// The variables of each file with a secret, for the report to hide.
     secrets: Vec<Vars>,
+    /// Where each file read is noted, for `--watch`.
+    watched: &'a mut Watched,
 }
 
 impl Expander for RunFill<'_> {
+    fn seen(&mut self, path: &Path) {
+        self.watched.note(path);
+    }
+
     fn expand(&mut self, test: &Path, path: &Path, text: &str) -> Result<String, String> {
         let vars = config::vars_for(self.explicit, test, self.flags)?;
         let expanded = if lang::is_test_file(path) { vars.expand_slate(text)? } else { vars.expand_json(text, &[])? };
@@ -406,6 +418,7 @@ pub fn read(path: &Path) -> Result<Vec<Test>, String> {
 }
 
 fn read_with(path: &Path, expand: Expand) -> Result<Vec<Test>, Unread> {
+    expand.seen(path);
     let text =
         std::fs::read_to_string(path).map_err(|error| Unread::Parse(format!("reading {}: {error}", path.display())))?;
     let file = path.display().to_string();
@@ -2050,6 +2063,12 @@ pub fn drive(args: &DriveArgs) -> Result<Code, Exit> {
 /// [`drive`], with `walk` reading each screen and the run told on stderr, so
 /// stdout is the walker's.
 pub fn drive_with(args: &DriveArgs, walk: Option<Arc<dyn Look>>) -> Result<Code, Exit> {
+    drive_in(args, walk, &mut Session::default())
+}
+
+/// [`drive_with`], noting the files it reads in `session` and, for
+/// `--watch`, leaving the app's instances there for the next run.
+pub fn drive_in(args: &DriveArgs, walk: Option<Arc<dyn Look>>, session: &mut Session) -> Result<Code, Exit> {
     let aside = walk.is_some();
     let debugging = !args.break_at.is_empty();
     // A debugger reads the run line by line, and drives one test at a time.
@@ -2065,11 +2084,29 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<dyn Look>>) -> Result<Code,
     // A connection's app is its own: the folders' files can't disagree on it.
     let folders: &[PathBuf] = if args.to.is_some() { &[] } else { &args.steps };
     // Read first: a file that doesn't read stops the run before anything else.
-    let mut fill = RunFill { explicit, flags: &flags, secrets: Vec::new() };
+    let mut fill = RunFill { explicit, flags: &flags, secrets: Vec::new(), watched: &mut session.watched };
     let tests = read_all_with(&args.steps, &mut fill)?;
     let secrets = fill.secrets;
-    let seed = args.seed.unwrap_or_else(values::new_seed);
-    let tests = to_play(tests, &args.tag, &args.skip_tag, &args.test, seed, &secrets)?;
+    let failed = args.failed.then(|| Failed::read(&args.out)).transpose()?;
+    let seed = args.seed.or_else(|| failed.as_ref()?.seed).unwrap_or_else(values::new_seed);
+    let mut tests = to_play(tests, &args.tag, &args.skip_tag, &args.test, seed, &secrets)?;
+    if let Some(failed) = &failed {
+        if failed.is_empty() {
+            let next = if args.watch { "running them all" } else { "nothing to run" };
+            eprintln!("slate: no test failed in the last run in {}: {next}", args.out.display());
+            if !args.watch {
+                return Ok(Code::Pass);
+            }
+        } else {
+            tests.retain(|test| failed.has(&test.file, &test.name));
+            if tests.is_empty() {
+                return Err(Exit::config(format!(
+                    "--failed: none of the {} tests that failed in the last run is among these",
+                    failed.len()
+                )));
+            }
+        }
+    }
     let debug = debugging
         .then(|| Debugger::new(&args.break_at, Box::new(BufReader::new(std::io::stdin()))))
         .transpose()
@@ -2107,13 +2144,15 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<dyn Look>>) -> Result<Code,
         timeout: settings.test.value,
     });
     let count = if debugging || aside { 1 } else { settings.parallel.value.clamp(1, tests.len().max(1)) };
-    // Held to the end of the run: an instance's lease, and the app with it
-    // when it isn't kept.
-    let mut leases = Vec::new();
+    // Held to the end of the run, or for --watch's next one: an instance's
+    // lease, and the app with it when it isn't kept.
+    let mut held = None;
     let workers: Vec<Worker> = match (&args.to, launch) {
         (Some(name), _) => {
             let client = remote::connection(name)?;
-            vec![Worker::Server { client, wait: settings.wait.value }]
+            // A connection's app has loaded once a --watch has played on it.
+            let wait = if session.played { 0 } else { settings.wait.value };
+            vec![Worker::Server { client, wait }]
         }
         (None, Some(launch)) => (0..count).map(|_| Worker::Launch(launch.clone())).collect(),
         (None, None) => {
@@ -2122,21 +2161,34 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<dyn Look>>) -> Result<Code,
             })?;
             let keep = app.reuse;
             let want = Want { app, vars: settings.vars.clone(), timeout: Duration::from_millis(settings.launch.value) };
-            let mut say = |text: &str| eprintln!("slate: {text}");
-            let mut instances = Instances {
-                dir: launch::instances_dir().map_err(Exit::config)?,
-                spawn: &mut launch::System,
-                watch: true,
-                say: &mut say,
+            // Instances left by the last run of a --watch have loaded.
+            let warm = session.warm(&want, count);
+            let warmed = warm.is_some();
+            let instances = match warm {
+                Some(instances) => instances,
+                None => {
+                    let mut say = |text: &str| eprintln!("slate: {text}");
+                    let mut instances = Instances {
+                        dir: launch::instances_dir().map_err(Exit::config)?,
+                        spawn: &mut launch::System,
+                        watch: true,
+                        say: &mut say,
+                    };
+                    let leases = instances.acquire(&want, count, keep).map_err(Exit::connect)?;
+                    WarmApps { want, leases }
+                }
             };
-            leases = instances.acquire(&want, count, keep).map_err(Exit::connect)?;
-            leases
+            let workers = instances
+                .leases
                 .iter()
+                .take(count)
                 .map(|lease| Worker::Server {
                     client: lease.client(),
-                    wait: if lease.reused { 0 } else { settings.wait.value },
+                    wait: if warmed || lease.reused { 0 } else { settings.wait.value },
                 })
-                .collect()
+                .collect();
+            held = Some(instances);
+            workers
         }
     };
     std::fs::create_dir_all(&args.out)
@@ -2173,7 +2225,14 @@ pub fn drive_with(args: &DriveArgs, walk: Option<Arc<dyn Look>>) -> Result<Code,
         ordered[*index] = Some(skipped(test, &format!("skipped: {why}"), &mut reporter(live())));
     }
     let played = play_all(&workers, &tests, &args.out, &options, &reporter, live);
-    drop(leases);
+    session.played = true;
+    // A --watch keeps the app up between runs, reuse or not; without it, its
+    // watcher process quits the app once slate is stopped.
+    if args.watch && !args.fresh {
+        session.held = held;
+    } else {
+        drop(held);
+    }
     for (index, report) in plan.play.iter().zip(played) {
         ordered[*index] = Some(report);
     }
@@ -3289,7 +3348,7 @@ mod tests {
             ..Default::default()
         };
         let flags = vars(&[("app", "hello"), ("who", "clicker")]);
-        let mut fill = RunFill { explicit: None, flags: &flags, secrets: Vec::new() };
+        let mut fill = RunFill { explicit: None, flags: &flags, secrets: Vec::new(), watched: &mut Watched::default() };
         let test = read_all_with(std::slice::from_ref(&path), &mut fill).unwrap().remove(0);
         assert!(format!("{:?}", test.lines[0].item).contains("clicker"), "{:?}", test.lines[0]);
 

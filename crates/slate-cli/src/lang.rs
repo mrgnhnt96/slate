@@ -66,6 +66,7 @@ impl Loader for Disk<'_> {
 /// The file at `path` (as [`named`] names it), its `${…}` filled in with
 /// the run variables of the test file at `test`.
 fn read(test: &Path, path: &Path, expand: &mut dyn Expander) -> Result<Source, String> {
+    expand.seen(path);
     let text = std::fs::read_to_string(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
     let text = expand.expand(test, path, &text).map_err(|problem| format!("{}: {problem}", path.display()))?;
     Ok(Source { name: path.display().to_string(), text })

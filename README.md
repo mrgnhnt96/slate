@@ -826,6 +826,25 @@ A steps file can record part of a test itself, with two steps slate plays rather
 slate check tests/
 ```
 
+## Rerun as you save
+
+```sh
+slate drive --watch --to phone --steps tests/*.slate --out run
+```
+
+`--watch` runs the tests, then runs them again each time you save a file the run read: a test file, a file it imports, `global.slate`, `slate.toml` or `slate.local.toml`. One save is one run. A save made while the tests play runs them again after. A file that doesn't read says why and `slate` waits for the next save. Stop it with ctrl-c.
+
+The app stays up between runs: with `--to` it's the one you connected to, and slate.toml's app keeps running even without `reuse = true` (without it, the app is quit when you stop the watch; `--fresh` launches it for every run). So each run finds the app as the last one left it, and a test has to get to where it starts. On an app kept this way `--wait` applies to the first run only. An app launched after `--` is still launched for each test.
+
+`--failed` runs only the tests that `<out>/report.json` says failed, or couldn't be played, in the last run into that `--out`, each [row of data](#one-test-per-row-of-data) by its name:
+
+```sh
+slate drive --to phone --steps tests/*.slate --out run            # two fail
+slate drive --to phone --steps tests/*.slate --out run --failed   # plays those two
+```
+
+The report then lists only the tests just run, so the next `--failed` plays the ones still failing, and runs nothing once none do. It takes that run's `--seed`, so rows named from made-up data keep their names. With `--watch`, every save plays what's still failing, and everything again once none fail.
+
 ## Debug a test
 
 `--break-at file:line` pauses before the steps on that line, in a test or in a function it calls; give it again for more breakpoints. It needs an app with a server (`--to`, slate.toml's app, or an app that serves after `--`), plays one test at a time, and tells stdout as `--format ndjson`, which is what an editor reads:
@@ -1088,6 +1107,7 @@ scripts/bench-os-taps.sh    # times those touches; results in docs/os-taps-speed
 crates/slate/examples/scripting/prove.sh --simulator <udid>   # the test language's scripting, on hello and slate_flutter
 scripts/prove-visible.sh --simulator <udid>    # tests judge the screen: state expects, shows, visible and assume, on hello and slate_flutter
 scripts/prove-looks.sh --simulator <udid>      # baselines hold with the clock unmasked, in light, dark, German and large text, on hello and slate_flutter
+scripts/prove-watch.sh --simulator <udid>      # --watch runs once per save and --failed only what failed, on hello and slate_flutter
 ```
 
 `scripts/prove-servers.sh` drives apps through their own servers, writing to `target/slate-proof/servers`. It builds the `slate_flutter` example in debug and release for the only adb device (`--android <serial>` to pick one) and for the booted simulator (`--simulator <udid>`), where the release app is the iPhone build that [`scripts/ios-sim-release.sh`](scripts/ios-sim-release.sh) converts, since Flutter builds no release apps for the simulator. On the simulator it also launches the release app with only `SLATE_PORT`, and with a malformed token, and checks that neither opens a port and that the malformed token's reason is printed. It needs `flutter` on `PATH` or in `$FLUTTER`. For each build it launches the app the way a person would and checks that a release build opens no socket and prints nothing. Then it connects with `slate connect` and plays [`example.slate`](packages/slate_flutter/example/example.slate) over `slate drive --to`: waits, expects, taps, typing into a field, switching a switch, and a drag in stages (`press`, `move to`, `release`) checked and shot mid-drag. On a fresh launch it presses, long-presses, scrolls the list a page, focuses and types with `slate act` and checks the tree shows each one. Last it takes a shot and checks that a request with a wrong token, a malformed one and none gets `401`. `--mac` does the same for `crates/slate/examples/hello.rs` built for release, and plays `hello.nodes.slate`, `hello.actions.slate` and `hello.checks.slate` over the server.
