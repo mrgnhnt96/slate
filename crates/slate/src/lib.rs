@@ -64,6 +64,7 @@ pub mod menus;
 pub mod name;
 pub mod pixels;
 pub mod protocol;
+pub mod recorder;
 pub mod select;
 pub mod steps;
 pub mod test_lang;
@@ -105,6 +106,9 @@ mod page;
 
 #[cfg(all(feature = "gpui", target_os = "macos"))]
 mod pick;
+
+#[cfg(all(feature = "gpui", target_os = "macos"))]
+mod record;
 
 #[cfg(feature = "gpui")]
 mod render;

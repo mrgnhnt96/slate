@@ -27,6 +27,10 @@ pub const ENV_OUT: &str = "SLATE_OUT";
 /// Set to `1` by `slate pick`: the app runs shown, with an overlay that
 /// names the node under the pointer.
 pub const ENV_PICK: &str = "SLATE_PICK";
+/// Set by `slate record` to the file the app writes the recorded lines to,
+/// one to a line, rewritten as each changes. The app runs shown, with
+/// `slate pick`'s overlay naming the node under the pointer.
+pub const ENV_RECORD: &str = "SLATE_RECORD";
 
 /// The shot description the app writes into `SLATE_DIR` once the wait is up.
 pub const SHOT_FILE: &str = "shot.json";

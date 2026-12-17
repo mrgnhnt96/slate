@@ -1083,6 +1083,98 @@ pub(crate) fn watch_clicks(main: Panel) {
     }
 }
 
+/// A mouse event AppKit is about to hand the window `slate record` watches,
+/// as it has it: `x` and `y` from the window's bottom left.
+pub(crate) struct Seen {
+    pub kind: SeenKind,
+    /// `buttonNumber`: 0 is the left, 1 the right, 2 the middle.
+    pub button: i64,
+    pub x: f64,
+    pub y: f64,
+    pub clicks: usize,
+    pub flags: usize,
+}
+
+pub(crate) enum SeenKind {
+    Down,
+    Up,
+    Dragged,
+    /// `scrollingDeltaX` and `Y`, in points when `precise` (a trackpad),
+    /// else in lines (a wheel).
+    Scroll {
+        dx: f64,
+        dy: f64,
+        precise: bool,
+    },
+}
+
+// NSEventType values, each also its bit in an NSEventMask.
+const RIGHT_DOWN: u64 = 3;
+const RIGHT_UP: u64 = 4;
+const LEFT_DRAGGED: u64 = 6;
+const RIGHT_DRAGGED: u64 = 7;
+const SCROLL_WHEEL: u64 = 22;
+const OTHER_DOWN: u64 = 25;
+const OTHER_UP: u64 = 26;
+const OTHER_DRAGGED: u64 = 27;
+
+/// Hands each mouse button and wheel event a person makes in `main` to `on`
+/// before the window gets it, and keeps it from the window when `on` says
+/// so. For `slate record`, which lasts as long as the app.
+pub(crate) fn watch_mouse(main: Panel, on: impl Fn(&Seen) -> bool + 'static) {
+    let window = main.0 as usize;
+    let handler = block2::RcBlock::new(move |event: *mut c_void| -> *mut c_void {
+        let ns_event = event.cast::<Object>();
+        // SAFETY: AppKit hands the handler a live NSEvent, on the main
+        // thread; these getters work on every event the mask lets through.
+        let (kind, flags, on_window, at): (u64, usize, Id, NSPoint) = unsafe {
+            (
+                msg_send![ns_event, type],
+                msg_send![ns_event, modifierFlags],
+                msg_send![ns_event, window],
+                msg_send![ns_event, locationInWindow],
+            )
+        };
+        if on_window as usize != window {
+            return event;
+        }
+        let seen_kind = match kind {
+            LEFT_DOWN | RIGHT_DOWN | OTHER_DOWN => SeenKind::Down,
+            LEFT_UP | RIGHT_UP | OTHER_UP => SeenKind::Up,
+            LEFT_DRAGGED | RIGHT_DRAGGED | OTHER_DRAGGED => SeenKind::Dragged,
+            SCROLL_WHEEL => {
+                // SAFETY: as above; a scroll wheel event has these.
+                let (dx, dy, precise): (f64, f64, BOOL) = unsafe {
+                    (
+                        msg_send![ns_event, scrollingDeltaX],
+                        msg_send![ns_event, scrollingDeltaY],
+                        msg_send![ns_event, hasPreciseScrollingDeltas],
+                    )
+                };
+                SeenKind::Scroll { dx, dy, precise: precise != NO }
+            }
+            _ => return event,
+        };
+        let (button, clicks): (i64, i64) = match seen_kind {
+            SeenKind::Scroll { .. } => (0, 0),
+            // SAFETY: as above; a mouse button event has these.
+            _ => unsafe { (msg_send![ns_event, buttonNumber], msg_send![ns_event, clickCount]) },
+        };
+        let seen = Seen { kind: seen_kind, button, x: at.x, y: at.y, clicks: clicks.max(0) as usize, flags };
+        if on(&seen) { std::ptr::null_mut() } else { event }
+    });
+    let mask: u64 = [LEFT_DOWN, LEFT_UP, RIGHT_DOWN, RIGHT_UP, LEFT_DRAGGED, RIGHT_DRAGGED, SCROLL_WHEEL]
+        .into_iter()
+        .chain([OTHER_DOWN, OTHER_UP, OTHER_DRAGGED])
+        .fold(0, |mask, kind| mask | (1 << kind));
+    // SAFETY: on the main thread; AppKit copies the block and keeps the
+    // monitor until it's removed, which it never is.
+    unsafe {
+        let handler = block2::RcBlock::as_ptr(&handler).cast::<c_void>();
+        let _: Id = msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: mask handler: handler];
+    }
+}
+
 /// Whether a person clicked in the window `slate pick` watches since the
 /// last time this was asked.
 pub(crate) fn take_pick_click() -> bool {
