@@ -417,3 +417,23 @@ fn a_program_from_a_url_is_made_executable() {
     assert_eq!(cache.program("target/debug/hello").unwrap(), "target/debug/hello", "a path is itself");
     assert_eq!(cache.local("build/app.apk").unwrap(), PathBuf::from("build/app.apk"));
 }
+
+#[test]
+fn a_probe_asks_with_a_head_and_downloads_nothing() {
+    let (base, served) = server();
+    served.set(b"apk bytes", Some("v1"));
+    let (_dir, cache) = cache();
+    let url = format!("{base}/app.apk");
+    assert_eq!(cache.probe(&url), Ok(None));
+    assert_eq!((served.heads(), served.gets()), (1, 0));
+
+    *served.status.lock().unwrap() = Some(405);
+    assert_eq!(cache.probe(&url), Ok(None), "a server may only allow GET");
+    *served.status.lock().unwrap() = Some(404);
+    assert!(matches!(cache.probe(&url), Err(Problem::Refused(why)) if why.contains("404")));
+
+    *served.status.lock().unwrap() = None;
+    cache.fetch(&url, None).unwrap();
+    served.down.store(true, Ordering::SeqCst);
+    assert!(cache.probe(&url).unwrap().unwrap().contains("using the cached copy"), "offline with a copy warns");
+}

@@ -220,6 +220,14 @@ enum EnvCommand {
     ///
     /// Example: slate env up --env first-launch --to phone
     Up(env::permissions::UpArgs),
+    /// Check every environment in slate.toml, with slate.local.toml merged, without a device: keys, permission
+    /// names and states, fresh-install rules, a build path that isn't there and a build URL that isn't https or
+    /// doesn't answer. Exits 2 when one has a problem.
+    ///
+    /// Example: slate env check
+    ///
+    /// Example: slate env check slate.toml apps/shop/slate.toml
+    Check(env::check::CheckArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -529,6 +537,7 @@ fn main() -> ExitCode {
         Command::Pick(args) => done(pick::run(&args)),
         Command::Record(args) => done(record_test::run(&args)),
         Command::Env { command: EnvCommand::Up(args) } => env::permissions::up_command(&args).map(|()| Code::Pass),
+        Command::Env { command: EnvCommand::Check(args) } => env::check::run(&args),
         Command::Doctor { command: DoctorCommand::Ids(args) } => doctor::ids(&args),
         Command::Doctor { command: DoctorCommand::Accessibility(args) } => doctor::accessibility(&args),
         Command::Build { command: BuildCommand::Fetch(args) } => {
