@@ -505,6 +505,25 @@ impl Tree {
         mark(&mut self.nodes, &drawn, &mut 0);
     }
 
+    /// The node a click at `at` would land on, by the hit test
+    /// [`Tree::mark_covered`] does: the last node in the tree that holds the
+    /// point, is drawn there, and takes hits. Never the top node (the
+    /// window): None where nothing else is.
+    pub fn hit(&self, at: (f32, f32)) -> Option<&Node> {
+        fn walk<'a>(nodes: &'a [Node], view: Option<Frame>, top: bool, at: (f32, f32), hit: &mut Option<&'a Node>) {
+            for node in nodes.iter().filter(|node| !node.hidden) {
+                let shows = view.is_none_or(|view| view.contains(at));
+                if !top && shows && takes_hits(node) && node.frame.contains(at) {
+                    *hit = Some(node);
+                }
+                walk(&node.children, inner_view(node, view), false, at, hit);
+            }
+        }
+        let mut hit = None;
+        walk(&self.nodes, None, true, at, &mut hit);
+        hit
+    }
+
     /// The nodes `node` is in, the window first and its parent last.
     pub fn ancestors(&self, node: &Node) -> Vec<&Node> {
         fn walk<'a>(nodes: &'a [Node], handle: usize, path: &mut Vec<&'a Node>) -> bool {

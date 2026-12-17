@@ -371,8 +371,13 @@ impl Server {
         handle: AnyWindowHandle,
         cx: &mut AsyncApp,
     ) -> Result<Reply, Reply> {
-        let (tree, rev) = self.read(handle, cx).await?;
+        let (mut tree, rev) = self.read(handle, cx).await?;
         self.served = rev;
+        // Under `slate pick`, the overlay over the window is in its tree.
+        #[cfg(target_os = "macos")]
+        if crate::pick::main() == Some(handle) {
+            tree.nodes.extend(crate::pick::overlay_nodes(cx).await);
+        }
         let window = window(handle, cx)?;
         let windows: Vec<_> = crate::drive::open_windows(main, cx).into_iter().map(|(_, open)| open).collect();
         Ok(Reply::json(&json!({ "rev": rev, "window": window, "nodes": tree.nodes, "windows": windows })))

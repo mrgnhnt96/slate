@@ -61,6 +61,7 @@ pub mod keys;
 pub mod loading;
 pub mod look;
 pub mod menus;
+pub mod name;
 pub mod pixels;
 pub mod protocol;
 pub mod select;
@@ -101,6 +102,9 @@ mod native;
 
 #[cfg(all(feature = "gpui", target_os = "macos"))]
 mod page;
+
+#[cfg(all(feature = "gpui", target_os = "macos"))]
+mod pick;
 
 #[cfg(feature = "gpui")]
 mod render;

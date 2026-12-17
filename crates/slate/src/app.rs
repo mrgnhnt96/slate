@@ -90,6 +90,11 @@ pub fn attach(window: &mut Window, cx: &mut App) {
     }
     let serving = main && crate::server::start(window.window_handle(), cx);
     if !config.enabled {
+        // `slate pick` runs the app shown, with its overlay.
+        #[cfg(target_os = "macos")]
+        if main && crate::pick::enabled() {
+            crate::pick::start(window, cx);
+        }
         return;
     }
     // Backs up `application()` for apps that start some other way. Set after
@@ -208,6 +213,16 @@ pub(crate) async fn shot(handle: AnyWindowHandle, path: &Path, cx: &mut AsyncApp
     let (mut shot, frame) = cx
         .update_window(handle, |_, window, _| describe(window).map(|shot| (shot, crate::render::start(window))))
         .map_err(|error| format!("the window is gone: {error}"))??;
+    // Under `slate pick`, the shot shows the overlay as a person sees it.
+    #[cfg(all(feature = "render", target_os = "macos"))]
+    let frame = frame.map(|mut frame| {
+        if crate::pick::main() == Some(handle)
+            && let Some(overlay) = crate::pick::overlay_image(cx)
+        {
+            frame.lay_over(&overlay);
+        }
+        frame
+    });
     let rendered = match frame {
         Ok(frame) => crate::render::finish(frame, path, cx).await,
         Err(problem) => Err(problem),
