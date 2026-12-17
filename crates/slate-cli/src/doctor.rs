@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Serialize;
+use slate::name::{is_control, shown, what};
 use slate::select::Selector;
 use slate::tree::{Node, Tree};
 
@@ -184,51 +185,8 @@ impl Look for Walk {
     }
 }
 
-/// The nodes a selector would see, each with the id around it.
-fn shown<'a>(nodes: &'a [Node], within: Option<&'a str>, into: &mut Vec<(&'a Node, Option<&'a str>)>) {
-    for node in nodes.iter().filter(|node| !node.hidden) {
-        into.push((node, within));
-        shown(&node.children, node.id.as_deref().filter(|id| !id.is_empty()).or(within), into);
-    }
-}
-
 fn alike(one: &Missing, other: &Missing) -> bool {
     one.role == other.role && one.label == other.label && one.within == other.within
-}
-
-/// Whether a test would want to act on it.
-fn is_control(node: &Node) -> bool {
-    const ACTIONS: [&str; 8] =
-        ["press", "long_press", "set_text", "set_value", "increase", "decrease", "increment", "decrement"];
-    const ROLES: [&str; 17] = [
-        "button",
-        "checkbox",
-        "combobox",
-        "link",
-        "menuitem",
-        "menuitemcheckbox",
-        "menuitemradio",
-        "multilinetextinput",
-        "popupbutton",
-        "radiobutton",
-        "searchinput",
-        "slider",
-        "switch",
-        "tab",
-        "textfield",
-        "textinput",
-        "passwordinput",
-    ];
-    let role: String = node.role.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
-    let role = role.strip_prefix("ax").unwrap_or(&role);
-    role != "window" && (ROLES.contains(&role) || node.actions.iter().any(|action| ACTIONS.contains(&action.as_str())))
-}
-
-fn what(role: &str, label: Option<&str>) -> String {
-    match label {
-        Some(label) => format!("{role} {label:?}"),
-        None => role.to_owned(),
-    }
 }
 
 /// The lines of a skip file that say something, with their numbers.

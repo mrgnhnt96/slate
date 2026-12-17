@@ -61,6 +61,7 @@ pub mod keys;
 pub mod loading;
 pub mod look;
 pub mod menus;
+pub mod name;
 pub mod pixels;
 pub mod protocol;
 pub mod select;
