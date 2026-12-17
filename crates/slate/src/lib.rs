@@ -65,6 +65,7 @@ pub mod name;
 pub mod pixels;
 pub mod protocol;
 pub mod recorder;
+pub mod registry;
 pub mod select;
 pub mod steps;
 pub mod test_lang;
