@@ -47,6 +47,8 @@ const WORDS: &[&str] = &[
     "resize",
     "wait",
     "for",
+    "window",
+    "close",
     "within",
     "shows",
     "expect",
