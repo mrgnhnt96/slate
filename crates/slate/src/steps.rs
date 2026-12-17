@@ -48,7 +48,9 @@
 //!   { "press": { "role": "button", "label": "Send" } },
 //!   { "press": { "select": "row in #inbox :has(#unread-dot) first" } },
 //!   { "focus": "search" },
-//!   { "tree": "after-send" }
+//!   { "tree": "after-send" },
+//!   { "wait_for_window": "Accounts" },
+//!   { "close_window": { "window": "Accounts" } }
 //! ]
 //! ```
 //!
@@ -203,6 +205,67 @@ pub enum Step {
     /// `{"accessibility": {"skip": "a11y.skip"}}`. The `slate` command does
     /// the checking, over the app's server.
     Accessibility(Accessibility),
+    /// Waits until a window is open, named by its title or id, or with
+    /// `gone` until it's closed: `{"wait_for_window": "Accounts"}`, or
+    /// `{"wait_for_window": {"window": "Accounts", "gone": true, "timeout":
+    /// 3000}}`. Needs a server that names windows ([`crate::wire::Info::windows`]).
+    WaitForWindow(WaitWindow),
+    /// Closes a window the way its close button does: the one the steps are
+    /// in (`{"close_window": {}}`), or one by its title or id
+    /// (`{"close_window": {"window": "Accounts"}}`).
+    CloseWindow(CloseWindow),
+}
+
+/// A `wait_for_window` step.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WaitWindow {
+    /// The window's title, or its id from `GET /tree`'s `windows`.
+    pub window: String,
+    /// Wait until no window is that one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+    /// Milliseconds to wait at most, [`UNTIL_TIMEOUT`] when it doesn't say.
+    pub timeout: u64,
+}
+
+impl WaitWindow {
+    pub fn new(window: impl Into<String>) -> Self {
+        Self { window: window.into(), gone: false, timeout: UNTIL_TIMEOUT }
+    }
+}
+
+impl<'de> Deserialize<'de> for WaitWindow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Form {
+            window: String,
+            #[serde(default)]
+            gone: bool,
+            #[serde(default = "until_timeout")]
+            timeout: u64,
+        }
+
+        match Value::deserialize(deserializer)? {
+            Value::String(window) => Ok(WaitWindow::new(window)),
+            value @ Value::Object(_) => {
+                let Form { window, gone, timeout } = serde_json::from_value(value).map_err(D::Error::custom)?;
+                Ok(WaitWindow { window, gone, timeout })
+            }
+            _ => Err(D::Error::custom(
+                "wait_for_window takes a window's title, or {\"window\": …, \"gone\": …, \"timeout\": …}",
+            )),
+        }
+    }
+}
+
+/// A `close_window` step: `{}` for the window the steps are in.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseWindow {
+    /// The window's title or id; none for the window the steps are in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
 }
 
 /// An `idle` step: `{"idle": {}}`, or `{"idle": {"timeout": 3000}}`.
@@ -1256,6 +1319,12 @@ impl Step {
             Step::TapOs(tap) => format!("tap os {:?}", tap.label),
             Step::Accessibility(Accessibility { skip: None }) => "check accessibility".into(),
             Step::Accessibility(Accessibility { skip: Some(skip) }) => format!("check accessibility skip {skip:?}"),
+            Step::WaitForWindow(WaitWindow { window, gone: false, .. }) => format!("wait for window {window:?}"),
+            Step::WaitForWindow(WaitWindow { window, gone: true, .. }) => {
+                format!("wait for window {window:?} to close")
+            }
+            Step::CloseWindow(CloseWindow { window: None }) => "close window".into(),
+            Step::CloseWindow(CloseWindow { window: Some(window) }) => format!("close window {window:?}"),
         }
     }
 
@@ -1276,8 +1345,8 @@ impl Step {
 
     /// The `POST /act` form an in-app server plays the step as, by its key
     /// in `GET /info`'s `act` list (`docs/protocol.md`). None for `wait`,
-    /// `until`, `idle`, `expect`, `shot`, `tree`, `compare` and
-    /// `accessibility`, which don't go to it.
+    /// `until`, `idle`, `expect`, `shot`, `tree`, `compare`,
+    /// `accessibility` and `wait_for_window`, which don't go to it.
     pub fn act_form(&self) -> Option<&'static str> {
         Some(match self {
             Step::Key(_) => "key",
@@ -1301,6 +1370,7 @@ impl Step {
             Step::Resize(_) => "resize",
             Step::Press(_) => "press",
             Step::Focus(_) => "focus",
+            Step::CloseWindow(_) => "close_window",
             Step::Wait(_)
             | Step::Shot(_)
             | Step::Tree(_)
@@ -1311,7 +1381,8 @@ impl Step {
             | Step::Back
             | Step::Home
             | Step::TapOs(_)
-            | Step::Accessibility(_) => {
+            | Step::Accessibility(_)
+            | Step::WaitForWindow(_) => {
                 return None;
             }
         })
@@ -1369,6 +1440,7 @@ impl Step {
             Step::Until(until) => Duration::from_millis(until.timeout),
             Step::Idle(idle) => Duration::from_millis(idle.timeout),
             Step::TapOs(tap) => Duration::from_millis(tap.timeout) + OS_SETTLE,
+            Step::WaitForWindow(wait) => Duration::from_millis(wait.timeout),
             _ => Duration::ZERO,
         }
     }
@@ -1465,6 +1537,15 @@ impl Step {
             Step::Compare(compare) => compare.check(),
             Step::Accessibility(Accessibility { skip: Some(skip) }) if skip.trim().is_empty() => {
                 Err("say which skip file, like check accessibility skip \"a11y.skip\"".into())
+            }
+            Step::WaitForWindow(wait) if wait.window.trim().is_empty() => {
+                Err("say which window by its title, like wait for window \"Accounts\"".into())
+            }
+            Step::WaitForWindow(wait) if wait.timeout > MAX_IDLE_TIMEOUT => {
+                Err(format!("timeout {} should be at most {MAX_IDLE_TIMEOUT} ms", wait.timeout))
+            }
+            Step::CloseWindow(CloseWindow { window: Some(window) }) if window.trim().is_empty() => {
+                Err("say which window by its title, like close window \"Accounts\"".into())
             }
             _ => Ok(()),
         }
@@ -2107,6 +2188,52 @@ mod tests {
             (r#"[{"tap_os": " "}]"#, "the label the OS gives it"),
             (r#"[{"tap_os": 3}]"#, "tap_os takes a label"),
             (r#"[{"tap_os": {"label": "Allow", "node": "a"}}]"#, "unknown field"),
+        ] {
+            let problem = parse(bad).unwrap_err();
+            assert!(problem.contains(says), "{bad}: {problem}");
+        }
+    }
+
+    #[test]
+    fn window_steps_name_a_window_by_its_title() {
+        let steps = parse(
+            r#"[{"wait_for_window": "Accounts"},
+                {"wait_for_window": {"window": "Accounts", "gone": true, "timeout": 3000}},
+                {"close_window": {}},
+                {"close_window": {"window": "Accounts"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(steps[0], Step::WaitForWindow(WaitWindow::new("Accounts")));
+        assert_eq!(steps[1], Step::WaitForWindow(WaitWindow { window: "Accounts".into(), gone: true, timeout: 3000 }));
+        assert_eq!(steps[2], Step::CloseWindow(CloseWindow::default()));
+        assert_eq!(steps[3], Step::CloseWindow(CloseWindow { window: Some("Accounts".into()) }));
+        let said: Vec<String> = steps.iter().map(Step::describe).collect();
+        assert_eq!(
+            said,
+            [
+                r#"wait for window "Accounts""#,
+                r#"wait for window "Accounts" to close"#,
+                "close window",
+                r#"close window "Accounts""#
+            ]
+        );
+        assert!(steps[0].act_form().is_none() && !steps[0].acts());
+        assert_eq!(steps[1].duration(), Duration::from_millis(3000));
+        assert_eq!(steps[2].act_form(), Some("close_window"));
+        assert!(steps[2].acts());
+        let written = serde_json::to_value(&steps).unwrap();
+        assert_eq!(
+            written[0],
+            serde_json::json!({"wait_for_window": {"window": "Accounts", "timeout": UNTIL_TIMEOUT}})
+        );
+        assert_eq!(written[2], serde_json::json!({"close_window": {}}));
+        assert_eq!(parse(&written.to_string()).unwrap(), steps);
+        for (bad, says) in [
+            (r#"[{"wait_for_window": " "}]"#, "say which window"),
+            (r#"[{"wait_for_window": 3}]"#, "wait_for_window takes"),
+            (r#"[{"wait_for_window": {"window": "A", "timeout": 999999}}]"#, "at most"),
+            (r#"[{"close_window": {"window": ""}}]"#, "say which window"),
+            (r#"[{"close_window": {"title": "A"}}]"#, "unknown field"),
         ] {
             let problem = parse(bad).unwrap_err();
             assert!(problem.contains(says), "{bad}: {problem}");

@@ -25,7 +25,7 @@ use gpui_kit::{AnyWindowHandle, App, AppContext as _, AsyncApp};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::steps::{SETTLE, Step};
+use crate::steps::{SETTLE, Step, WaitWindow};
 use crate::tree::{Node, Target, Tree, is_read_ref};
 use crate::wire::{self, ENV_PORT, ENV_TOKEN, ErrorBody, ErrorDetail, FIRST_PORT, Info, LAST_PORT, PROTOCOL};
 
@@ -162,6 +162,8 @@ fn listen(listener: &TcpListener, token: &str, requests: &async_channel::Sender<
 pub(crate) struct Request {
     method: String,
     path: String,
+    /// The window `?window=` names; none for the main window.
+    window: Option<String>,
     body: Vec<u8>,
 }
 
@@ -169,13 +171,14 @@ pub(crate) struct Request {
 fn read(stream: &mut TcpStream, token: &str) -> Result<Request, Reply> {
     let mut reader = BufReader::new(stream);
     let head = read_head(&mut reader)?;
-    let (method, path, headers) = parse_head(&head)?;
+    let (method, target, headers) = parse_head(&head)?;
     let length = check(&headers, token)?;
+    let (path, window) = split_target(&target)?;
     let mut body = vec![0; length];
     reader
         .read_exact(&mut body)
         .map_err(|_| Reply::error(400, "bad_request", "the body is shorter than its length"))?;
-    Ok(Request { method, path, body })
+    Ok(Request { method, path, window, body })
 }
 
 /// The request line and headers, up to the blank line.
@@ -204,12 +207,18 @@ fn parse_head(head: &str) -> Result<(String, String, Headers), Reply> {
     let (Some(method), Some(target), Some(_)) = (request.next(), request.next(), request.next()) else {
         return Err(Reply::error(400, "bad_request", "the request isn't HTTP"));
     };
-    let path = target.split('?').next().unwrap_or_default();
     let headers = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
         .collect();
-    Ok((method.to_owned(), path.to_owned(), headers))
+    Ok((method.to_owned(), target.to_owned(), headers))
+}
+
+/// A request's path, and the window its query names.
+fn split_target(target: &str) -> Result<(String, Option<String>), Reply> {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let window = wire::query_window(query).map_err(bad)?;
+    Ok((path.to_owned(), window))
 }
 
 /// The checks every request goes through, in the protocol's order: `Host`,
@@ -324,14 +333,19 @@ struct Server {
 }
 
 impl Server {
-    async fn answer(&mut self, handle: AnyWindowHandle, request: &Request, cx: &mut AsyncApp) -> Reply {
+    /// Answers a request on the window it names, `main` when it names none.
+    async fn answer(&mut self, main: AnyWindowHandle, request: &Request, cx: &mut AsyncApp) -> Reply {
+        let handle = match named(main, request.window.as_deref(), cx) {
+            Ok(handle) => handle,
+            Err(reply) => return reply,
+        };
         let result = match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/info") => info(handle, cx).map(|info| Reply::json(&info)),
-            ("GET", "/tree") => self.tree(handle, cx).await,
+            ("GET", "/tree") => self.tree(main, handle, cx).await,
             ("GET", "/shot") => shot(handle, cx).await,
             ("GET", "/idle") => idle(handle, cx).await,
             ("POST", "/act") => self.act(handle, &request.body, cx).await,
-            ("POST", "/wait") => self.wait(handle, &request.body, cx).await,
+            ("POST", "/wait") => self.wait(main, handle, &request.body, cx).await,
             (method, path) => Err(Reply::error(404, "no_endpoint", format!("there's no {method} {path}"))),
         };
         result.unwrap_or_else(|reply| reply)
@@ -351,11 +365,17 @@ impl Server {
         Ok((tree, self.rev))
     }
 
-    async fn tree(&mut self, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Reply, Reply> {
+    async fn tree(
+        &mut self,
+        main: AnyWindowHandle,
+        handle: AnyWindowHandle,
+        cx: &mut AsyncApp,
+    ) -> Result<Reply, Reply> {
         let (tree, rev) = self.read(handle, cx).await?;
         self.served = rev;
         let window = window(handle, cx)?;
-        Ok(Reply::json(&json!({ "rev": rev, "window": window, "nodes": tree.nodes })))
+        let windows: Vec<_> = crate::drive::open_windows(main, cx).into_iter().map(|(_, open)| open).collect();
+        Ok(Reply::json(&json!({ "rev": rev, "window": window, "nodes": tree.nodes, "windows": windows })))
     }
 
     async fn act(&mut self, handle: AnyWindowHandle, body: &[u8], cx: &mut AsyncApp) -> Result<Reply, Reply> {
@@ -364,6 +384,15 @@ impl Server {
         let step = act_step(&value)?;
         if let Step::Menus(_) = step {
             return crate::drive::menu_bar().map(|bar| Reply::json(&json!({ "menus": bar }))).map_err(failed);
+        }
+        if let Step::CloseWindow(close) = &step {
+            let closing = match &close.window {
+                Some(name) => named(handle, Some(name), cx)?,
+                None => handle,
+            };
+            crate::drive::close_window(closing, None, cx).map_err(internal)?;
+            cx.background_executor().timer(SETTLE).await;
+            return Ok(Reply::json(&json!({})));
         }
         let target = match &step {
             Step::Press(target) | Step::Focus(target) | Step::Clear(target) => Some(target),
@@ -437,11 +466,28 @@ impl Server {
         }
     }
 
-    async fn wait(&mut self, handle: AnyWindowHandle, body: &[u8], cx: &mut AsyncApp) -> Result<Reply, Reply> {
+    async fn wait(
+        &mut self,
+        main: AnyWindowHandle,
+        handle: AnyWindowHandle,
+        body: &[u8],
+        cx: &mut AsyncApp,
+    ) -> Result<Reply, Reply> {
         let wait: Wait = serde_json::from_slice(body).map_err(|error| bad(error.to_string()))?;
         let timeout = wait.timeout.unwrap_or(WAIT_TIMEOUT);
         if timeout > MAX_WAIT_TIMEOUT {
             return Err(bad(format!("timeout is {timeout} ms; at most {MAX_WAIT_TIMEOUT}")));
+        }
+        if let Some(name) = &wait.window {
+            if wait.node.is_some() || wait.changed.is_some() || wait.idle {
+                return Err(bad("give node, changed, idle or window, one of them"));
+            }
+            let for_window = WaitWindow { window: name.clone(), gone: wait.gone, timeout };
+            Step::WaitForWindow(for_window.clone()).check().map_err(bad)?;
+            return match crate::drive::wait_for_window(main, &for_window, cx).await {
+                Ok(()) => Ok(Reply::json(&json!({}))),
+                Err(problem) => Err(Reply::error(408, "timeout", problem)),
+            };
         }
         match (&wait.node, wait.changed, wait.idle) {
             (Some(Target::Select(_)), _, _) => return Err(bad(SELECTOR)),
@@ -452,7 +498,7 @@ impl Server {
                     Err(busy) => Err(Reply::error(408, "timeout", crate::idle::still_busy(&busy, timeout))),
                 };
             }
-            _ => return Err(bad("give node, changed or idle, one of them")),
+            _ => return Err(bad("give node, changed, idle or window, one of them")),
         }
         let start = Instant::now();
         loop {
@@ -495,8 +541,34 @@ struct Wait {
     changed: Option<u64>,
     #[serde(default)]
     idle: bool,
+    /// A window's title or id, to wait until it's open (or with `gone`,
+    /// closed).
+    #[serde(default)]
+    window: Option<String>,
     #[serde(default)]
     timeout: Option<u64>,
+}
+
+/// The window a request names, `main` when it names none, made the key
+/// window when Slate keeps one (`mac::make_key`), so focus and keys follow
+/// the window the test is in.
+fn named(main: AnyWindowHandle, name: Option<&str>, cx: &mut AsyncApp) -> Result<AnyWindowHandle, Reply> {
+    let handle = match name {
+        None => main,
+        Some(name) => match crate::drive::find_window(main, name, cx) {
+            Ok(Some(handle)) => handle,
+            Ok(None) => {
+                let open = crate::drive::describe_windows(main, cx);
+                return Err(Reply::error(404, "no_window", format!("no window is {name:?}: {open}")));
+            }
+            Err(problem) => return Err(Reply::error(409, "ambiguous", problem)),
+        },
+    };
+    #[cfg(target_os = "macos")]
+    if let Err(problem) = cx.update_window(handle, |_, window, _| crate::mac::follow_key(window)).unwrap_or(Ok(())) {
+        eprintln!("slate: couldn't make the window key: {problem}");
+    }
+    Ok(handle)
 }
 
 const SELECTOR: &str = "a selector never comes to the server: read GET /tree, pick the node and send its ref";
@@ -535,13 +607,14 @@ fn endpoint(key: &str) -> Option<&'static str> {
         "expect" | "tree" => "use GET /tree",
         "shot" | "compare" => "use GET /shot",
         "accessibility" => "use GET /tree and GET /shot, as slate doctor accessibility does",
+        "wait_for_window" => "use POST /wait with window",
         _ => return None,
     })
 }
 
 /// The act forms a GPUI app does, by their key: every step but the six
 /// that have their own endpoint.
-const ACTS: [&str; 21] = [
+const ACTS: [&str; 22] = [
     "key",
     "type",
     "click",
@@ -563,6 +636,7 @@ const ACTS: [&str; 21] = [
     "press_at",
     "move_to",
     "release",
+    "close_window",
 ];
 
 fn has_selector(value: &Value) -> bool {
@@ -663,6 +737,7 @@ fn info(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Info, Reply> {
         window: window(handle, cx)?,
         act: ACTS.map(String::from).to_vec(),
         idle: true,
+        windows: true,
         look: crate::apply::report(),
     })
 }
@@ -837,12 +912,39 @@ mod tests {
         let raw = "POST /act?x=1 HTTP/1.1\r\nHost: 127.0.0.1:7528\r\nContent-Length: 2\r\n\r\n{}";
         let mut reader = BufReader::new(raw.as_bytes());
         let head = read_head(&mut reader).unwrap();
-        let (method, path, headers) = parse_head(&head).unwrap();
-        assert_eq!((method.as_str(), path.as_str()), ("POST", "/act"));
+        let (method, target, headers) = parse_head(&head).unwrap();
+        let (path, window) = split_target(&target).unwrap();
+        assert_eq!((method.as_str(), path.as_str(), window), ("POST", "/act", None));
         assert!(headers.contains(&("content-length".into(), "2".into())));
         let mut rest = String::new();
         reader.read_to_string(&mut rest).unwrap();
         assert_eq!(rest, "{}");
+    }
+
+    #[test]
+    fn reads_the_window_a_request_names() {
+        let (path, window) = split_target("/tree?window=Accounts%20%26%20Sync").unwrap();
+        assert_eq!((path.as_str(), window.as_deref()), ("/tree", Some("Accounts & Sync")));
+        let (path, window) = split_target("/shot").unwrap();
+        assert_eq!((path.as_str(), window), ("/shot", None));
+        let reply = split_target("/tree?window=").unwrap_err();
+        assert_eq!(code(&reply), (400, "bad_request".into()));
+    }
+
+    #[test]
+    fn a_wait_for_a_window_reads_from_its_body() {
+        let wait: Wait = serde_json::from_str(r#"{"window": "Accounts", "gone": true, "timeout": 3000}"#).unwrap();
+        assert_eq!(wait.window.as_deref(), Some("Accounts"));
+        assert!(wait.gone && wait.node.is_none());
+    }
+
+    #[test]
+    fn closes_a_window_as_an_act_form() {
+        assert_eq!(act_step(&json!({ "close_window": {} })).unwrap(), Step::CloseWindow(Default::default()));
+        let step = act_step(&json!({ "close_window": { "window": "Accounts" } })).unwrap();
+        assert_eq!(step, Step::CloseWindow(crate::steps::CloseWindow { window: Some("Accounts".into()) }));
+        let reply = act_step(&json!({ "wait_for_window": "Accounts" })).unwrap_err();
+        assert!(String::from_utf8_lossy(&reply.body).contains("POST /wait"));
     }
 
     #[test]
