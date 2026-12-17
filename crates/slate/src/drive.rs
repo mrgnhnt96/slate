@@ -293,6 +293,12 @@ pub(crate) fn dispatch(handle: AnyWindowHandle, event: PlatformInput, cx: &mut A
         return Ok(());
     }
     cx.update_window(handle, |_, window, cx| {
+        // Under `slate record` it's recorded first, and an option-click,
+        // which adds a check, never reaches the app.
+        #[cfg(target_os = "macos")]
+        if crate::record::takes(window, &event) {
+            return;
+        }
         window.dispatch_event(event, cx);
     })
     .map_err(|error| format!("the window is gone: {error}"))
@@ -427,7 +433,7 @@ pub(crate) const NO_TREE: &str = "Slate reads the accessibility tree on macOS on
 /// The tree as macOS reads it, with GPUI's record of it added, then the web
 /// views' pages, which GPUI's record doesn't pair with.
 #[cfg(target_os = "macos")]
-fn accessibility(window: &Window, pages: &[crate::page::Page]) -> Result<crate::mac::Accessibility, String> {
+pub(crate) fn accessibility(window: &Window, pages: &[crate::page::Page]) -> Result<crate::mac::Accessibility, String> {
     let mut accessibility = crate::mac::accessibility(window)?;
     if let Some(record) = window.debug_a11y_tree_json() {
         accessibility.tree.add_gpui_record(&record);
@@ -576,7 +582,7 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
                     PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }),
                 ] {
                     #[cfg(target_os = "macos")]
-                    if crate::pick::takes(handle, &event) {
+                    if crate::pick::takes(handle, &event) || crate::record::takes(window, &event) {
                         continue;
                     }
                     window.dispatch_event(event, cx);

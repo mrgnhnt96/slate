@@ -21,6 +21,7 @@ mod look;
 mod pick;
 mod procs;
 mod record;
+mod record_test;
 mod remote;
 mod report;
 mod rerun;
@@ -129,6 +130,14 @@ enum Command {
     ///
     /// Example: slate pick -- target/debug/my-app
     Pick(pick::PickArgs),
+    /// Launch a GPUI app shown, with pick's overlay, and write what's done
+    /// in it as a test in a .slate file: each click, run of typing, key,
+    /// scroll and drag a line naming the node it was on, and an
+    /// option-click a check of what the node shows or its state. The file
+    /// is rewritten as each line comes; quit the app to stop.
+    ///
+    /// Example: slate record tests/sign-in.slate -- target/debug/my-app
+    Record(record_test::RecordArgs),
     /// Named environments, [env.<name>] in slate.toml.
     Env {
         #[command(subcommand)]
@@ -468,6 +477,7 @@ fn main() -> ExitCode {
         Command::Act(args) => remote::act_command(&args).map(|()| Code::Pass),
         Command::Shot(args) => remote::shot_command(&args).map(|()| Code::Pass),
         Command::Pick(args) => done(pick::run(&args)),
+        Command::Record(args) => done(record_test::run(&args)),
         Command::Env { command: EnvCommand::Up(args) } => env::permissions::up_command(&args).map(|()| Code::Pass),
         Command::Doctor { command: DoctorCommand::Ids(args) } => doctor::ids(&args),
         Command::Doctor { command: DoctorCommand::Accessibility(args) } => doctor::accessibility(&args),

@@ -656,6 +656,12 @@ impl Node {
         scrolls(self)
     }
 
+    /// Whether it's a list, table, grid or tree, which shows its rows only
+    /// inside its own frame, and which a scroll over its rows moves.
+    pub fn holds_rows(&self) -> bool {
+        holds_rows(self)
+    }
+
     /// The node's state: `None` where the app doesn't give the node it.
     /// `disabled` and `focused` are on every node.
     pub fn state(&self, state: NodeState) -> Option<bool> {

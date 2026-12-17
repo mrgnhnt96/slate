@@ -90,9 +90,11 @@ pub fn attach(window: &mut Window, cx: &mut App) {
     }
     let serving = main && crate::server::start(window.window_handle(), cx);
     if !config.enabled {
-        // `slate pick` runs the app shown, with its overlay.
+        // `slate pick` and `slate record` run the app shown, with the
+        // overlay.
         #[cfg(target_os = "macos")]
-        if main && crate::pick::enabled() {
+        if main && (crate::pick::enabled() || crate::record::enabled()) {
+            crate::record::start(window, cx);
             crate::pick::start(window, cx);
         }
         return;

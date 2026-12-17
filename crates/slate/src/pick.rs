@@ -15,6 +15,9 @@
 //! main window ([`crate::mac::watch_clicks`]), and the ones Slate plays into
 //! the window (`slate act`) through [`takes`], which `drive` asks before it
 //! hands an event to GPUI.
+//!
+//! `slate record` shows the same overlay, but clicks go to the app, to be
+//! recorded ([`crate::record`]), and the panel says the last line recorded.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -88,7 +91,7 @@ pub(crate) fn start(window: &Window, cx: &mut App) {
 /// takes instead of the app: Slate plays it, so it's counted here. An
 /// option-click goes to the app.
 pub(crate) fn takes(handle: AnyWindowHandle, event: &PlatformInput) -> bool {
-    if overlay().is_none() || MAIN.with(Cell::get) != Some(handle) {
+    if overlay().is_none() || MAIN.with(Cell::get) != Some(handle) || crate::record::enabled() {
         return false;
     }
     let ours = |button: MouseButton, modifiers: &Modifiers| button == MouseButton::Left && !modifiers.alt;
@@ -121,6 +124,9 @@ struct Overlay {
     picked: Option<Picked>,
     /// The selector it last copied, and when.
     copied: Option<(String, Instant)>,
+    /// Under `slate record`: the last line recorded, or None before the
+    /// first.
+    recording: Option<Option<String>>,
 }
 
 async fn run(main: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
@@ -155,9 +161,14 @@ async fn run(main: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
     };
     let (over, main_panel) = panels(cx).ok_or("the overlay or the window has no NSWindow")?;
     mac::lay_over(over, main_panel);
-    mac::watch_clicks(main_panel);
+    let recording = crate::record::enabled();
+    if !recording {
+        mac::watch_clicks(main_panel);
+    }
     OVERLAY.with(|cell| cell.set(Some(overlay_handle)));
-    eprintln!("slate: picking: point at a control; a click copies its selector, an option-click uses the app");
+    if !recording {
+        eprintln!("slate: picking: point at a control; a click copies its selector, an option-click uses the app");
+    }
 
     let mut last: Option<(f32, f32)> = None;
     let mut read_at = Instant::now();
@@ -177,8 +188,10 @@ async fn run(main: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
         }) else {
             continue;
         };
-        let clicked = mac::take_pick_click() | take_played();
-        if !clicked && last == Some(pointer) && read_at.elapsed() < REREAD {
+        let clicked = !recording && (mac::take_pick_click() | take_played());
+        let recorded = recording.then(crate::record::last_line);
+        let line_changed = overlay.read_with(cx, |view, _| view.recording != recorded).unwrap_or(false);
+        if !clicked && !line_changed && last == Some(pointer) && read_at.elapsed() < REREAD {
             continue;
         }
         last = Some(pointer);
@@ -211,9 +224,10 @@ async fn run(main: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
                     at.elapsed() < COPIED_FOR && picked.as_ref().is_some_and(|picked| &picked.selector == selector)
                 }),
             };
-            if view.picked != picked || view.copied != copied {
+            if view.picked != picked || view.copied != copied || view.recording != recorded {
                 view.picked = picked;
                 view.copied = copied;
+                view.recording = recorded;
                 cx.notify();
             }
         });
@@ -253,9 +267,11 @@ impl Render for Overlay {
         };
         let frame = picked.frame;
         let (x, y) = panel_at(&frame, size);
-        let hint = match &self.copied {
-            Some((selector, _)) => format!("Copied {selector}"),
-            None => "Click copies the selector \u{b7} \u{2325}-click uses the app".to_owned(),
+        let hint = match (&self.recording, &self.copied) {
+            (Some(Some(line)), _) => format!("Recorded {line}"),
+            (Some(None), _) => "Recording \u{b7} \u{2325}-click adds a check".to_owned(),
+            (None, Some((selector, _))) => format!("Copied {selector}"),
+            (None, None) => "Click copies the selector \u{b7} \u{2325}-click uses the app".to_owned(),
         };
         let outline = div()
             .id("slate-pick-outline")
