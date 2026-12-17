@@ -76,6 +76,8 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 
 `slate steps` prints every step and every `.slate` line, from the same list the test language reads: its syntax, an example and where it runs (`gpui`, `flutter-android`, `flutter-ios`, and `os` for [touches the OS sends](#touches-the-os-sends)). Words narrow it to the steps with all of them in, `slate steps long press`, and `--json` prints them as a list for an agent. `slate help --json` gives every command, its arguments and its subcommands as one JSON object, and `slate help drive --json` one command's. A test fails when a step in these tables or the `.slate` ones below is missing from the list.
 
+`slate explain <name>` says what a name means: an exit code (`slate explain 3`), a server error code (`no_node`), a report status, a `slate.toml` key (`app.reuse`), an `[env.<name>]` key, a permission and its states, a need or a step; words list the names with all of them in, and `--json` prints them. `slate skill` prints a guide for an agent, built into the binary so it matches the slate that prints it: the loop from finding the app to a passing run, then a page a topic (`slate skill tests`, `slate skill run`); `--path` writes it as files an agent loads skills from. `slate capabilities` lists what slate can do, grouped, with the commands that do it. `slate init-agents` writes a block into the project's `AGENTS.md` and `CLAUDE.md` that points agents at these; `--print` prints it instead.
+
 After each step Slate draws a frame, so the next click lands on what the window shows now. Before that it waits for the app to [settle](#settle-after-every-step) after a step that acts, up to 2 s, and 50 ms after any other step.
 
 #### Places
