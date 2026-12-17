@@ -23,6 +23,8 @@
 # It also drives it with crates/slate/examples/hello.popout.json, which opens
 # a popout with a button and a second one with cmd-n, both with GPUI's
 # default options (shown, with the focus) and no Slate call.
+# And with crates/slate/examples/hello.windows.slate, which checks, shoots
+# and closes the popout from an `in window` block.
 # While each run goes, it asks System Events for the frontmost app every
 # 100 ms and fails if the example ever becomes frontmost (it reports any other
 # change, which comes from some other app), and it checks with CGWindowList,
@@ -182,6 +184,14 @@ fi
 echo "a popout opened by a button and one opened by a key stay hidden, and the app stays behind:"
 watched drive-popout --windows 3 target/release/slate drive --steps crates/slate/examples/hello.popout.json \
   --out "$out/drive-popout" --size 800x500 --wait 0 -- "$out/render/hello"
+
+echo "a test checks, shoots and closes the popout in its own window, and both stay hidden:"
+watched drive-windows --windows 2 target/release/slate drive --steps crates/slate/examples/hello.windows.slate \
+  --out "$out/drive-windows" --size 800x500 --wait 0 -- "$out/render/hello"
+if [ ! -s "$out/drive-windows/popout.png" ] || [ ! -s "$out/drive-windows/main.png" ]; then
+  echo "FAIL: drive-windows didn't save the popout's and the main window's shots" >&2
+  exit 1
+fi
 
 echo "drive the node actions (hover, clicks, long press, values, dropdown, drags, file drop, scrolls):"
 watched drive-actions target/release/slate drive --steps crates/slate/examples/hello.actions.json \

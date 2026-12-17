@@ -10,7 +10,7 @@ test "drive a popout" @windows {
   in window "hello popout" {
     expect #popped-out is visible
     expect count(#popout) == 0
-    tree "popout"
+    tree "popout-tree"
     shot "popout"
     close window
   }
