@@ -22,6 +22,7 @@ mod procs;
 mod record;
 mod remote;
 mod report;
+mod rerun;
 mod run;
 mod shoot;
 mod tell;
@@ -381,6 +382,14 @@ pub struct DriveArgs {
     /// app's server.
     #[arg(long, value_name = "FILE:LINE", value_parser = debug::Breakpoint::parse)]
     pub break_at: Vec<debug::Breakpoint>,
+    /// Run again each time a test file, a file it imports or slate.toml is saved, until stopped. slate.toml's
+    /// app stays up between runs (--fresh launches it for each).
+    #[arg(long, conflicts_with = "break_at")]
+    pub watch: bool,
+    /// Play only the tests <out>/report.json says failed in the last run there, each row by its name. With
+    /// --watch, everything runs again once none fail.
+    #[arg(long)]
+    pub failed: bool,
     /// Play only the tests with any of these tags (@smoke in a .slate file): --tags smoke,inbox, or give it
     /// again.
     #[arg(long = "tags", visible_alias = "tag", value_name = "TAG", value_parser = tag, value_delimiter = ',')]
@@ -436,6 +445,7 @@ fn main() -> ExitCode {
     let done = |result: Result<(), String>| result.map(|()| Code::Pass).map_err(Exit::connect);
     let result = match cli.command {
         Command::Shoot(args) => done(shoot::run(&args)),
+        Command::Drive(args) if args.watch => rerun::watch(&args),
         Command::Drive(args) => run::drive(&args),
         Command::Check(args) => run::check(&args.files),
         Command::Connect(args) => done(connect::run(&args)),

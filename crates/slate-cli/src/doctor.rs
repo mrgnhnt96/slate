@@ -369,6 +369,8 @@ fn drive_args(args: &DoctorArgs, thrown_away: &Path) -> DriveArgs {
         update_baselines: false,
         seed: None,
         break_at: Vec::new(),
+        watch: false,
+        failed: false,
         tag: args.tag.clone(),
         skip_tag: args.skip_tag.clone(),
         test: args.test.clone(),
