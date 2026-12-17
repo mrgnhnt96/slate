@@ -167,6 +167,14 @@ After those:
 - An unknown field in a request body gets `400 bad_request` naming the field, so a client newer than the server learns that the server can't do what it asked rather than having part of it ignored.
 - A client ignores fields in a response that it doesn't know.
 
+### Windows
+
+Every endpoint takes the window it's about as `?window=<title or id>`, percent-encoded: `GET /tree?window=Accounts`, `POST /act?window=My%20Accounts`. Without it a request is about the app's main window, the one it attached to. The name is a window's id from the [tree's `windows`](#get-tree) or its exact title, the id tried first. A name no open window has gets `404 no_window`, and a title two windows share gets `409 ambiguous`; both messages list the open windows with their ids. The tree, shot, acts and waits of a request are all of the window it names, and a GPUI app makes that window the key window while it's hidden, so keys and focus go to it.
+
+Only a server whose [`GET /info`](#get-info) says `"windows": true` names windows: a GPUI app built with this `slate`. `slate_flutter` drives the one view it's in.
+
+`rev` counts across windows, so a `ref` read in one window is stale in another: read the tree of the window you act in.
+
 The protocol has no TLS. The bytes stay on the device's loopback, the Mac's loopback, or inside `adb`'s and usbmux's own connections over the cable.
 
 ## Nodes
@@ -310,6 +318,7 @@ A Flutter app's release build on an iPhone answers:
 | `window` | Where the app's view starts on the screen (`x`, `y`) and its size (`width`, `height`), in points, and its pixels per point (`scale`). A point in the view is device pixel `(x + px) * scale` across and `(y + py) * scale` down, which is how `slate` [touches it through the OS](#touches-the-os-sends). A Flutter app asks its platform for its `FlutterView`'s place on the screen, and says `0, 0` when it can't; a GPUI app always says `0, 0`. A server that leaves out `x` and `y` means `0`. |
 | `act` | The [`POST /act`](#post-act) forms this server does, by their key. `scroll` is the wheel turn at a point and `scroll_node` the node form. A form not listed gets `501 unsupported`. |
 | `idle` | `true` when the server says when the app is idle: it answers [`GET /idle`](#get-idle) and `POST /wait` with `idle`. A server that leaves it out doesn't, and answers those with `404 no_endpoint` and `400 bad_request`. A GPUI app built with this `slate` and a Flutter app with this `slate_flutter` say `true`. |
+| `windows` | `true` when the server takes [`?window=`](#windows) on every endpoint, lists `windows` in `GET /tree`, does `close_window` and waits for a window with `POST /wait`. A server that leaves it out drives one window. |
 | `look` | The [time and look](time-and-look.md) the app takes and what it applied: `takes`, the settings it can take, and `set`, each one this launch gave it and it applied, by key, with `text_size` a number and the rest strings. `{"takes": ["time", "zone", "appearance", "accent"], "set": {"time": "2026-03-14T09:26:00", "appearance": "dark"}}`. Left out by a server that doesn't take them, or before the app's window is attached. `shot.json` and the drive file of an app without a server carry the same `look`. |
 
 ## `GET /tree`
@@ -346,9 +355,15 @@ A window with one button answers:
         }
       ]
     }
+  ],
+  "windows": [
+    { "id": 1, "title": "Inbox", "main": true, "width": 393.0, "height": 852.0 },
+    { "id": 3, "title": "Accounts", "width": 480.0, "height": 360.0 }
   ]
 }
 ```
+
+`windows` lists the app's open windows by id, with their title and size in points; `main` marks the main window. It's there on a server whose [`GET /info`](#get-info) says `"windows": true`, and `window` and `nodes` are those of the window the request [names](#windows).
 
 `rev` goes up by at least one whenever the tree changes, and a [`POST /wait`](#post-wait) can wait for it to change. Each [node](#nodes) is as described there. The server reads the tree as it is when the request arrives and doesn't wait for anything to load.
 
@@ -401,6 +416,7 @@ These are the steps a steps file has today, with the same JSON and meaning as in
 | `{"menu": "View > Hide Sidebar"}` | Yes | No |
 | `{"menus": "name"}` | Yes | No |
 | `{"resize": "1024x700"}` | Yes | No |
+| `{"close_window": {}}`, `{"close_window": {"window": "Accounts"}}` | Yes: closes the window the request [names](#windows), or the one the body names by its title or id. Answers `{}` | No |
 
 A form the server doesn't do gets `501 unsupported`, and [`GET /info`](#get-info) lists the ones it does. The steps `wait`, `until`, `expect`, `shot`, `tree` and `accessibility` aren't act forms; [How `slate drive` uses it](#how-slate-drive-uses-it) says what takes their place. Sending one gets `400 bad_request`, naming the endpoint to use.
 
@@ -424,8 +440,10 @@ Waits on the server until a node shows up, goes away, the tree changes or the ap
 | `{"node": <target>, "gone": true}` | No node matches the target. Answers `{}`. |
 | `{"changed": 12}` | The tree's `rev` is no longer `12`. Answers `{"rev": 13}`. |
 | `{"idle": true}` | [`GET /idle`](#get-idle) would say `"idle": true`. Answers `{}`. Only on a server whose `GET /info` says `"idle": true`. |
+| `{"window": "Accounts"}` | A window with that title or id is open. Answers `{}`. Only on a server whose `GET /info` says `"windows": true`. |
+| `{"window": "Accounts", "gone": true}` | No window has that title or id. Answers `{}`. |
 
-The node and tree forms draw a frame before each look. Each form takes an optional `"timeout"` in milliseconds, `5000` when it's left out and at most `120000`. When it runs out the answer is `408 timeout`, with the message `no node is "results" after 5000 ms` for a node, and for `idle` what was still busy at the last look: `still busy after 5000 ms: an animation is running; the app is loading the inbox`. A GPUI app looks again every 50 ms; each look takes about 40 ms more, so a wait for idle can answer up to one look after its timeout. A Flutter app looks again every 50 ms too, and its looks take no time.
+The node and tree forms draw a frame before each look. Each form takes an optional `"timeout"` in milliseconds, `5000` when it's left out and at most `120000`. When it runs out the answer is `408 timeout`, with the message `no node is "results" after 5000 ms` for a node, `window "Accounts" is not open after 5000 ms: the open windows are "Inbox" (1, main)` for a window, and for `idle` what was still busy at the last look: `still busy after 5000 ms: an animation is running; the app is loading the inbox`. A GPUI app looks again every 50 ms; each look takes about 40 ms more, so a wait for idle can answer up to one look after its timeout. A Flutter app looks again every 50 ms too, and its looks take no time.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -589,8 +607,9 @@ Every error is a JSON body with an HTTP status:
 | 403 | `forbidden` | The `Host` isn't loopback, or the request has an `Origin`. | Request `127.0.0.1` without an `Origin` header. |
 | 404 | `no_endpoint` | No such path, or the wrong method for it. | Use an endpoint on this page. |
 | 404 | `no_node` | The target matches no node. | Wait for it with [`POST /wait`](#post-wait), or check the tree. |
+| 404 | `no_window` | No open window has the title or id [`?window=`](#windows) or a `close_window` names. The message lists the open windows. | Wait for it with `POST /wait` and `window`, or name one the message lists. |
 | 408 | `timeout` | A wait ran out, or a permission's prompt wasn't answered in time. | Wait longer, check the target, or answer the prompt. |
-| 409 | `ambiguous` | The target matches several nodes. The message lists them. | Add a role, label or id, or send a `ref`. |
+| 409 | `ambiguous` | The target matches several nodes, or a window's title is several windows'. The message lists them. | Add a role, label or id, or send a `ref`; name the window by its id. |
 | 409 | `stale` | The `ref` is from an older tree and the server can't vouch for it. | Read the tree and pick again. |
 | 413 | `too_large` | The body is over 1 MiB. | Send less. |
 | 422 | `no_action` | The node doesn't have that action. | Check its `actions`. A click at its middle may work where a press doesn't. |
@@ -610,8 +629,11 @@ Steps files stay as they are. `slate drive` launches the app with a token, a por
 | `scroll`, over a node or `until` one shows, to a server that lists `scroll_node` but not `scroll` | `POST /act` with `{"scroll": {"node": {"ref": …}, "direction": …}}` a page at a time, reading `GET /tree` before each page and waiting on `{"changed": <rev>}` until the page stops moving. `ticks` are that many pages, `dx` and `dy` the nearest whole number of the node's pages (at least one), and `to` an edge pages until the node loses that scroll action. An `until` pages toward its node, back the other way once it can't go further, and sends `{"show": {"ref": …}}` once the node is in the tree but out of view. A scroll at a point is an error before anything plays |
 | `menus` | `POST /act`; `slate` saves the answer's `menus` as `<out>/<name>.json` |
 | `until` | `POST /wait` with its `node` and `timeout`. One with a selector or a [condition](../README.md#checks) reads `GET /tree` and checks it on the computer, then sends `{"changed": <rev>}` (at most 250 ms) and reads again, until it holds or the step's `timeout` runs out |
-| `idle` | `POST /wait` with `{"idle": true, "timeout": …}`. On a server whose `GET /info` doesn't say `"idle": true`, the step is an error before anything plays |
+| `idle` | `POST /wait` with `{"idle": true, "timeout": …}`. On a server whose `GET /info` doesn't say `"idle": true`, the step is an error before anything plays. So are `wait_for_window`, `close_window` and `in_window` on one that doesn't say `"windows": true` |
 | `expect` | `GET /tree`, checked on the computer |
+| `wait_for_window` | `POST /wait` with `{"window": …, "gone": …, "timeout": …}`, about the main window |
+| `close_window` | `POST /act`: with no `window`, to the window the block it's in names |
+| `in_window` | Not a request: its `steps` go with [`?window=`](#windows) naming its `window`, so their tree, shots, compares and selectors are that window's |
 | `wait` | Nothing: `slate` sleeps |
 | `shot` | `GET /shot`; `slate` saves it as `<out>/<name>.png`, scaled to points |
 | `tree` | `GET /tree`; `slate` saves its `nodes` as `<out>/<name>.json`, without `rev` and `window` |
