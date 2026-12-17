@@ -1,0 +1,20 @@
+// Drives the hello example's popout beside its main window: opens it,
+// reads and shoots it, closes it, and goes on in the main window.
+//
+//   slate drive --steps crates/slate/examples/hello.windows.slate --size 800x500 -- target/release/examples/hello
+
+test "drive a popout" @windows {
+  wait for label "Built in render" within 3s
+  tap #popout
+  wait for window "hello popout" within 3s
+  in window "hello popout" {
+    expect #popped-out is visible
+    expect count(#popout) == 0
+    tree "popout"
+    shot "popout"
+    close window
+  }
+  wait for window "hello popout" to close within 3s
+  expect #popout is visible
+  shot "main"
+}
