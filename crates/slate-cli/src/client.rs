@@ -30,6 +30,9 @@ pub struct Client {
     /// Whether a `press_at` holds the app's button down, until a `release`:
     /// shared by the client's copies, which all talk to the one app.
     held: Arc<AtomicBool>,
+    /// The window every request names, `?window=`; none for the app's main
+    /// window.
+    window: Option<String>,
 }
 
 /// Why a request didn't get the answer it wanted.
@@ -94,12 +97,37 @@ impl Client {
             token: token.to_owned(),
             touch: None,
             held: Arc::default(),
+            window: None,
         }
     }
 
     /// The same client, with the OS's touches for its device.
     pub fn with_touch(self, touch: Arc<dyn Touch>) -> Self {
         Self { touch: Some(touch), ..self }
+    }
+
+    /// The same client, its requests on the window with that title or id
+    /// (`docs/protocol.md#windows`): its tree, shots, acts and waits.
+    pub fn in_window(&self, window: &str) -> Self {
+        Self { window: Some(window.to_owned()), ..self.clone() }
+    }
+
+    /// The same client, its requests on the app's main window.
+    pub fn in_main(&self) -> Self {
+        Self { window: None, ..self.clone() }
+    }
+
+    /// The window the client's requests name, if they name one.
+    pub fn window(&self) -> Option<&str> {
+        self.window.as_deref()
+    }
+
+    /// The request's URL, naming the client's window.
+    fn url(&self, path: &str) -> String {
+        match &self.window {
+            Some(window) => format!("{}{path}{}", self.base, slate::wire::window_query(window)),
+            None => format!("{}{path}", self.base),
+        }
     }
 
     /// The OS's touches for the app's device: a phone connection has them.
@@ -168,7 +196,7 @@ impl Client {
     fn get(&self, path: &str) -> Result<ureq::http::Response<ureq::Body>, Failure> {
         let answer = self
             .agent
-            .get(format!("{}{path}", self.base))
+            .get(self.url(path))
             .header("Authorization", format!("Bearer {}", self.token))
             .call()
             .map_err(|error| self.unreachable(path, error))?;
@@ -178,7 +206,7 @@ impl Client {
     fn post(&self, path: &str, body: &Value, timeout: Duration) -> Result<ureq::http::Response<ureq::Body>, Failure> {
         let answer = self
             .agent
-            .post(format!("{}{path}", self.base))
+            .post(self.url(path))
             .config()
             .timeout_global(Some(timeout))
             .build()
@@ -190,7 +218,7 @@ impl Client {
     }
 
     fn unreachable(&self, path: &str, error: ureq::Error) -> Failure {
-        Failure::Unreachable(format!("no answer from {}{path}: {error}", self.base))
+        Failure::Unreachable(format!("no answer from {}: {error}", self.url(path)))
     }
 }
 
@@ -281,5 +309,30 @@ mod tests {
         });
         let png = Client::new(fake.port, "tok").shot().unwrap();
         assert_eq!((png.bytes, png.scale), (vec![1, 2, 3], Some(3.)));
+    }
+
+    #[test]
+    fn a_client_in_a_window_names_it_on_every_request() {
+        let fake = Fake::start(|request| match request.method.as_str() {
+            "GET" => Reply::json(200, crate::fake::tree()),
+            _ => Reply::json(200, json!({})),
+        });
+        let main = Client::new(fake.port, "tok");
+        let accounts = main.in_window("My Accounts");
+        assert_eq!((main.window(), accounts.window()), (None, Some("My Accounts")));
+        accounts.tree().unwrap();
+        accounts.act(&json!({"press": "add"})).unwrap();
+        accounts.wait(&json!({"idle": true})).unwrap();
+        main.tree().unwrap();
+        let lines: Vec<String> = fake.requests().iter().map(|request| request.line()).collect();
+        assert_eq!(
+            lines,
+            [
+                "GET /tree?window=My%20Accounts",
+                "POST /act?window=My%20Accounts",
+                "POST /wait?window=My%20Accounts",
+                "GET /tree"
+            ]
+        );
     }
 }
