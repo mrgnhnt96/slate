@@ -7,7 +7,9 @@
 #     (Android .apk .aab .apks .zip .tar.gz; simulator .app .ipa, an iPhone
 #     .ipa converted, .zip .tar.gz; Mac .app .dmg .zip .tar.gz, and [app]
 #     path). An unchanged download is reused with a HEAD and no GET; with
-#     the server killed the cached copy is used, with its warning.
+#     the server killed the cached copy is used, with its warning. A real
+#     https release asset is fetched pinned by its SHA-256, kept when
+#     unchanged, and refused when the pin doesn't match.
 #   - slate env check passes the slate.toml above and exits 2 on a broken one.
 #   - seeding: a seed folder on the instances' volume is cloned copy-on-write
 #     (the disk's free space barely moves; a plain copy takes the seed's
@@ -288,6 +290,17 @@ for file in $(ls "$out/serve"); do
   printf '%-14s %s GET, %s HEAD\n' "$file" "$(gets "$file")" "$heads"
   expect "$file was downloaded once" test "$(gets "$file")" -le 1
 done
+
+section "https: a release asset pinned by its SHA-256"
+release="https://github.com/google/bundletool/releases/download/$bundletool_version/bundletool-all-$bundletool_version.jar"
+check 0 "bundletool-all-$bundletool_version.jar" "$slate" build fetch "$release#sha256=$bundletool_sha256"
+cached="$(tail -1 <<<"$last")"
+expect "the cache records its SHA-256" \
+  jq -e --arg sum "$bundletool_sha256" '.sha256 == $sum' "$(dirname "$cached")/.fetched.json"
+inode="$(stat -f %i "$cached")"
+check 0 "$cached" "$slate" build fetch "$release"
+expect "the unchanged download was kept, not fetched again" test "$(stat -f %i "$cached")" = "$inode"
+check 4 "it's pinned to" "$slate" build fetch "$release" --sha256 "$(printf '0%.0s' {1..64})"
 
 section "slate env check, no device"
 check 0 "0 problems" "$slate" env check
