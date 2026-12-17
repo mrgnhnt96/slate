@@ -12,6 +12,11 @@
 //! build: the hash of the installed APK on Android, or else the hash the
 //! record kept when setup last installed it, with the installed app's
 //! version and build number unchanged since.
+//!
+//! A build in any format is made ready for the device by `install.rs`: an
+//! archive unpacked, an `.ipa` or iPhone build made one the simulator
+//! installs, an `.aab` made the device's APKs. The hash is always the build's
+//! as given.
 
 use std::path::{Path, PathBuf};
 
@@ -21,6 +26,7 @@ use super::{Device, Environment, Record, RecordApp, RecordBuild, Reinstall};
 use crate::builds::{self, Cache};
 use crate::config::Set;
 use crate::connect::Tools;
+use crate::install::{self, Build, Kind, Maker};
 
 /// Why setup stops before the first test.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,16 +93,17 @@ pub fn up(env: &Environment, previous: Option<&Record>, tools: &mut dyn Tools) -
     up_from(env, previous, tools, Cache::home)
 }
 
-/// [`up`], a URL build fetched into the cache `cache` gives.
+/// [`up`], a URL build fetched into the cache `cache` gives, and an archive
+/// unpacked there.
 fn up_from(
     env: &Environment,
     previous: Option<&Record>,
     tools: &mut dyn Tools,
-    cache: impl FnOnce() -> Result<Cache, String>,
+    cache: impl Fn() -> Result<Cache, String>,
 ) -> Result<Ready, Stop> {
     let run = |tools: &mut dyn Tools| {
-        let fetched = fetched(env, cache)?;
-        Setup { env: fetched.as_ref().unwrap_or(env), previous, tools }.run()
+        let fetched = fetched(env, &cache)?;
+        Setup { env: fetched.as_ref().unwrap_or(env), previous, tools, cache: &cache }.run()
     };
     run(tools).map_err(|stop| match stop {
         Stop::Unreachable(why) => Stop::Unreachable(format!("env {}: {why}", env.name)),
@@ -106,7 +113,7 @@ fn up_from(
 
 /// `env` with its build, when that's a URL, the file fetched into the
 /// cache; `None` when it isn't one.
-fn fetched(env: &Environment, cache: impl FnOnce() -> Result<Cache, String>) -> Result<Option<Environment>, Stop> {
+fn fetched(env: &Environment, cache: &dyn Fn() -> Result<Cache, String>) -> Result<Option<Environment>, Stop> {
     let Some(build) = &env.build else {
         return Ok(None);
     };
@@ -114,19 +121,27 @@ fn fetched(env: &Environment, cache: impl FnOnce() -> Result<Cache, String>) -> 
     if !builds::is_url(&url) {
         return Ok(None);
     }
-    let local = cache().map_err(Stop::Refused)?.local(&url).map_err(|problem| match problem {
-        builds::Problem::Unreachable(why) => Stop::Unreachable(why),
-        builds::Problem::Refused(why) => Stop::Refused(why),
-    })?;
+    let local = cache().map_err(Stop::Refused)?.local(&url).map_err(Stop::from)?;
     let mut env = env.clone();
     env.build = Some(Set { value: local, from: build.from.clone() });
     Ok(Some(env))
+}
+
+impl From<builds::Problem> for Stop {
+    fn from(problem: builds::Problem) -> Self {
+        match problem {
+            builds::Problem::Unreachable(why) => Self::Unreachable(why),
+            builds::Problem::Refused(why) => Self::Refused(why),
+        }
+    }
 }
 
 struct Setup<'a> {
     env: &'a Environment,
     previous: Option<&'a Record>,
     tools: &'a mut dyn Tools,
+    /// The builds cache, which archives are unpacked into.
+    cache: &'a dyn Fn() -> Result<Cache, String>,
 }
 
 /// An app's id and numbers, from its `Info.plist` or the device.
@@ -187,18 +202,21 @@ impl Setup<'_> {
         RecordApp { id: self.app().to_owned(), version: numbers.version, build: numbers.build }
     }
 
-    /// The build, which must be there and of one of `kinds`, and its hash.
-    fn read_build(&self, kinds: &[&str], says: &str) -> Result<(PathBuf, String), Stop> {
-        let build = self.build().expect("asked with a build").to_owned();
-        let kind = build.extension().and_then(|kind| kind.to_str()).unwrap_or_default().to_ascii_lowercase();
-        if !kinds.contains(&kind.as_str()) {
-            return Err(Stop::Refused(format!("build {} isn't one {says}", build.display())));
+    /// The build made ready for `device`: unpacked, converted, as it needs.
+    fn open(&mut self, device: &install::Device) -> Result<Build, Stop> {
+        let given = self.build().expect("asked with a build").to_owned();
+        let builds = (self.cache)().map_err(Stop::Refused)?.dir().to_owned();
+        Maker::new(builds, &mut *self.tools).open(&given, device).map_err(Stop::from)
+    }
+
+    /// Installs the build made ready for `device`.
+    fn install(&mut self, build: &Build, device: &install::Device) -> Result<(), String> {
+        let builds = (self.cache)()?.dir().to_owned();
+        let installed = Maker::new(builds, &mut *self.tools).install(build, device);
+        for note in &build.notes {
+            eprintln!("slate: env {}: note: {note}", self.env.name);
         }
-        if !build.exists() {
-            return Err(Stop::Refused(format!("build {} isn't there: build the app first", build.display())));
-        }
-        let hash = hash(&build).map_err(Stop::Refused)?;
-        Ok((build, hash))
+        installed
     }
 
     /// Whether the previous setup installed this build, and the device's app
@@ -305,37 +323,33 @@ impl Setup<'_> {
         if self.build().is_none() {
             return self.installed_only(installed, model);
         }
-        if self.build().is_some_and(|build| build.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("aab"))) {
-            return Err(Stop::Refused(format!(
-                "build {} is an app bundle, which adb doesn't install: give the .apk (flutter build apk)",
-                self.build().expect("checked").display()
-            )));
-        }
-        let (build, hash) = self.read_build(&["apk"], "an Android device installs: an .apk")?;
+        let device = install::Device::Android(Some(serial.to_owned()));
+        let build = self.open(&device)?;
+        let hash = build.sha256.clone();
         if let Some(installed) = &installed {
-            let same = match self.android_installed_hash(serial) {
-                Some(on_device) => on_device == hash,
+            // The device hashes its APK, which is the build's own APK only
+            // when the build is one: an .aab's and .apks's are made for it.
+            let on_device = (build.kind == Kind::Apk).then(|| self.android_installed_hash(serial)).flatten();
+            let same = match on_device {
+                Some(on_device) if build.path == build.given => on_device == hash,
+                Some(on_device) => hash_of(&build.path).is_ok_and(|apk| apk == on_device),
                 None => self.installed_before(&hash, installed),
             };
             if same {
-                return Ok(self.ready(model, installed.clone(), build, hash, false));
+                return Ok(self.ready(model, installed.clone(), build.given, hash, false));
             }
         }
-        let path = build.to_string_lossy().into_owned();
-        // `-r` installs over the app, keeping its data; adb refuses a build
-        // signed with another key or older than the installed one rather
-        // than delete the app.
-        if let Err(why) = self.adb(serial, &["install", "-r", &path]) {
+        if let Err(why) = self.install(&build, &device) {
             return Err(if why.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") {
-                self.replaces(&build, "it's signed with another key than the installed app")
+                self.replaces(&build.given, "it's signed with another key than the installed app")
             } else if why.contains("INSTALL_FAILED_VERSION_DOWNGRADE") {
-                self.replaces(&build, "it's older than the installed app")
+                self.replaces(&build.given, "it's older than the installed app")
             } else {
-                Stop::Refused(format!("installing {}: {why}", build.display()))
+                install::refused_install(&build, &device, &why).into()
             });
         }
         let installed = self.android_installed(serial)?.unwrap_or_default();
-        Ok(self.ready(model, installed, build, hash, true))
+        Ok(self.ready(model, installed, build.given, hash, true))
     }
 
     fn ready(&self, model: Option<String>, app: Numbers, build: PathBuf, hash: String, installed: bool) -> Ready {
@@ -368,20 +382,19 @@ impl Setup<'_> {
         if self.build().is_none() {
             return self.installed_only(installed, model);
         }
-        let (build, hash) =
-            self.read_build(&["app"], "a simulator installs: an .app (flutter build ios --simulator)")?;
-        let built = self.plist(&build.join("Info.plist")).map_err(Stop::Refused)?;
-        self.same_app(&build, &built)?;
+        let device = install::Device::Simulator(udid.to_owned());
+        let build = self.open(&device)?;
+        let hash = build.sha256.clone();
+        let built = self.plist(&build.path.join("Info.plist")).map_err(Stop::Refused)?;
+        self.same_app(&build.given, &built)?;
         if let Some(installed) = &installed {
             if self.installed_before(&hash, installed) {
-                return Ok(self.ready(model, installed.clone(), build, hash, false));
+                return Ok(self.ready(model, installed.clone(), build.given, hash, false));
             }
-            self.downgrade(&build, &built, installed)?;
+            self.downgrade(&build.given, &built, installed)?;
         }
-        let path = build.to_string_lossy().into_owned();
-        self.run_tool("xcrun", &["simctl", "install", udid, &path])
-            .map_err(|why| Stop::Refused(format!("installing {}: {why}", build.display())))?;
-        Ok(self.ready(model, built, build, hash, true))
+        self.install(&build, &device).map_err(|why| Stop::from(install::refused_install(&build, &device, &why)))?;
+        Ok(self.ready(model, built, build.given, hash, true))
     }
 
     // A real iPhone.
@@ -423,52 +436,58 @@ impl Setup<'_> {
         if self.build().is_none() {
             return self.installed_only(installed, model);
         }
-        let (build, hash) =
-            self.read_build(&["app", "ipa"], "an iPhone installs: an .app or .ipa signed for the phone")?;
+        let device = install::Device::Iphone(udid.to_owned());
+        let build = self.open(&device)?;
+        let hash = build.sha256.clone();
         // An .ipa's Info.plist is zipped inside it: its numbers are read
         // from the phone once it's installed.
-        let built = if build.is_dir() {
-            let built = self.plist(&build.join("Info.plist")).map_err(Stop::Refused)?;
-            self.same_app(&build, &built)?;
+        let built = if build.kind == Kind::App {
+            let built = self.plist(&build.path.join("Info.plist")).map_err(Stop::Refused)?;
+            self.same_app(&build.given, &built)?;
             Some(built)
         } else {
             None
         };
         if let Some(installed) = &installed {
             if self.installed_before(&hash, installed) {
-                return Ok(self.ready(model, installed.clone(), build, hash, false));
+                return Ok(self.ready(model, installed.clone(), build.given, hash, false));
             }
             if let Some(built) = &built {
-                self.downgrade(&build, built, installed)?;
+                self.downgrade(&build.given, built, installed)?;
             }
         }
-        let path = build.to_string_lossy().into_owned();
-        if let Err(why) = self.run_tool("xcrun", &["devicectl", "device", "install", "app", "--device", udid, &path]) {
+        if let Err(why) = self.install(&build, &device) {
             const SIGNED: [&str; 3] = ["MismatchedApplicationIdentifierEntitlement", "signer", "signature"];
             return Err(if SIGNED.iter().any(|said| why.contains(said)) {
-                self.replaces(&build, &format!("it's signed differently from the installed app ({why})"))
+                self.replaces(&build.given, &format!("it's signed differently from the installed app ({why})"))
             } else {
-                Stop::Refused(format!("installing {}: {why}", build.display()))
+                install::refused_install(&build, &device, &why).into()
             });
         }
         let installed = match self.iphone_installed(udid)? {
             Some(installed) => installed,
             None => built.unwrap_or_default(),
         };
-        Ok(self.ready(model, installed, build, hash, true))
+        Ok(self.ready(model, installed, build.given, hash, true))
     }
 
-    // The Mac: `build` is the app to launch, nothing is installed.
+    // The Mac: `build` is the app to launch, nothing is installed. An
+    // `.app`, or a `.zip`, `.tar.gz` or `.dmg` of one, is its executable,
+    // with the build's hash; any other file is the program itself.
 
     fn mac(&mut self) -> Result<Ready, Stop> {
         let app = RecordApp { id: self.app().to_owned(), version: None, build: None };
         let Some(build) = self.build() else {
             return Ok(Ready { model: None, app, build: None, installed: false });
         };
-        if !build.exists() {
+        let build = if Kind::of(build).is_some() {
+            let build = self.open(&install::Device::Mac)?;
+            RecordBuild { path: build.path, sha256: Some(build.sha256) }
+        } else if build.exists() {
+            RecordBuild { path: build.to_owned(), sha256: None }
+        } else {
             return Err(Stop::Refused(format!("build {} isn't there: build the app first", build.display())));
-        }
-        let build = RecordBuild { path: build.to_owned(), sha256: None };
+        };
         Ok(Ready { model: None, app, build: Some(build), installed: false })
     }
 }
@@ -493,7 +512,7 @@ fn dumpsys_numbers(dumped: &str, app: &str) -> Option<Numbers> {
 
 /// The udid and name of the booted simulator `device` names, by udid or
 /// name. Slate doesn't boot one.
-fn booted_simulator(listed: &str, device: &str) -> Result<(String, String), Stop> {
+pub(crate) fn booted_simulator(listed: &str, device: &str) -> Result<(String, String), Stop> {
     let listed: Value =
         serde_json::from_str(listed).map_err(|error| Stop::Unreachable(format!("simctl list devices -j: {error}")))?;
     let all: Vec<&Value> = listed["devices"]
@@ -527,7 +546,7 @@ fn booted_simulator(listed: &str, device: &str) -> Result<(String, String), Stop
 
 /// The name of the iPhone `udid` in `devicectl list devices`, once it's
 /// paired and reachable.
-fn connected_iphone(listed: &str, udid: &str) -> Result<String, Stop> {
+pub(crate) fn connected_iphone(listed: &str, udid: &str) -> Result<String, Stop> {
     let listed: Value =
         serde_json::from_str(listed).map_err(|error| Stop::Unreachable(format!("devicectl list devices: {error}")))?;
     let found = listed["result"]["devices"].as_array().and_then(|devices| {
@@ -576,6 +595,10 @@ fn older(new: &str, old: &str) -> bool {
 /// The SHA-256 of a file, or of a folder (an `.app`): each file's path in
 /// it, then its contents, in the order of their paths.
 pub fn hash(path: &Path) -> Result<String, String> {
+    hash_of(path)
+}
+
+fn hash_of(path: &Path) -> Result<String, String> {
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     let read = |path: &Path| std::fs::read(path).map_err(|error| format!("reading {}: {error}", path.display()));
     if path.is_dir() {

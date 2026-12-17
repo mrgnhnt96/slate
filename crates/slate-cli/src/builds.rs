@@ -97,13 +97,13 @@ pub fn is_url(text: &str) -> bool {
     lower.starts_with("https://") || lower.starts_with("http://")
 }
 
-/// `[app] path` as a program to run: a URL is fetched into the cache in
-/// `$SLATE_HOME`, and the cached file made executable.
+/// `[app] path`, or `slate connect --mac`'s app, as a program to run: a URL
+/// is fetched into the cache in `$SLATE_HOME`, and the cached file made
+/// executable; a Mac `.app`, or a `.zip`, `.tar.gz` or `.dmg` of one, is the
+/// app's executable (`install.rs`).
 pub fn program(text: &str) -> Result<String, Problem> {
-    if !is_url(text) {
-        return Ok(text.to_owned());
-    }
-    Cache::home().map_err(Problem::Refused)?.program(text)
+    let program = if is_url(text) { Cache::home().map_err(Problem::Refused)?.program(text)? } else { text.to_owned() };
+    crate::install::mac_program(&program)
 }
 
 /// An app whose program is a URL, its program the fetched file: it's
@@ -164,6 +164,11 @@ impl Cache {
 
     pub fn at(dir: PathBuf) -> Self {
         Self { dir, roots: Vec::new() }
+    }
+
+    /// The cache's folder.
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// `text` as a local path: a URL is fetched, and its warning said on

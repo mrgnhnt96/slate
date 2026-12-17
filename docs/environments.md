@@ -29,7 +29,7 @@ permissions = { camera = "denied", notifications = "granted" }
 | --- | --- | --- |
 | `device` | none: required | The device the run uses, one of `{ android = "<serial>" }`, `{ simulator = "<udid or name>" }`, `{ ios = "<udid>" }` or `{ mac = true }`, the devices `slate connect` takes with `--serial`, `--device`, `--udid` and `--mac`. |
 | `app` | none: required | The app's package (Android) or bundle id (iOS, Mac). |
-| `build` | none: use what's installed | The `.apk`, `.app` or `.ipa` to install, read from the file's folder, or an https URL to fetch it from ([A build from a URL](#a-build-from-a-url)). See [Builds and devices](#builds-and-devices). On the Mac, the app to launch, as after `slate connect --mac --`; without it, `slate.toml`'s `[app]`. |
+| `build` | none: use what's installed | The build to install, in any of the [build formats](#build-formats) (`.apk`, `.aab`, `.apks`, `.app`, `.ipa`, `.zip`, `.tar.gz`, `.dmg`), read from the file's folder, or an https URL to fetch it from ([A build from a URL](#a-build-from-a-url)). See [Builds and devices](#builds-and-devices). On the Mac, the app to launch, as after `slate connect --mac --`; without it, `slate.toml`'s `[app]`. |
 | `permissions` | `{}`: leave every permission as it is | Each [permission name](#permissions) and the [state](#states) it has to be in. A permission the table leaves out is neither read nor changed. |
 | `reinstall` | `"never"` | `"if-needed"` lets Slate delete the app and install it again when nothing cheaper reaches a state. See [Reinstalling](#reinstalling). |
 | `provides` | `[]` | The needs this environment meets, as [needs and provides](#needs-and-provides) describes. |
@@ -209,7 +209,7 @@ The record keeps the reason in `fresh_install.reason`, and each permission the r
 
 - `device` picks the device. When it isn't connected (a simulator that isn't booted, an Android serial `adb` doesn't list, an iPhone that isn't paired), the run stops before anything plays and says so. Slate doesn't boot a simulator or start an emulator.
 - Without `build`, the device must have the app already, or the run stops before anything plays.
-- `build` is installed when the device doesn't have the app, or has a different build from the file's. A build is told by its SHA-256 (of the `.apk`, `.ipa`, or every file in the `.app`): on Android, the installed APK's hash (`adb shell sha256sum`); elsewhere, the hash the [record](#the-record) kept when setup installed it, while the installed app's version and build number are still the record's. Installing over the app (`adb install -r`, `xcrun simctl install`, `xcrun devicectl device install app`) keeps its data and permissions; it isn't a reinstall. Android installs an `.apk` (not an `.aab`), the simulator an `.app`, a real iPhone an `.app` or `.ipa`; on the Mac `build` is the app to launch and nothing is installed.
+- `build` is installed when the device doesn't have the app, or has a different build from the file's. A build is told by its SHA-256 (of the file as given, or every file in an `.app`): on Android, the installed APK's hash (`adb shell sha256sum`), against the `.apk` or the `.apk` in an archive; elsewhere, and for an `.aab` or `.apks`, the hash the [record](#the-record) kept when setup installed it, while the installed app's version and build number are still the record's. Installing over the app (`adb install -r`, `xcrun simctl install`, `xcrun devicectl device install app`) keeps its data and permissions; it isn't a reinstall. Which formats each device takes is in [Build formats](#build-formats); on the Mac `build` is the app to launch and nothing is installed.
 - The record keeps the device's model (Android's `ro.product.model`, the simulator's or iPhone's name) and the build: its path and hash.
 - `build` can be an https URL. Setup downloads it into the cache (see [A build from a URL](#a-build-from-a-url)) and installs the cached file. The record keeps the cached file's path.
 - An install that would replace the app rather than update it (signed with another key, or an older version) loses the app's data, so it counts as a reinstall: with `reinstall = "never"`, setup stops before installing and says why. Slate checks the installed app's signature and version against the build before it installs; where it can't tell beforehand, it reads the permissions after installing and records a reinstall when they were reset.
@@ -230,7 +230,27 @@ build = "https://builds.example.com/app-release.apk#sha256=9f2c…"
 - A pinned copy whose SHA-256 still matches is used with no request at all. Without a pin, slate sends a HEAD and reuses the copy when the ETag and size are unchanged (or, when the server sends no ETag, the Last-Modified date and size). A server that sends none of these is downloaded from each time.
 - If the server can't be reached (no connection, a timeout, or a 5xx answer), slate uses the cached copy when it still matches its sidecar's SHA-256. It warns on stderr: `slate: warning: couldn't reach <url> (…); using the cached copy <path>`. With no cached copy, slate stops with exit 3. A 4xx answer, such as a 404, is no network failure: slate stops with exit 4 and doesn't fall back to the cache.
 - `slate build fetch <url> [--sha256 <hex>]` prints the cached file's path on stdout.
-- Slate only downloads here. Unpacking a `.zip`, `.tar.gz` or `.dmg` is a separate step, so setup installs only the formats listed above.
+- Slate only downloads here. A downloaded `.zip`, `.tar.gz` or `.dmg` is then unpacked as any other archive is ([Build formats](#build-formats)).
+
+### Build formats
+
+`slate install`, an env's `build` and `[app] path` all take the same formats, through one path:
+
+| Device | Takes | How it's installed |
+| --- | --- | --- |
+| Android | `.apk` | `adb install -r` |
+| Android | `.aab` | `bundletool build-apks --connected-device` makes the device's APKs, then `bundletool install-apks` |
+| Android | `.apks` | `bundletool install-apks` |
+| Simulator | `.app`, `.ipa` | `xcrun simctl install`; an `.ipa`'s `Payload/*.app`. An app built for iPhone is converted first (below) |
+| iPhone | `.app`, `.ipa` | `xcrun devicectl device install app` |
+| Mac | `.app`, `.dmg` | Nothing is installed: slate launches `<app>/Contents/MacOS/<CFBundleExecutable>`. Nothing is copied into `/Applications` |
+| any | `.zip`, `.tar.gz` (`.tgz`) | Unpacked, and the build in it is installed as above |
+
+- An archive (`.zip`, `.tar.gz`, `.dmg`) is unpacked once into `$SLATE_HOME/builds/unpacked/<sha256>/` and reused while the archive's SHA-256 is the same. A `.dmg` is attached with `hdiutil attach -nobrowse -readonly -noautoopen`, its `.app` copied out, and detached. Slate looks for the build up to four folders down, skipping hidden folders and `__MACOSX`, and takes the one nearest the top; two builds at that depth are refused, naming both.
+- What slate makes of a build (an `.ipa`'s app, a simulator's copy, a device's APKs) goes in `.slate/` inside that folder. The record and the hash are always the build's as given.
+- `.aab` and `.apks` need [bundletool](https://developer.android.com/tools/bundletool): `brew install bundletool`, or `SLATE_BUNDLETOOL=<bundletool-all.jar>` to run a jar with `java -jar`. An `.aab` is signed with the keystore in `SLATE_KEYSTORE`, its key `SLATE_KEY_ALIAS`, and the passwords `SLATE_KEYSTORE_PASS` and `SLATE_KEY_PASS`; without `SLATE_KEYSTORE`, bundletool signs with `~/.android/debug.keystore`. The passwords are handed to bundletool in files, never on its command line.
+- On a simulator, `xcrun vtool -show-build` says what the app is built for. An app built for the simulator installs as it is. An app built for iPhone (`platform IOS`), such as a release `.ipa`, is converted with the `ios-sim-release.sh` slate carries, written to `$SLATE_HOME/tools/<version>/`: the platform is rewritten and the app re-signed ad hoc, and in a Flutter app (one with `Frameworks/Flutter.framework`) the Metal workarounds are added. The conversion is kept and reused. A Flutter app is converted with the Flutter that built it (set `FLUTTER`). An app that isn't a Flutter app installs with a note that it has no slate server to connect to; a converted build the simulator won't install is refused, naming the build.
+- `slate install <build> (--to <connection> | --device <serial|udid> | --mac)` installs over the app, keeping its data, and prints what it installed. `--device` takes an adb serial, a booted simulator's udid or name, or a connected iPhone's udid. `--mac` prints the executable to launch. `--sha256` pins the build. `slate install` doesn't make the env checks (same app, older build).
 
 ## Setup, in order
 

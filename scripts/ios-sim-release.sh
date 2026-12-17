@@ -20,8 +20,9 @@
 # How: `flutter build ios --release --no-codesign` makes the iPhone app. Each
 # Mach-O file in it and in its app extensions (PlugIns and Extensions) is
 # relabelled for the simulator (`vtool -set-build-version iossim`); arm64
-# code runs on both unchanged. Two things the simulator's Metal can't do are
-# then worked around:
+# code runs on both unchanged. In a Flutter app (one with
+# Frameworks/Flutter.framework), two things the simulator's Metal can't do
+# are then worked around; any other app is only relabelled and re-signed:
 #   - Impeller's shader libraries in the engine are compiled for iPhone
 #     GPUs. SlateSimMetal.framework (scripts/ios-sim-release/sim_metal.m),
 #     which the app is made to load, swaps in the simulator builds from the
@@ -38,8 +39,9 @@
 # like FinanceKit act as they do in an unsigned app.
 set -euo pipefail
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
-helpers="$root/scripts/ios-sim-release"
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/.." && pwd)"
+helpers="$here/ios-sim-release"
 project=""
 prebuilt=""
 out=""
@@ -130,16 +132,23 @@ platform="$(plutil -extract CFBundleSupportedPlatforms.0 raw -o - "$built/Info.p
 [ "$platform" = iPhoneOS ] || fail "$built is built for ${platform:-no platform}, not iPhoneOS: give it an iPhone release build"
 executable="$(plutil -extract CFBundleExecutable raw -o - "$built/Info.plist")"
 
+# Only a Flutter app gets the engine's shaders and the wide-gamut setting;
+# any other app is relabelled and signed ad hoc, nothing more.
+is_flutter=""
+[ -d "$built/Frameworks/Flutter.framework" ] && is_flutter=1
+
 # The engine the app was built with: the project's, or $FLUTTER's for --app.
-if [ -n "$project" ] && [ -f "$project/ios/Flutter/Generated.xcconfig" ]; then
-  flutter_root="$(sed -n 's/^FLUTTER_ROOT=//p' "$project/ios/Flutter/Generated.xcconfig")"
-else
-  flutter_root="$("$flutter" --version --machine | python3 -c 'import json, sys; print(json.load(sys.stdin)["flutterRoot"])')" \
-    || fail "couldn't ask $flutter where it lives"
+if [ -n "$is_flutter" ]; then
+  if [ -n "$project" ] && [ -f "$project/ios/Flutter/Generated.xcconfig" ]; then
+    flutter_root="$(sed -n 's/^FLUTTER_ROOT=//p' "$project/ios/Flutter/Generated.xcconfig")"
+  else
+    flutter_root="$("$flutter" --version --machine | python3 -c 'import json, sys; print(json.load(sys.stdin)["flutterRoot"])')" \
+      || fail "couldn't ask $flutter where it lives: a Flutter app is converted with the Flutter that built it (set \$FLUTTER)"
+  fi
+  engine="$flutter_root/bin/cache/artifacts/engine/ios-release/Flutter.xcframework"
+  simulator_engine="$engine/ios-arm64_x86_64-simulator/Flutter.framework/Flutter"
+  [ -f "$simulator_engine" ] || fail "no simulator slice in $engine (run $flutter precache --ios)"
 fi
-engine="$flutter_root/bin/cache/artifacts/engine/ios-release/Flutter.xcframework"
-simulator_engine="$engine/ios-arm64_x86_64-simulator/Flutter.framework/Flutter"
-[ -f "$simulator_engine" ] || fail "no simulator slice in $engine (run $flutter precache --ios)"
 
 mkdir -p "$out"
 app="$(cd "$out" && pwd)/$(basename "$built")"
@@ -159,24 +168,26 @@ for binary in "$app/$executable" "$app"/Frameworks/*.framework/* "$app"/PlugIns/
   codesign --remove-signature "$binary"
 done
 
-# The shim, next to the engine's simulator shader libraries.
-shim="$app/Frameworks/SlateSimMetal.framework"
-mkdir -p "$shim"
-lipo -thin arm64 "$simulator_engine" -output "$work/simulator-engine"
-python3 "$helpers/metallibs.py" "$app/Frameworks/Flutter.framework/Flutter" "$work/simulator-engine" "$shim" > /dev/null \
-  || fail "couldn't pair the engine's shader libraries"
-xcrun --sdk iphonesimulator clang -target "arm64-apple-ios15.0-simulator" -fobjc-arc -dynamiclib \
-  -framework Foundation -framework Metal \
-  -install_name @rpath/SlateSimMetal.framework/SlateSimMetal \
-  -o "$shim/SlateSimMetal" "$helpers/sim_metal.m"
-plutil -create xml1 "$shim/Info.plist"
-for pair in CFBundleExecutable=SlateSimMetal CFBundleIdentifier=dev.slate.SlateSimMetal \
-  CFBundleName=SlateSimMetal CFBundlePackageType=FMWK CFBundleShortVersionString=1.0 CFBundleVersion=1; do
-  plutil -insert "${pair%%=*}" -string "${pair#*=}" "$shim/Info.plist"
-done
-python3 "$helpers/add_dylib.py" "$app/$executable" @rpath/SlateSimMetal.framework/SlateSimMetal
+if [ -n "$is_flutter" ]; then
+  # The shim, next to the engine's simulator shader libraries.
+  shim="$app/Frameworks/SlateSimMetal.framework"
+  mkdir -p "$shim"
+  lipo -thin arm64 "$simulator_engine" -output "$work/simulator-engine"
+  python3 "$helpers/metallibs.py" "$app/Frameworks/Flutter.framework/Flutter" "$work/simulator-engine" "$shim" > /dev/null \
+    || fail "couldn't pair the engine's shader libraries"
+  xcrun --sdk iphonesimulator clang -target "arm64-apple-ios15.0-simulator" -fobjc-arc -dynamiclib \
+    -framework Foundation -framework Metal \
+    -install_name @rpath/SlateSimMetal.framework/SlateSimMetal \
+    -o "$shim/SlateSimMetal" "$helpers/sim_metal.m"
+  plutil -create xml1 "$shim/Info.plist"
+  for pair in CFBundleExecutable=SlateSimMetal CFBundleIdentifier=dev.slate.SlateSimMetal \
+    CFBundleName=SlateSimMetal CFBundlePackageType=FMWK CFBundleShortVersionString=1.0 CFBundleVersion=1; do
+    plutil -insert "${pair%%=*}" -string "${pair#*=}" "$shim/Info.plist"
+  done
+  python3 "$helpers/add_dylib.py" "$app/$executable" @rpath/SlateSimMetal.framework/SlateSimMetal
 
-plutil -replace FLTEnableWideGamut -bool NO "$app/Info.plist"
+  plutil -replace FLTEnableWideGamut -bool NO "$app/Info.plist"
+fi
 
 for bundle in "$app"/Frameworks/*.framework "$app"/Frameworks/*.dylib "$app"/PlugIns/*.appex/Frameworks/*.framework; do
   [ -e "$bundle" ] || continue
