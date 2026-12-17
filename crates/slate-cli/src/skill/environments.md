@@ -1,6 +1,6 @@
 # Test environments, needs and builds
 
-An `[env.<name>]` table in `slate.toml` says the device, the build and the permissions the tests need. `slate drive --env <name>` sets the device up that way before the first test, and stops before it when it can't.
+An `[env.<name>]` table in `slate.toml` says the device, the build and the permissions the tests need. `slate drive --to <connection> --env <name>` sets the device up that way before the first test, and stops before it when it can't. Connect to the environment's device and app first (`slate skill phones`): the connection has to be on them, and `--env` without `--to` stops the run.
 
 ```toml
 [env.first-launch]
