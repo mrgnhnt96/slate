@@ -24,7 +24,7 @@ use crate::idle::{Draws, FRAME_GAP};
 use crate::protocol::Shot;
 use crate::steps::{self, Button, DRAG_FRAME, Drive, DriveShot, MoveTo, NodeValue, POLL, Place, SETTLE, Step, Until};
 use crate::tree::Tree;
-use crate::wire::Busy;
+use crate::wire::{Busy, OpenWindow};
 
 /// Plays the steps once the app has had `wait` to load, then quits the app.
 pub(crate) fn start(handle: AnyWindowHandle, steps_file: PathBuf, out: PathBuf, cx: &mut App) {
@@ -82,6 +82,7 @@ async fn play(handle: AnyWindowHandle, steps_file: &Path, out: &Path, cx: &mut A
             Step::Accessibility(_) => Err("check accessibility needs the app's server: drive an app built with a \
                  slate that serves, or with --to"
                 .into()),
+            Step::WaitForWindow(wait) => wait_for_window(handle, wait, cx).await,
             step => act(handle, step, folder, cx).await,
         };
         if let Err(problem) = played {
@@ -149,6 +150,7 @@ pub(crate) async fn act(handle: AnyWindowHandle, step: &Step, folder: &Path, cx:
         Step::Choose(choose) => act::choose(handle, choose, cx).await,
         Step::Drop(drop) => act::drop_files(handle, drop, folder, cx).await,
         Step::Key(_) | Step::Type(_) | Step::Move(_) | Step::Resize(_) => play_input(handle, step, cx),
+        Step::CloseWindow(close) => close_window(handle, close.window.as_deref(), cx),
         Step::Wait(_)
         | Step::Shot(_)
         | Step::Menus(_)
@@ -160,7 +162,113 @@ pub(crate) async fn act(handle: AnyWindowHandle, step: &Step, folder: &Path, cx:
         | Step::Back
         | Step::Home
         | Step::TapOs(_)
-        | Step::Accessibility(_) => Err(format!("{} isn't something the app does", step.describe())),
+        | Step::Accessibility(_)
+        | Step::WaitForWindow(_) => Err(format!("{} isn't something the app does", step.describe())),
+    }
+}
+
+/// The app's open windows by id, each with what `GET /tree` says of it:
+/// `main` is the one a request without `window` reads.
+pub(crate) fn open_windows(main: AnyWindowHandle, cx: &mut AsyncApp) -> Vec<(AnyWindowHandle, OpenWindow)> {
+    let mut handles = cx.update(|cx| cx.windows());
+    handles.sort_by_key(|handle| handle.window_id().as_u64());
+    handles
+        .into_iter()
+        .filter_map(|handle| {
+            cx.update_window(handle, |_, window, _| {
+                let viewport = window.viewport_size();
+                let open = OpenWindow {
+                    id: handle.window_id().as_u64(),
+                    title: window.window_title(),
+                    main: handle == main,
+                    width: f32::from(viewport.width),
+                    height: f32::from(viewport.height),
+                };
+                (handle, open)
+            })
+            .ok()
+        })
+        .collect()
+}
+
+/// The open window `name` names: the one with that id, else the one with
+/// that title. None when no window is it; an error when more than one has
+/// the title.
+pub(crate) fn find_window(
+    main: AnyWindowHandle,
+    name: &str,
+    cx: &mut AsyncApp,
+) -> Result<Option<AnyWindowHandle>, String> {
+    let windows = open_windows(main, cx);
+    if let Ok(id) = name.trim().parse::<u64>()
+        && let Some((handle, _)) = windows.iter().find(|(_, open)| open.id == id)
+    {
+        return Ok(Some(*handle));
+    }
+    let titled: Vec<_> = windows.iter().filter(|(_, open)| open.title == name).collect();
+    match titled.as_slice() {
+        [] => Ok(None),
+        [(handle, _)] => Ok(Some(*handle)),
+        many => {
+            let ids: Vec<String> = many.iter().map(|(_, open)| open.id.to_string()).collect();
+            Err(format!("{} windows are {name:?} (ids {}); name one by its id", many.len(), ids.join(", ")))
+        }
+    }
+}
+
+/// What a message says of the windows that are open: `"Inbox" (1, main),
+/// "Accounts" (2)`.
+pub(crate) fn describe_windows(main: AnyWindowHandle, cx: &mut AsyncApp) -> String {
+    let windows = open_windows(main, cx);
+    if windows.is_empty() {
+        return "no window is open".into();
+    }
+    let said: Vec<String> = windows
+        .iter()
+        .map(|(_, open)| {
+            let main = if open.main { ", main" } else { "" };
+            format!("{:?} ({}{main})", open.title, open.id)
+        })
+        .collect();
+    format!("the open windows are {}", said.join(", "))
+}
+
+/// Closes the window `name` names, or `handle` without one, the way its
+/// close button does.
+pub(crate) fn close_window(handle: AnyWindowHandle, name: Option<&str>, cx: &mut AsyncApp) -> Result<(), String> {
+    let window = match name {
+        Some(name) => find_window(handle, name, cx)?
+            .ok_or_else(|| format!("no window is {name:?}: {}", describe_windows(handle, cx)))?,
+        None => handle,
+    };
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .map_err(|error| format!("the window is gone: {error}"))
+}
+
+/// Waits until the window `wait` names is open, or with `gone` closed,
+/// looking every [`POLL`].
+pub(crate) async fn wait_for_window(
+    main: AnyWindowHandle,
+    wait: &steps::WaitWindow,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        // Two windows of that title are open: it isn't gone.
+        let open = find_window(main, &wait.window, cx).map_or(true, |found| found.is_some());
+        if open != wait.gone {
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_millis(wait.timeout) {
+            let state = if wait.gone { "still open" } else { "not open" };
+            return Err(format!(
+                "window {:?} is {state} after {} ms: {}",
+                wait.window,
+                wait.timeout,
+                describe_windows(main, cx)
+            ));
+        }
+        cx.background_executor().timer(POLL).await;
     }
 }
 
@@ -509,7 +617,9 @@ fn input(window: &mut Window, cx: &mut App, step: &Step) -> Result<(), String> {
         | Step::Back
         | Step::Home
         | Step::TapOs(_)
-        | Step::Accessibility(_) => {
+        | Step::Accessibility(_)
+        | Step::WaitForWindow(_)
+        | Step::CloseWindow(_) => {
             unreachable!("played by `play`")
         }
     }

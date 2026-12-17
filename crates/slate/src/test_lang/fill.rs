@@ -760,6 +760,7 @@ impl Values {
                 flow.clone()
             }
             Flow::If => flow.clone(),
+            Flow::Window(name) => Flow::Window(self.text(name)),
             Flow::Branch(guard) => Flow::Branch(
                 guard
                     .as_ref()

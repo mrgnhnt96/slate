@@ -58,6 +58,12 @@ pub struct Info {
     /// and `POST /wait` with `idle`. False from a server older than that.
     #[serde(default)]
     pub idle: bool,
+    /// Whether the server names windows: every request takes
+    /// `?window=<title or id>`, `GET /tree` lists the app's windows, and it
+    /// does `close_window` and `POST /wait` with `window`. False from a
+    /// server that drives one window only.
+    #[serde(default)]
+    pub windows: bool,
     /// What the app took of its time and look (`docs/time-and-look.md`);
     /// none from a server older than that, which takes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +128,79 @@ pub struct TreeAnswer {
     pub rev: u64,
     pub window: Window,
     pub nodes: Vec<Node>,
+    /// The app's open windows, from a server that names them
+    /// ([`Info::windows`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<OpenWindow>,
+}
+
+/// One of the app's open windows, in [`TreeAnswer::windows`]. A request
+/// names it by its title or its id: `?window=Accounts`, `?window=2`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OpenWindow {
+    /// The app's own id for it, as long as it's open.
+    pub id: u64,
+    pub title: String,
+    /// Whether it's the window a request without `window` reads and drives.
+    #[serde(default)]
+    pub main: bool,
+    /// Its content size in points.
+    pub width: f32,
+    pub height: f32,
+}
+
+/// The query parameter that names a window: `GET /tree?window=Accounts`.
+pub const WINDOW_PARAM: &str = "window";
+
+/// `?window=<name>` for a request, its name percent-encoded.
+pub fn window_query(name: &str) -> String {
+    let mut query = format!("?{WINDOW_PARAM}=");
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            query.push(char::from(byte));
+        } else {
+            query.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    query
+}
+
+/// The window a request's query names, decoded: `window=My%20Window` is
+/// `My Window`. None when it names none; an error when it can't be read.
+pub fn query_window(query: &str) -> Result<Option<String>, String> {
+    let mut named = None;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key != WINDOW_PARAM {
+            continue;
+        }
+        if named.is_some() {
+            return Err(format!("the query names a window twice: {query}"));
+        }
+        let mut bytes = Vec::with_capacity(value.len());
+        let mut rest = value.bytes();
+        while let Some(byte) = rest.next() {
+            bytes.push(match byte {
+                b'+' => b' ',
+                b'%' => {
+                    let hex = [rest.next(), rest.next()];
+                    let [Some(high), Some(low)] = hex else {
+                        return Err(format!("{value:?} has a % without two hex digits after it"));
+                    };
+                    let digits =
+                        std::str::from_utf8(&[high, low]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                    digits.ok_or_else(|| format!("{value:?} has a % without two hex digits after it"))?
+                }
+                byte => byte,
+            });
+        }
+        let name = String::from_utf8(bytes).map_err(|_| format!("{value:?} isn't UTF-8 once decoded"))?;
+        if name.trim().is_empty() {
+            return Err("window= needs a window's title or id".into());
+        }
+        named = Some(name);
+    }
+    Ok(named)
 }
 
 impl TreeAnswer {
@@ -265,5 +344,40 @@ mod tests {
         assert!(!token_is_valid(&"a".repeat(31)));
         assert!(!token_is_valid(&"a".repeat(257)));
         assert!(!token_is_valid(&format!("{} ", "a".repeat(40))));
+    }
+
+    #[test]
+    fn a_window_name_goes_into_the_query_and_back() {
+        for name in ["Accounts", "My Window", "100% done & more", "Überblick", "2"] {
+            let query = window_query(name);
+            assert!(query.chars().all(|c| c.is_ascii_graphic()), "{query}");
+            assert_eq!(query_window(&query[1..]).unwrap().as_deref(), Some(name));
+        }
+        assert_eq!(window_query("My Window"), "?window=My%20Window");
+        assert_eq!(query_window("window=My+Window&other=1").unwrap().as_deref(), Some("My Window"));
+        assert_eq!(query_window("other=1").unwrap(), None);
+        assert_eq!(query_window("").unwrap(), None);
+        assert!(query_window("window=").is_err());
+        assert!(query_window("window=a%2").is_err());
+        assert!(query_window("window=a&window=b").is_err());
+    }
+
+    #[test]
+    fn a_tree_lists_the_windows_when_the_server_names_them() {
+        let answer: TreeAnswer = serde_json::from_str(
+            r#"{"rev": 1, "window": {"x": 0, "y": 0, "width": 800, "height": 600, "scale": 2}, "nodes": [],
+                "windows": [{"id": 1, "title": "Inbox", "main": true, "width": 800, "height": 600},
+                            {"id": 2, "title": "Accounts", "width": 400, "height": 300}]}"#,
+        )
+        .unwrap();
+        assert_eq!(answer.windows.len(), 2);
+        assert!(answer.windows[0].main && !answer.windows[1].main);
+        assert_eq!(answer.windows[1].title, "Accounts");
+        let older: TreeAnswer = serde_json::from_str(
+            r#"{"rev": 1, "window": {"x": 0, "y": 0, "width": 8, "height": 6, "scale": 1}, "nodes": []}"#,
+        )
+        .unwrap();
+        assert!(older.windows.is_empty());
+        assert!(serde_json::to_value(&older).unwrap().get("windows").is_none());
     }
 }

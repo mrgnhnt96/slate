@@ -68,6 +68,8 @@ A hidden window gets no key presses or clicks from macOS, so the app plays them 
 | `{"until": "results"}` | Waits until a node is in the tree, or until a [check](#checks) on it holds (`{"until": {"node": "send", "is": "enabled"}}`), drawing a frame and looking every 250 ms, up to 10 s or `"timeout"` ms (`{"until": {"node": "results", "timeout": 2000}}`). When it runs out, it fails with what it saw last. |
 | `{"idle": {}}` | Waits until the app has settled: nothing left to draw or animate, no node [`busy`](#checks), and nothing the app [marked as loading](#wait-for-the-app-to-settle). Looks every 50 ms, up to 10 s or `"timeout"` ms (`{"idle": {"timeout": 3000}}`). When it runs out, it fails naming what was still busy: `still busy after 3000 ms: an animation is running; the app is loading the inbox`. |
 | `{"expect": {"node": "send", "is": "enabled"}}` | Checks a node once, now: a [check](#checks). Fails with what it saw instead. |
+| `{"wait_for_window": "Accounts"}`, `{"wait_for_window": {"window": "Accounts", "gone": true, "timeout": 3000}}` | Waits until a window with that title (or id, from the tree's `windows`) is open, or with `"gone": true` closed, looking every 50 ms, up to 10 s or `"timeout"` ms. When it runs out, it fails listing the windows that are open. |
+| `{"close_window": {}}`, `{"close_window": {"window": "Accounts"}}` | Closes the window the `in_window` block it's in names, or the one it names by its title or id. |
 | `{"click": {"node": "allow", "os": true}}` | `"os": true` on `click`, `long_press`, `scroll` or `drag` sends it as a real touch from the phone's OS instead of through the app ([touches the OS sends](#touches-the-os-sends)): a click is a tap (`count` taps, left button, no modifiers), a long press a swipe that doesn't move, a drag a swipe (default 300 ms), a scroll a swipe by `dx` and `dy` only. Only on an Android, simulator or iPhone connection, with `slate drive --to`. |
 | `"back"`, `"home"` | Presses the phone's Back or Home button. On iOS, which has no Back button, `back` swipes in from the left edge. Only on an Android, simulator or iPhone connection. |
 | `{"tap_os": "Allow"}`, `{"tap_os": {"label": "Allow", "timeout": 5000}}` | Taps something the phone's OS draws, which the app's tree never has, such as a permission prompt's button, found by its label on the OS's own screen ([OS labels](#tapping-what-the-os-draws-by-its-label)). Waits up to `timeout` ms (default 10 s) for it, then 1 s more for it to settle. Only on an Android, simulator or iPhone connection. |
@@ -270,6 +272,8 @@ Each `test "name" { … }` block is a test, with its steps one to a line between
 | `wait 300ms` | `wait` |
 | `wait for <check>`, `wait for <check> within 3s` | `until` |
 | `wait for idle`, `wait for idle within 3s` | `idle`. In a test with a value named `idle`, `wait for idle` waits on that value |
+| `wait for window "Accounts"`, `wait for window "Accounts" to close within 3s` | `wait_for_window`: until a window with that title or id is open, or closed, up to 10 s. In a test with a value named `window`, it waits on that value |
+| `close window`, `close window "Accounts"` | `close_window`: the window the `in window` block it's in names, or the one with that title or id |
 | `expect <check>` | `expect` |
 | `shot "name"`, `tree "name"` | `shot`, `tree` |
 | `compare "home" of #card tolerance 8 allow 0.5% mask #clock mask #date` | `compare` ([screenshot baselines](#screenshot-baselines)) |
@@ -609,6 +613,7 @@ A test's lines (and a function's) can sit in blocks:
 | `on error {` | Only when a line of the block it's in (or the test) fails: then its lines play, and the test still fails, at the step that failed. A step of its own that fails is a warning. One to a block. |
 | `precondition { check { … } setup { … } }` | `check`; only when it fails, `setup`, then `check` again, which must pass. Each on its own line. |
 | `if … { } else if … { } else { }` | Those of the first branch whose condition holds, or the `else`'s when none does. Below. |
+| `in window "Accounts" {` | In another of the app's windows, named by its title or its id from the tree's `windows`: their selectors, `expect`s, `wait for`s, shots, trees and compares are of that window, and keys go to it. A window that isn't open fails the first line with the windows that are. Only for a GPUI app ([windows](docs/protocol.md#windows)); on another the test is an error before anything plays. |
 
 An `if` asks anything `expect` takes: a check on a node or a condition on values. Each `else if` and `else` goes on the line of the `}` before it, and the `else` comes last:
 
@@ -813,7 +818,7 @@ A steps file can record part of a test itself, with two steps slate plays rather
 ]
 ```
 
-`{"record": "typing"}` starts a recording saved as `<name>.gif` or `.mp4` next to the test's shots (`{"record": {"name": "typing", "format": "gif"}}` picks the kind), and `{"stop_record": "typing"}` stops it. One left running stops at the end of the test. `{"settle": false}` stops the wait for idle after each step that acts, and `{"settle": true}` starts it again ([settle after every step](#settle-after-every-step)). Recordings are made from the shots the app's server draws, about ten a second, so they show what the app drew, not the device's screen. GIFs are scaled to points and at most 800 wide.
+`{"record": "typing"}` starts a recording saved as `<name>.gif` or `.mp4` next to the test's shots (`{"record": {"name": "typing", "format": "gif"}}` picks the kind), and `{"stop_record": "typing"}` stops it. One left running stops at the end of the test. `{"settle": false}` stops the wait for idle after each step that acts, and `{"settle": true}` starts it again ([settle after every step](#settle-after-every-step)). `{"in_window": {"window": "Accounts", "steps": […]}}` plays its steps in another of the app's windows, as a `.slate` file's `in window "Accounts" { … }` does. Recordings are made from the shots the app's server draws, about ten a second, so they show what the app drew, not the device's screen. GIFs are scaled to points and at most 800 wide.
 
 `slate check` reads steps files and `.slate` files without an app, every `.json` and `.slate` in a folder given, and says what's wrong with each and on which line. It also notes a selector in a step that waits on the server (`until`, a choose's `option`), which a server can't take. It exits 2 when a file doesn't read:
 

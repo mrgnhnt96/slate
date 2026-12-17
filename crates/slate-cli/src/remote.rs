@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use slate::check::{self, Check, Condition, Miss};
 use slate::pixels::Pixels;
 use slate::select::Selector;
-use slate::steps::{Edge, POLL, Place, Scroll, Step, Until};
+use slate::steps::{CloseWindow, Edge, POLL, Place, Scroll, Step, Until, WaitWindow};
 use slate::tree::{Node, Target, Tree};
 use slate::wire::Info;
 
@@ -214,6 +214,24 @@ pub fn wait_for_idle(client: &Client, timeout: u64) -> Result<(), Problem> {
     client.wait(&json!({ "idle": true, "timeout": timeout })).map(drop).map_err(Problem::from)
 }
 
+/// `POST /wait` for a window to open, or with `gone` to close. It's asked
+/// of the main window, since the window a block is in may be the one that
+/// closes.
+pub fn wait_for_window(client: &Client, wait: &WaitWindow) -> Result<(), Problem> {
+    client
+        .in_main()
+        .wait(&serde_json::to_value(wait).map_err(|error| Problem::error(error.to_string()))?)
+        .map(drop)
+        .map_err(Problem::from)
+}
+
+/// `close_window` on the window it names, or with none on the window the
+/// client is in.
+fn close_window(client: &Client, close: &CloseWindow) -> Result<(), Problem> {
+    let client = if close.window.is_some() { client.in_main() } else { client.clone() };
+    act(&client, &json!({ "close_window": close })).map(drop)
+}
+
 /// Waits for a `shows`: reads the tree and a fresh shot every [`POLL`],
 /// since what's drawn can change with the tree the same.
 fn until_drawn(client: &Client, until: &Until) -> Result<(), Problem> {
@@ -314,6 +332,9 @@ pub fn check_form(info: &Info, step: &Step, touch: bool) -> Result<(), Problem> 
             step.describe()
         )));
     }
+    if matches!(step, Step::WaitForWindow(_) | Step::CloseWindow(_)) && !info.windows {
+        return Err(Problem::error(format!("{} drives one window, so it can't {}", info.server, step.describe())));
+    }
     if let Step::Idle(_) = step
         && !info.idle
     {
@@ -368,6 +389,8 @@ pub fn play_step(client: &Client, info: &Info, step: &Step, out: &Path) -> Resul
         Step::Accessibility(check) => crate::doctor::a11y::step(client, check)?,
         Step::Until(wanted) => until(client, wanted)?,
         Step::Idle(idle) => wait_for_idle(client, idle.timeout)?,
+        Step::WaitForWindow(wait) => wait_for_window(client, wait)?,
+        Step::CloseWindow(close) => close_window(client, close)?,
         Step::Expect(check) => expect(client, check)?,
         Step::Shot(name) => {
             let image = shot(client)?;
@@ -922,6 +945,33 @@ mod tests {
         let problem = check_form(&older, &idle, false).unwrap_err();
         assert!(problem.message.contains("doesn't say when the app is idle"), "{problem}");
         check_form(&Info { idle: true, ..older }, &idle, false).unwrap();
+    }
+
+    #[test]
+    fn window_waits_and_closes_name_the_window_in_the_body() {
+        let fake = Fake::start(|_| Reply::json(200, json!({})));
+        let accounts = Client::new(fake.port, "t").in_window("Accounts");
+        let info = Info { windows: true, act: vec!["close_window".into()], ..Info::default() };
+        let gone = step(json!({"wait_for_window": {"window": "Settings", "gone": true, "timeout": 500}}));
+        let close = |window: Value| step(json!({"close_window": window}));
+        for step in [&gone, &close(json!({})), &close(json!({"window": "Settings"}))] {
+            check_form(&info, step, false).unwrap();
+            play_step(&accounts, &info, step, Path::new("unused")).unwrap();
+        }
+        assert_eq!(
+            fake.lines(),
+            [
+                r#"POST /wait {"window":"Settings","gone":true,"timeout":500}"#,
+                r#"POST /act?window=Accounts {"close_window":{}}"#,
+                r#"POST /act {"close_window":{"window":"Settings"}}"#,
+            ]
+        );
+        let flutter = Info { server: "slate_flutter 0.1.0".into(), ..Info::default() };
+        let problem = check_form(&flutter, &gone, false).unwrap_err();
+        assert_eq!(
+            problem.message,
+            r#"slate_flutter 0.1.0 drives one window, so it can't wait for window "Settings" to close"#
+        );
     }
 
     #[test]

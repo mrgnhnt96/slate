@@ -72,6 +72,9 @@ const STEPS: &[(&str, &str, &str)] = &[
     ("wait", "wait ${1:300ms}", "wait a while"),
     ("wait for", "wait for ${1:selector} within ${2:3s}", "until a check holds"),
     ("wait for idle", "wait for idle within ${1:3s}", "until nothing is left to draw, animate or load"),
+    ("wait for window", "wait for window \"${1:title}\" within ${2:3s}", "until a window with that title is open"),
+    ("wait for window to close", "wait for window \"${1:title}\" to close", "until the window is closed"),
+    ("close window", "close window", "close the window an in window block is in, or one by its title"),
     ("expect", "expect ${1:selector}", "a check holds now"),
     ("assume", "assume ${1:value} == ${2:value}", "a script value holds, or the test stops as an error"),
     ("shot", "shot \"${1:name}\"", "a screenshot"),
@@ -92,6 +95,7 @@ const STEPS: &[(&str, &str, &str)] = &[
     ("return", "return ${1:value}", "end the function, giving a value"),
     ("precondition", "precondition {\n\tcheck {\n\t\t$1\n\t}\n\tsetup {\n\t\t$0\n\t}\n}", "set up what a check needs"),
     ("if", "if ${1:condition} {\n\t$0\n}", "lines played when a check or condition holds"),
+    ("in window", "in window \"${1:title}\" {\n\t$0\n}", "lines played in another of the app's windows"),
     ("if else", "if ${1:condition} {\n\t$2\n} else {\n\t$0\n}", "one set of lines or the other"),
 ];
 
@@ -506,6 +510,9 @@ mod tests {
         assert!(labels(10, None).contains(&"wait for idle".to_owned()));
         for step in ["press and hold", "move to", "release"] {
             assert!(labels(10, None).contains(&step.to_owned()), "{step}");
+        }
+        for window in ["in window", "wait for window", "wait for window to close", "close window"] {
+            assert!(labels(10, None).contains(&window.to_owned()), "{window}");
         }
         assert!(labels(10, None).contains(&"if".to_owned()) && labels(7, None).contains(&"if else".to_owned()));
         assert!(labels(10, None).contains(&"send".to_owned()));

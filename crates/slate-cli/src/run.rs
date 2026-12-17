@@ -261,20 +261,36 @@ impl Test {
     /// function's once.
     fn leaves<'t>(&'t self, lines: &'t [Line]) -> Vec<&'t Item> {
         let mut found = Vec::new();
-        self.walk(lines, &mut Vec::new(), &mut found);
+        self.walk(lines, &mut Vec::new(), &mut found, &mut Vec::new());
         found
     }
 
-    fn walk<'t>(&'t self, lines: &'t [Line], called: &mut Vec<&'t str>, found: &mut Vec<&'t Item>) {
+    /// The blocks `lines` open, blocks' and called functions' too.
+    fn flows<'t>(&'t self, lines: &'t [Line]) -> Vec<&'t Flow> {
+        let mut flows = Vec::new();
+        self.walk(lines, &mut Vec::new(), &mut Vec::new(), &mut flows);
+        flows
+    }
+
+    fn walk<'t>(
+        &'t self,
+        lines: &'t [Line],
+        called: &mut Vec<&'t str>,
+        found: &mut Vec<&'t Item>,
+        flows: &mut Vec<&'t Flow>,
+    ) {
         for line in lines {
             match line.item.inner() {
-                Item::Block { lines, .. } => self.walk(lines, called, found),
+                Item::Block { flow, lines, .. } => {
+                    flows.push(flow);
+                    self.walk(lines, called, found, flows);
+                }
                 Item::Call { name, .. } => {
                     if let Some((name, function)) = self.functions.get_key_value(name.as_str())
                         && !called.contains(&name.as_str())
                     {
                         called.push(name);
-                        self.walk(&function.lines, called, found);
+                        self.walk(&function.lines, called, found, flows);
                     }
                 }
                 _ => found.push(&line.item),
@@ -472,41 +488,55 @@ pub fn parse(text: &str) -> Result<Vec<Line>, String> {
     for (index, value) in values.into_iter().enumerate() {
         let line = starts.get(index).map_or(1, |start| text[..*start].matches('\n').count() + 1);
         let problem = |problem: String| format!("{line}: step {}: {problem}", index + 1);
-        let item = item(value).map_err(problem)?;
-        let named = match &item {
-            Item::Step(
-                Step::Shot(name) | Step::Menus(name) | Step::Tree(name) | Step::Compare(Compare { name, .. }),
-            ) => Some((name, "a shot, menus, tree or compare")),
-            Item::Record { name, .. } => Some((name, "a recording")),
-            _ => None,
-        };
-        if let Some((name, kind)) = named {
-            if let Some((_, other)) = names.iter().find(|(seen, _)| seen == name) {
-                return Err(problem(format!("there's already {other} called {name:?}")));
+        let item = item(value, line).map_err(problem)?;
+        for leaf in leaves(&item) {
+            let named = match leaf {
+                Item::Step(
+                    Step::Shot(name) | Step::Menus(name) | Step::Tree(name) | Step::Compare(Compare { name, .. }),
+                ) => Some((name, "a shot, menus, tree or compare")),
+                Item::Record { name, .. } => Some((name, "a recording")),
+                _ => None,
+            };
+            if let Some((name, kind)) = named {
+                if let Some((_, other)) = names.iter().find(|(seen, _)| seen == name) {
+                    return Err(problem(format!("there's already {other} called {name:?}")));
+                }
+                names.push((name.clone(), kind));
             }
-            names.push((name.clone(), kind));
-        }
-        match &item {
-            Item::Record { name, .. } => recording.push(name.clone()),
-            Item::StopRecord(name) => {
-                let Some(at) = recording.iter().position(|running| running == name) else {
-                    return Err(problem(format!("no recording called {name:?} is running")));
-                };
-                recording.remove(at);
+            match leaf {
+                Item::Record { name, .. } => recording.push(name.clone()),
+                Item::StopRecord(name) => {
+                    let Some(at) = recording.iter().position(|running| running == name) else {
+                        return Err(problem(format!("no recording called {name:?} is running")));
+                    };
+                    recording.remove(at);
+                }
+                _ => {}
             }
-            _ => {}
         }
         lines.push(Line { item, line });
     }
     Ok(lines)
 }
 
-fn item(value: Value) -> Result<Item, String> {
+/// A steps file item and the items in its block, in order.
+fn leaves(item: &Item) -> Vec<&Item> {
+    match item {
+        Item::Block { lines, .. } => lines.iter().flat_map(|line| leaves(&line.item)).collect(),
+        item => vec![item],
+    }
+}
+
+/// One item of a steps file, at `line`: a step, or a runner item.
+fn item(value: Value, line: usize) -> Result<Item, String> {
     let runner = value.as_object().filter(|form| form.len() == 1).and_then(|form| {
         let (key, body) = form.iter().next()?;
-        matches!(key.as_str(), "record" | "stop_record" | "settle").then(|| (key.clone(), body.clone()))
+        matches!(key.as_str(), "record" | "stop_record" | "settle" | "in_window").then(|| (key.clone(), body.clone()))
     });
     if let Some((key, body)) = runner {
+        if key == "in_window" {
+            return in_window(body, line);
+        }
         return runner_item(&key, body);
     }
     let text = Value::Array(vec![value]).to_string();
@@ -520,6 +550,34 @@ fn item(value: Value) -> Result<Item, String> {
         }
     })?;
     Ok(Item::Step(step.into_iter().next().ok_or("no step")?))
+}
+
+/// `{"in_window": {"window": "Accounts", "steps": […]}}`: the steps play
+/// in that window, as in a `.slate` file's `in window "Accounts" { … }`.
+fn in_window(body: Value, line: usize) -> Result<Item, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct InWindow {
+        window: String,
+        steps: Vec<Value>,
+    }
+    const SHAPE: &str = r#"in_window takes {"window": "<title or id>", "steps": […]}"#;
+    let block: InWindow = serde_json::from_value(body).map_err(|error| format!("{SHAPE}: {error}"))?;
+    if block.window.trim().is_empty() {
+        return Err("in_window needs the window's title or id".into());
+    }
+    let lines = block
+        .steps
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            item(value, line)
+                .map(|item| Line { item, line })
+                .map_err(|problem| format!("in_window step {}: {problem}", index + 1))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let code = format!("in window {:?}", block.window);
+    Ok(Item::Block { flow: Flow::Window(block.window), code, lines })
 }
 
 fn runner_item(key: &str, body: Value) -> Result<Item, String> {
@@ -737,7 +795,7 @@ pub fn play<W: Write>(
                 }
             }
             let mut player = Player {
-                client,
+                client: client.clone(),
                 info: &info,
                 test,
                 dir,
@@ -874,7 +932,9 @@ fn seconds(ms: u64) -> String {
 /// A test as it plays: its lines, blocks and calls, each step told as it
 /// ends.
 struct Player<'p, 'r, W: Write> {
-    client: &'p Client,
+    /// The app's server, its requests on the window the `in window` block
+    /// playing names, or on the main window.
+    client: Client,
     /// What the app's server does, from `GET /info`.
     info: &'p Info,
     test: &'p Test,
@@ -1276,7 +1336,7 @@ impl<W: Write> Player<'_, '_, W> {
 
     /// Works out a value in the test's scope.
     fn eval(&mut self, expr: &Expr) -> Result<Held, Problem> {
-        let client = self.client;
+        let client = &self.client.clone();
         let mut tree = || Ok(client.tree()?.tree());
         self.scope.eval(expr, &mut tree)
     }
@@ -1461,6 +1521,15 @@ impl<W: Write> Player<'_, '_, W> {
             }
             // Played by its if.
             Flow::Branch(_) => self.lines(lines).map_err(|(_, fail)| fail),
+            // Its lines play with every request naming the window: their
+            // selectors, trees, shots and compares are of it.
+            Flow::Window(window) => {
+                let inner = self.client.in_window(window);
+                let outer = std::mem::replace(&mut self.client, inner);
+                let result = self.within(format!("in window {window:?} › "), lines);
+                self.client = outer;
+                result
+            }
         }
     }
 
@@ -1479,7 +1548,7 @@ impl<W: Write> Player<'_, '_, W> {
             (within, _) => within.unwrap_or(0),
         };
         let deadline = Instant::now() + Duration::from_millis(within);
-        let client = self.client;
+        let client = &self.client.clone();
         let mut tree = || Ok(client.tree()?.tree());
         loop {
             let (holds, reads_tree) = match &guard.ask {
@@ -1533,10 +1602,13 @@ impl<W: Write> Player<'_, '_, W> {
         let mut described = self.described(item);
         // What a step that failed saved, for the report to show.
         let mut kept = Vec::new();
-        let (client, info, dir, options) = (self.client, self.info, self.dir, self.options);
+        let client = &self.client.clone();
+        let (info, dir, options) = (self.info, self.dir, self.options);
         let left = self.left();
         // Whether a step that acts played: the app settles after it.
         let mut acted = false;
+        // Whether it closed a window, which then can't say it's idle.
+        let mut closed = false;
         // Past a timeout, or a value that didn't fill, it doesn't play.
         let result = match (self.overdue().or(unfilled), item) {
             (Some(problem), _) => Err(problem),
@@ -1582,6 +1654,7 @@ impl<W: Write> Player<'_, '_, W> {
                     }
                     None => {
                         acted = step.acts();
+                        closed = matches!(step, Step::CloseWindow(_));
                         remote::play_step(client, info, &step, dir).map_err(|problem| problem.of_step(&step))
                     }
                 }
@@ -1618,6 +1691,7 @@ impl<W: Write> Player<'_, '_, W> {
                         described = format!("{described} → {shown}");
                         self.before(&step, line, index);
                         acted = step.acts();
+                        closed = matches!(*step, Step::CloseWindow(_));
                         remote::play_step(client, info, &step, dir)
                     }
                     Ok(Done::Save { name, contents, shown }) => {
@@ -1640,7 +1714,7 @@ impl<W: Write> Player<'_, '_, W> {
             (result, _) => result,
         };
         let settled = match (&result, acted) {
-            (Ok(_), true) => self.settle_after(index),
+            (Ok(_), true) => self.settle_after(index, closed),
             _ => None,
         };
         let out = self.out;
@@ -1680,16 +1754,18 @@ impl<W: Write> Player<'_, '_, W> {
     /// test settles and the app's server says when it's idle: for the run's
     /// settle timeout at most, and no longer than the timeouts the step is
     /// in. The step did what it does, so an app still busy then doesn't fail
-    /// it: it's kept for a warning, and the next step plays. Gives how long
-    /// it waited, or none when it didn't.
-    fn settle_after(&mut self, index: usize) -> Option<u64> {
+    /// it: it's kept for a warning, and the next step plays. After a step
+    /// that closed a window, the main window answers. Gives how long it
+    /// waited, or none when it didn't.
+    fn settle_after(&mut self, index: usize, closed: bool) -> Option<u64> {
         let timeout = self.options.settle.filter(|_| self.settle && self.info.idle)?;
         let timeout = self.left().map_or(timeout, |left| timeout.min(left));
         if timeout == 0 {
             return None;
         }
         let started = Instant::now();
-        if let Err(problem) = remote::wait_for_idle(self.client, timeout) {
+        let client = if closed { self.client.in_main() } else { self.client.clone() };
+        if let Err(problem) = remote::wait_for_idle(&client, timeout) {
             let why = problem.message.strip_suffix(" (timeout)").unwrap_or(&problem.message).to_owned();
             self.unsettled.push((index, why));
         }
@@ -1705,7 +1781,7 @@ impl<W: Write> Player<'_, '_, W> {
         let place = self.place(line.line);
         if let Some(befores) = &mut self.befores {
             let folders = Folders { dir: self.dir, out: self.out };
-            befores.take(self.client, self.info, step, place, index, folders);
+            befores.take(&self.client, self.info, step, place, index, folders);
         }
     }
 }
@@ -1750,6 +1826,7 @@ fn capped(step: &Step, left: Option<u64>) -> Step {
     match &mut step {
         Step::Until(until) => until.timeout = until.timeout.min(left),
         Step::Idle(idle) => idle.timeout = idle.timeout.min(left),
+        Step::WaitForWindow(wait) => wait.timeout = wait.timeout.min(left),
         Step::Scroll(scroll) if scroll.until.is_some() => scroll.timeout = scroll.timeout.min(left),
         _ => {}
     }
@@ -1791,6 +1868,14 @@ fn prepare(client: &Client, test: &Test, dir: &Path) -> Result<(Info, Option<(us
 /// The first of the test's lines with a step the app can't play, and why.
 fn refused(info: &Info, test: &Test, touch: bool) -> Result<(), (usize, Problem)> {
     for (index, line) in test.lines.iter().enumerate() {
+        if !info.windows
+            && let Some(Flow::Window(window)) =
+                test.flows(std::slice::from_ref(line)).into_iter().find(|flow| matches!(flow, Flow::Window(_)))
+        {
+            let problem =
+                Problem::error(format!("{} drives one window, so it can't play in window {window:?}", info.server));
+            return Err((index + 1, problem));
+        }
         // A block's or a called function's steps are its line's.
         for item in test.leaves(std::slice::from_ref(line)) {
             // A value line plays as the step it says, with a value made up
@@ -2993,6 +3078,134 @@ mod tests {
         assert_eq!(report.problem.unwrap().message, "slate_flutter 0.1.0 doesn't do key; it does press");
         assert_eq!(report.steps[0].status, Status::Skipped);
         assert_eq!(fake.lines(), ["GET /info"]);
+    }
+
+    #[test]
+    fn an_in_window_block_plays_its_steps_in_that_window() {
+        let fake = Fake::start(|request| match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/info") => {
+                let mut info = fake::info(&["press", "close_window"]);
+                info["windows"] = true.into();
+                Reply::json(200, info)
+            }
+            ("GET", _) => Reply { body: png(4, 2), ..Reply::default() },
+            _ => Reply::json(200, json!({})),
+        });
+        let test = test(
+            r#"[
+                {"press": "accounts"},
+                {"wait_for_window": "Accounts"},
+                {"in_window": {"window": "Accounts", "steps": [
+                    {"press": "add"},
+                    {"shot": "accounts"},
+                    {"close_window": {}}
+                ]}},
+                {"wait_for_window": {"window": "Accounts", "gone": true, "timeout": 2000}},
+                {"press": "send"}
+            ]"#,
+        );
+        let (report, out, told) = played(&fake, &test, Shots::Never);
+        assert_eq!(report.status, Status::Passed, "{:?}", report.problem);
+        assert_eq!(
+            fake.lines(),
+            [
+                "GET /info",
+                r#"POST /act {"press":"accounts"}"#,
+                r#"POST /wait {"window":"Accounts","timeout":10000}"#,
+                r#"POST /act?window=Accounts {"press":"add"}"#,
+                "GET /shot?window=Accounts",
+                r#"POST /act?window=Accounts {"close_window":{}}"#,
+                r#"POST /wait {"window":"Accounts","gone":true,"timeout":2000}"#,
+                r#"POST /act {"press":"send"}"#,
+            ]
+        );
+        assert!(out.path().join("accounts.png").exists());
+        assert!(told.contains("in window \"Accounts\" › press \"add\""), "{told}");
+    }
+
+    #[test]
+    fn the_app_settles_in_the_main_window_after_a_block_closes_its_own() {
+        let closed = std::sync::atomic::AtomicBool::new(false);
+        let fake = Fake::start(move |request| match request.line().as_str() {
+            "GET /info" => {
+                let mut info = fake::info(&["press", "close_window"]);
+                info["windows"] = true.into();
+                info["idle"] = true.into();
+                Reply::json(200, info)
+            }
+            line if line.starts_with("POST /act?window=Accounts {\"close") => {
+                closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                Reply::json(200, json!({}))
+            }
+            line if line.starts_with("POST /wait?window=") && closed.load(std::sync::atomic::Ordering::SeqCst) => {
+                Reply::error(404, "no_window", "no window is \"Accounts\"")
+            }
+            _ => Reply::json(200, json!({"idle": true, "busy": []})),
+        });
+        let test =
+            test(r#"[{"in_window": {"window": "Accounts", "steps": [{"press": "add"}, {"close_window": {}}]}}]"#);
+        let out = tempfile::tempdir().unwrap();
+        let mut reporter = Reporter::new(Format::Verbose, Vec::new());
+        let options = Options { settle: Some(2000), ..options(Shots::Never) };
+        let report = play(
+            &Client::new(fake.port, "t"),
+            &test,
+            out.path(),
+            out.path(),
+            &options,
+            &mut reporter,
+            &mut Around::alone(&mut || Span::Run),
+        );
+        assert_eq!(report.status, Status::Passed, "{:?}", report.problem);
+        let idle = r#"{"idle":true,"timeout":2000}"#;
+        assert_eq!(
+            fake.lines(),
+            [
+                "GET /info".to_owned(),
+                r#"POST /act?window=Accounts {"press":"add"}"#.to_owned(),
+                format!("POST /wait?window=Accounts {idle}"),
+                r#"POST /act?window=Accounts {"close_window":{}}"#.to_owned(),
+                format!("POST /wait {idle}"),
+            ]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    #[test]
+    fn window_steps_are_an_error_before_any_plays_on_a_server_with_one_window() {
+        let fake = Fake::start(|request| match request.line().as_str() {
+            "GET /info" => Reply::json(200, fake::info(&["press"])),
+            _ => Reply::json(200, json!({})),
+        });
+        let block = test(r#"[{"press": "a"}, {"in_window": {"window": "Accounts", "steps": [{"press": "b"}]}}]"#);
+        let (report, _out, _) = played(&fake, &block, Shots::Never);
+        assert_eq!((report.status, report.failed_step), (Status::Error, Some(2)));
+        assert_eq!(
+            report.problem.unwrap().message,
+            r#"slate_flutter 0.1.0 drives one window, so it can't play in window "Accounts""#
+        );
+        let wait = test(r#"[{"press": "a"}, {"wait_for_window": "Accounts"}]"#);
+        let (report, _out, _) = played(&fake, &wait, Shots::Never);
+        assert_eq!(
+            report.problem.unwrap().message,
+            r#"slate_flutter 0.1.0 drives one window, so it can't wait for window "Accounts""#
+        );
+        assert_eq!(fake.lines(), ["GET /info", "GET /info"]);
+    }
+
+    #[test]
+    fn an_in_window_block_in_a_steps_file_says_what_is_wrong() {
+        let problem = |text: &str| parse(text).unwrap_err();
+        assert!(problem(r#"[{"in_window": {"steps": []}}]"#).contains("missing field `window`"));
+        assert_eq!(
+            problem(r#"[{"in_window": {"window": " ", "steps": []}}]"#),
+            "1: step 1: in_window needs the window's title or id"
+        );
+        assert!(problem(r#"[{"in_window": {"window": "A", "steps": [{"tap": 1}]}}]"#).contains("in_window step 1:"));
+        assert_eq!(
+            problem(r#"[{"shot": "a"}, {"in_window": {"window": "A", "steps": [{"shot": "a"}]}}]"#),
+            "1: step 2: there's already a shot, menus, tree or compare called \"a\""
+        );
     }
 
     #[test]

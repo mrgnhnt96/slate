@@ -158,6 +158,44 @@ pub fn make_key(window: &impl HasWindowHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Moves the key window [`make_key`] made to `window`, when the app has one:
+/// the window it was on goes back to its own class and GPUI is told it
+/// resigned key, so only the window a test names shows focus and takes
+/// keys. Does nothing when Slate made no window key, or `window` is it.
+pub fn follow_key(window: &impl HasWindowHandle) -> Result<(), String> {
+    let ns_window = ns_window(window)?;
+    let key = MAIN.load(Ordering::Relaxed);
+    if key.is_null() || key == ns_window {
+        return Ok(());
+    }
+    // SAFETY: `key` is used only once it's found among the app's open
+    // windows, so it's a live NSWindow; its superclass is its class before
+    // `make_key` swapped it, which has the same layout. On the main thread.
+    unsafe {
+        let app: Id = msg_send![class!(NSApplication), sharedApplication];
+        let windows: Id = msg_send![app, windows];
+        let index: usize = msg_send![windows, indexOfObjectIdenticalTo: key];
+        if index != NOT_FOUND {
+            let class: *const Class = msg_send![key, class];
+            let class = &*class;
+            if class.name().starts_with(KEY_PREFIX)
+                && let Some(superclass) = class.superclass()
+            {
+                object_setClass(key, superclass);
+            }
+            let delegate: Id = msg_send![key, delegate];
+            if !delegate.is_null() {
+                let responds: BOOL = msg_send![delegate, respondsToSelector: sel!(windowDidResignKey:)];
+                if responds == YES {
+                    let nil: Id = std::ptr::null_mut();
+                    let _: () = msg_send![delegate, windowDidResignKey: nil];
+                }
+            }
+        }
+    }
+    make_key(window)
+}
+
 const KEY_PREFIX: &str = "SlateKey_";
 
 /// `NSWindowOcclusionStateVisible`.
@@ -672,12 +710,17 @@ pub fn min_size(window: &impl HasWindowHandle) -> Result<crate::Size, String> {
 }
 
 /// Asks the window for its accessibility children, as a screen reader does.
-/// GPUI builds its accessibility tree only once something has, so until then
-/// it has none. Says whether this was the first time, when the app needs a
-/// frame to build the tree.
+/// GPUI builds each window's accessibility tree only once something has, so
+/// until then it has none. Says whether this was the window's first time,
+/// when the app needs a frame to build the tree.
 pub fn wake_accessibility(window: &impl HasWindowHandle) -> Result<bool, String> {
-    static WOKE: AtomicBool = AtomicBool::new(false);
-    if WOKE.load(Ordering::SeqCst) {
+    static WOKE: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+    let ns_window = ns_window(window)?;
+    // SAFETY: `ns_window` is the live window. Its number is unique for the
+    // session, unlike its address, which a later window can reuse.
+    let number: isize = unsafe { msg_send![ns_window, windowNumber] };
+    let mut woke = WOKE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if woke.contains(&number) {
         return Ok(false);
     }
     // AccessKit sits on the window's content view, which hosts GPUI's own.
@@ -685,7 +728,7 @@ pub fn wake_accessibility(window: &impl HasWindowHandle) -> Result<bool, String>
     // SAFETY: `view` is the live content view; the answer is an autoreleased
     // array we don't keep.
     let _: Id = unsafe { msg_send![view, accessibilityChildren] };
-    WOKE.store(true, Ordering::SeqCst);
+    woke.push(number);
     Ok(true)
 }
 
