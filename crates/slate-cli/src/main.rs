@@ -18,6 +18,7 @@ mod fake;
 mod lang;
 mod launch;
 mod look;
+mod pick;
 mod procs;
 mod record;
 mod remote;
@@ -121,6 +122,13 @@ enum Command {
     ///
     /// Example: slate shot --out now.png --to phone
     Shot(ShotArgs),
+    /// Launch a GPUI app shown, with an overlay that outlines the node under
+    /// the pointer and shows the selector a test would use for it, its role,
+    /// label and states. A click copies the selector; an option-click uses
+    /// the app. Connected as --as while it runs.
+    ///
+    /// Example: slate pick -- target/debug/my-app
+    Pick(pick::PickArgs),
     /// Named environments, [env.<name>] in slate.toml.
     Env {
         #[command(subcommand)]
@@ -459,6 +467,7 @@ fn main() -> ExitCode {
         Command::Tree(args) => remote::tree_command(&args).map(|()| Code::Pass),
         Command::Act(args) => remote::act_command(&args).map(|()| Code::Pass),
         Command::Shot(args) => remote::shot_command(&args).map(|()| Code::Pass),
+        Command::Pick(args) => done(pick::run(&args)),
         Command::Env { command: EnvCommand::Up(args) } => env::permissions::up_command(&args).map(|()| Code::Pass),
         Command::Doctor { command: DoctorCommand::Ids(args) } => doctor::ids(&args),
         Command::Doctor { command: DoctorCommand::Accessibility(args) } => doctor::accessibility(&args),
