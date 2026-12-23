@@ -119,7 +119,7 @@ json() {
 gets() { grep -c "\"GET /$1 " "$out/http.log"; }
 
 section "builds"
-(cd "$root" && cargo build -q -p slate-cli -p slate --example hello --features slate/render) || exit 3
+(cd "$root" && cargo build -q -p slate-cli --bin slate -p slate --example hello --features slate/render) || exit 3
 if ((android + simulator)); then
   echo "building the slate_flutter example"
   (
