@@ -18,6 +18,7 @@ mod explain;
 #[cfg(test)]
 mod fake;
 mod help;
+mod install;
 mod lang;
 mod launch;
 mod look;
@@ -205,6 +206,10 @@ enum Command {
         #[command(subcommand)]
         command: DoctorCommand,
     },
+    /// Install a build on a device, in any format: an .apk, .aab, .apks, .app, .ipa, .zip, .tar.gz or .dmg,
+    /// a path or an https URL. It installs over the app, keeping its data; an iPhone build is converted for a
+    /// simulator. With --mac, a Mac app is unpacked and its executable printed.
+    Install(install::InstallArgs),
     /// Builds from a URL, kept in a cache slate checks.
     Build {
         #[command(subcommand)]
@@ -584,6 +589,7 @@ fn main() -> ExitCode {
         Command::Env { command: EnvCommand::Check(args) } => env::check::run(&args),
         Command::Doctor { command: DoctorCommand::Ids(args) } => doctor::ids(&args),
         Command::Doctor { command: DoctorCommand::Accessibility(args) } => doctor::accessibility(&args),
+        Command::Install(args) => install::command(&args).map(|()| Code::Pass).map_err(Exit::from),
         Command::Build { command: BuildCommand::Fetch(args) } => {
             builds::fetch_command(&args).map(|()| Code::Pass).map_err(Exit::from)
         }
@@ -750,6 +756,17 @@ mod tests {
         };
         assert_eq!((fetch.url.as_str(), fetch.sha256.as_deref()), ("https://x.com/a.apk", Some("ab")));
         assert!(command(&["build", "fetch"]).is_err(), "a URL is required");
+    }
+
+    #[test]
+    fn install_takes_a_build_and_one_device() {
+        let Command::Install(install) = command(&["install", "app.aab", "--device", "emulator-5554"]).unwrap() else {
+            panic!()
+        };
+        assert_eq!((install.build.as_str(), install.device.as_deref()), ("app.aab", Some("emulator-5554")));
+        assert!(matches!(command(&["install", "Demo.dmg", "--mac"]).unwrap(), Command::Install(args) if args.mac));
+        assert!(command(&["install", "app.apk"]).is_err(), "a device is required");
+        assert!(command(&["install", "app.apk", "--to", "a", "--mac"]).is_err(), "only one");
     }
 
     #[test]

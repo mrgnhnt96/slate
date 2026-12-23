@@ -557,7 +557,7 @@ slate drive --to sim --steps crates/slate/examples/both/counter.slate \
 
 `slate check` and the editor read the file before `${app}` has a value, so they read it once with each file `apps/${app}.slate` can name (each `${…}` in an import's path stands for any name there), and a problem only one of them has says which: `with app=flutter: …`.
 
-For the Flutter example in release, install it first with `scripts/ios-sim-release.sh --simulator <udid>` (Flutter builds no release apps for the simulator; `--project <dir>` or `--app <Runner.app>` converts another Flutter app); the same `connect` then reaches the release build, launched with a token.
+For the Flutter example in release, install it first with `scripts/ios-sim-release.sh --simulator <udid>` (Flutter builds no release apps for the simulator; `--project <dir>` or `--app <Runner.app>` converts another Flutter app), or `slate install <iPhone build> --device <udid>`, which converts it the same way; the same `connect` then reaches the release build, launched with a token.
 
 Before and after blocks play lines around tests. A file has at most one of each kind, at the top level:
 
@@ -647,6 +647,14 @@ slate connect --android com.example.app --as phone           # adb: am start wit
 slate connect --simulator com.example.app --as sim          # xcrun simctl launch, on a free Mac port
 slate connect --ios com.example.app --udid <udid> --as dev   # xcrun devicectl launch, then iproxy
 slate connect --mac --as mac -- target/release/my-app        # hidden under SLATE=1; --shown to show it
+```
+
+`slate connect` launches what's installed. `slate install` puts a build there first, in any format: an `.apk`, `.aab`, `.apks`, `.app`, `.ipa`, `.zip`, `.tar.gz` or `.dmg`, a path or an https URL. An iPhone build is converted for a simulator, and a Mac `.app`, or an archive of one, is unpacked and launched in place, as `slate connect --mac -- Demo.dmg` does too ([Build formats](docs/environments.md#build-formats)):
+
+```sh
+slate install app-release.aab --device emulator-5554         # bundletool build-apks, then install-apks
+slate install Runner.ipa --device <udid>                     # a simulator: an iPhone build is converted first
+slate install Demo.dmg --mac                                 # prints <app>/Contents/MacOS/<executable>
 ```
 
 To reach an app that's serving already, such as a debug build that printed `slate: serving on 127.0.0.1:7528 with token …`, add `--attach --token <token>` (and `--port` for a Mac app). On a simulator slate finds the app's port itself: it asks each of 7528-7537, where an app with no `SLATE_PORT` serves, and keeps the one that takes the token, so apps serving on several simulators at once don't get mixed up. Then:
